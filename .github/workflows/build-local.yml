@@ -42,8 +42,8 @@ jobs:
       - name: 热源码种子复用与环境预检
         run: |
           set -euo pipefail
-          # 上次中断可能留下被 daily_mode 改过的脚本：先无条件还原
-          git checkout -- scripts/build_bootimg.sh 2>/dev/null || true
+          # 上次中断可能留下被 daily_mode/KSU 切换改过的脚本：先无条件还原
+          git checkout -- scripts/build_bootimg.sh tools/config_gki.sh 2>/dev/null || true
 
           SEED=/home/dev/k618/op13_kernel_6.18
           if [ ! -d src/common/.git ] && [ -d "$SEED/src/common/.git" ]; then
@@ -75,6 +75,46 @@ jobs:
           PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
             make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
 
+      # 切换为官方原版 tiann/KernelSU（BakaSU 的 fork 由 scripts/fetch.sh 固定，这里覆盖为官方 main）。
+      # 官方 kernel/Kconfig 已无 CONFIG_KSU_TRACEPOINT_HOOK：构建期从 tools/config_gki.sh 精确摘除该项，
+      # 保留 -e KSU 与 KSU 断言；always() 步骤会还原该文件。
+      - name: 切换为官方原版 KernelSU (tiann/KernelSU)
+        run: |
+          set -euo pipefail
+          KSU_ORIGIN=https://github.com/tiann/KernelSU.git
+          cur=$(git -C src/KernelSU remote get-url origin 2>/dev/null || true)
+          if [ -d src/KernelSU/.git ] && [ "$cur" != "$KSU_ORIGIN" ]; then
+            echo "现有 src/KernelSU origin 非 tiann/KernelSU（$cur），删除重建"
+            rm -rf src/KernelSU
+          fi
+          if [ ! -d src/KernelSU/.git ]; then
+            git clone --filter=blob:none "$KSU_ORIGIN" src/KernelSU
+          else
+            git -C src/KernelSU fetch --tags --unshallow origin main 2>/dev/null \
+              || git -C src/KernelSU fetch --tags origin main
+            git -C src/KernelSU reset --hard FETCH_HEAD
+          fi
+          KSU_COMMIT=$(git -C src/KernelSU rev-parse --short HEAD)
+          KSU_TAG=$(git -C src/KernelSU describe --tags --abbrev=0 2>/dev/null || echo '(none)')
+          KSU_COUNT=$(git -C src/KernelSU rev-list --count HEAD)
+          KSU_VERSION=$((30000 + KSU_COUNT))
+          echo "原版 KernelSU: commit=$KSU_COMMIT tag=$KSU_TAG rev-list-count=$KSU_COUNT KSU_VERSION=$KSU_VERSION"
+
+          # 官方无 CONFIG_KSU_TRACEPOINT_HOOK：去掉 -e 开关与断言列表项，保留 CONFIG_KSU
+          sed -i -e 's/ -e KSU_TRACEPOINT_HOOK//' -e 's/ KSU_TRACEPOINT_HOOK; do/; do/' tools/config_gki.sh
+          if grep -q 'KSU_TRACEPOINT_HOOK' tools/config_gki.sh; then
+            echo "::error::tools/config_gki.sh 仍含 KSU_TRACEPOINT_HOOK"
+            exit 1
+          fi
+          grep -q -- '-e KSU ' tools/config_gki.sh || { echo "::error::CONFIG_KSU (-e KSU) 丢失"; exit 1; }
+          grep -q ' KSU; do' tools/config_gki.sh || { echo "::error::KSU 断言项丢失"; exit 1; }
+          echo "=== git diff tools/config_gki.sh（留证）==="
+          git diff tools/config_gki.sh
+
+          {
+            echo '### 内置 KernelSU'
+            echo "- 官方 tiann/KernelSU: $KSU_COMMIT（最新 tag $KSU_TAG，KSU_VERSION=$KSU_VERSION）"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Build GKI kernel
         id: gki
         run: bash scripts/build_gki.sh
@@ -130,9 +170,9 @@ jobs:
           fi
           bash scripts/build_bootimg.sh
 
-      - name: 还原 scripts/build_bootimg.sh（保持工作树干净）
+      - name: 还原 scripts/build_bootimg.sh 与 tools/config_gki.sh（保持工作树干净）
         if: always()
-        run: git checkout -- scripts/build_bootimg.sh
+        run: git checkout -- scripts/build_bootimg.sh tools/config_gki.sh
 
       - name: Collect
         if: always()
