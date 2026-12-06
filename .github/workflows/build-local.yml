@@ -44,7 +44,7 @@ jobs:
         run: |
           set -euo pipefail
           # 上次中断可能留下被 daily_mode/KSU 切换改过的脚本：先无条件还原
-          git checkout -- scripts/build_bootimg.sh tools/config_gki.sh 2>/dev/null || true
+          git checkout -- scripts/build_bootimg.sh tools/config_gki.sh scripts/oplus_fix.py 2>/dev/null || true
 
           SEED=/home/dev/k618/op13_kernel_6.18
           if [ ! -d src/common/.git ] && [ -d "$SEED/src/common/.git" ]; then
@@ -116,6 +116,34 @@ jobs:
             echo '### 内置 KernelSU'
             echo "- 官方 tiann/KernelSU: $KSU_COMMIT（最新 tag $KSU_TAG，KSU_VERSION=$KSU_VERSION）"
           } >> "$GITHUB_STEP_SUMMARY"
+      # 6.18 移植补丁：gsim 的 gsi_start_channel 在硬件启动超时时 GSI_ASSERT()=BUG() 硬崩（6.18.65 首飞
+      # panic 现场：chan=8 state=15 → gsi.c:3515 BUG）。按 IPA 既有错误约定改为解锁并返回
+      # -GSI_STATUS_ERROR（enum GSI_STATUS_ERROR = 1）：ipa_dp.c:1884 会 IPAERR 并 goto fail_gen3 正常回滚。
+      # 规则追加进 scripts/oplus_fix.py（build_vendor.sh:91 会遍历其 staging tree），always() 步骤 git checkout 还原。
+      - name: 构建期 gsim 启动超时去硬崩补丁（oplus_fix 规则）
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+
+          p = pathlib.Path("scripts/oplus_fix.py")
+          s = p.read_text(encoding="utf-8")
+          if "k618 gsim" not in s:
+              old = "\t\tgsi_dump_ch_info(chan_hdl);\n\t\tGSI_ASSERT();\n"
+              new = ("\t\tgsi_dump_ch_info(chan_hdl);\n"
+                     "\t\tmutex_unlock(&gsi_ctx->mlock);\n"
+                     "\t\treturn -GSI_STATUS_ERROR;\n")
+              rule = ("# k618 gsim: gsi_start_channel 启动超时时 GSI_ASSERT()=BUG() 硬崩（6.18.65 chan=8 state=15，\n"
+                      "# gsi.c:3515）；按 IPA 既有约定解锁并返回 -GSI_STATUS_ERROR，让 ipa_dp.c 正常回滚\n"
+                      'EDITS.append(("gsi.c", %r, %r))\n\n') % (old, new)
+              assert "def main(argv):" in s
+              s = s.replace("def main(argv):", rule + "def main(argv):", 1)
+              p.write_text(s, encoding="utf-8")
+          PY
+          grep -q 'k618 gsim' scripts/oplus_fix.py
+          grep -q -- '-GSI_STATUS_ERROR' scripts/oplus_fix.py
+          echo "=== git diff --stat scripts/oplus_fix.py（留证）==="
+          git diff --stat scripts/oplus_fix.py
       - name: Build GKI kernel
         id: gki
         run: bash scripts/build_gki.sh
@@ -169,11 +197,25 @@ jobs:
           else
             echo "daily_mode=false：保持上游 CMDLINE（含 op13_hold_reboot=1 与 panic=0）"
           fi
+          # 固化 CONFIG_INITRAMFS_COMPRESSION_ZSTD=y：在 relink() 的 scripts/config 行追加，
+          # 使 boot-full.img 稳压 ~80 MiB，永不撞 92 MiB ABL 红线（always() 步骤还原本脚本）。
+          python3 - <<'PY'
+          import pathlib
+
+          p = pathlib.Path("scripts/build_bootimg.sh")
+          s = p.read_text(encoding="utf-8")
+          old = '--set-str INITRAMFS_SOURCE "$1" -d INITRAMFS_FORCE'
+          new = old + ' -d INITRAMFS_COMPRESSION_NONE -d INITRAMFS_COMPRESSION_GZIP -e INITRAMFS_COMPRESSION_ZSTD'
+          if new not in s:
+              assert old in s, "relink() 的 scripts/config 行未找到"
+              p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          PY
+          grep -q 'INITRAMFS_COMPRESSION_ZSTD' scripts/build_bootimg.sh
           bash scripts/build_bootimg.sh
 
-      - name: 还原 scripts/build_bootimg.sh 与 tools/config_gki.sh（保持工作树干净）
+      - name: 还原 scripts/build_bootimg.sh / tools/config_gki.sh / scripts/oplus_fix.py（保持工作树干净）
         if: always()
-        run: git checkout -- scripts/build_bootimg.sh tools/config_gki.sh
+        run: git checkout -- scripts/build_bootimg.sh tools/config_gki.sh scripts/oplus_fix.py
 
       - name: Collect
         if: always()
@@ -220,8 +262,13 @@ jobs:
         if: always()
         with:
           name: op13-618-local-${{ github.run_number }}
-          path: dist/
+          path: |
+            dist/boot-full.img
+            dist/logs/
+            dist/gki/.config
+            dist/gki/kernel.release
           retention-days: 14
+          if-no-files-found: warn
 
       # 严格门禁：所有构建步骤 success 且 dist/boot-full.img 存在，否则本次运行失败
       - name: Result
