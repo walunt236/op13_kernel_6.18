@@ -1,0 +1,199 @@
+# OnePlus 13 · Linux 6.18 · kbuild-618 本地专属编译（手动触发；不参与上游 CI）
+# 上游 build.yml 保持原样（ubuntu-24.04 + apt.llvm.org），本文件只跑在 self-hosted [k618] runner 上，
+# 复用 /home/dev/k618 的 200 GB 盘、LLVM 22 与已拉好的热源码，用于 Phase 0 日用基线验证。
+name: OnePlus 13 6.18 本地编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      daily_mode:
+        description: '日用模式：构建期临时去掉 op13_hold_reboot=1 与覆盖性 panic=0（恢复正常重启），打包后自动还原'
+        type: boolean
+        default: true
+      clean_build:
+        description: '干净全量重建：清理 out/ 并重置 src/common 工作树'
+        type: boolean
+        default: false
+      jobs:
+        description: '并发线程数'
+        type: string
+        default: '16'
+
+concurrency:
+  group: kbuild-618
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: [self-hosted, k618]
+    timeout-minutes: 180
+    env:
+      CCACHE_DIR: /home/dev/k618/.ccache
+      CCACHE_MAXSIZE: 20G
+      CCACHE_COMPRESS: 'true'
+      LIBCLANG_PATH: /usr/lib/llvm-22/lib
+      JOBS: ${{ inputs.jobs }}
+    steps:
+      # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/，不让 checkout 清掉
+      - uses: actions/checkout@v4
+        with:
+          clean: false
+
+      - name: 热源码种子复用与环境预检
+        run: |
+          set -euo pipefail
+          # 上次中断可能留下被 daily_mode 改过的脚本：先无条件还原
+          git checkout -- scripts/build_bootimg.sh 2>/dev/null || true
+
+          SEED=/home/dev/k618/op13_kernel_6.18
+          if [ ! -d src/common/.git ] && [ -d "$SEED/src/common/.git" ]; then
+            echo "复用热源码种子 $SEED（src/ + ref_8550/）"
+            cp -a "$SEED/src" .
+            cp -a "$SEED/ref_8550" .
+          fi
+
+          if [ "${{ inputs.clean_build }}" = "true" ]; then
+            echo "clean_build=true：清理 out/ 并重置 src/common"
+            rm -rf out
+            git -C src/common checkout -- .
+            git -C src/common clean -fdq
+          fi
+
+          echo "=== 工具链 ==="
+          /usr/lib/llvm-22/bin/clang --version | head -n 1
+          /usr/lib/llvm-22/bin/ld.lld --version
+          pahole --version
+          rustc --version
+          bindgen --version
+          echo "=== 磁盘 ==="
+          df -h /home/dev/k618
+
+      - name: 拉取锁死源码 + Rust 门禁
+        run: |
+          set -euo pipefail
+          bash scripts/fetch.sh
+          PATH="/usr/lib/llvm-22/bin:$PATH" LIBCLANG_PATH=/usr/lib/llvm-22/lib \
+            make -C src/common ARCH=arm64 LLVM=1 LLVM_IAS=1 rustavailable
+
+      - name: Build GKI kernel
+        id: gki
+        run: bash scripts/build_gki.sh
+
+      - name: Build SoC modules (sun)
+        id: soc
+        continue-on-error: true
+        run: bash scripts/build_soc.sh
+
+      - name: Build techpack modules (sun)
+        id: tp
+        continue-on-error: true
+        run: bash scripts/build_tp.sh
+
+      - name: Build OnePlus boot modules
+        id: oplus
+        continue-on-error: true
+        run: bash scripts/build_oplus.sh
+
+      - name: Build OnePlus extra modules (touch)
+        id: extra
+        continue-on-error: true
+        run: bash scripts/build_extra.sh
+
+      - name: Build every other OnePlus driver and WALT
+        id: vendor
+        continue-on-error: true
+        run: bash scripts/build_vendor.sh
+
+      - name: Display driver (the OnePlus 13's, with OnePlus' extension)
+        id: display
+        continue-on-error: true
+        run: bash scripts/build_display.sh
+
+      # daily_mode：只动 scripts/build_bootimg.sh 第 58 行 CMDLINE —— 去掉 op13_hold_reboot=1 与
+      # 覆盖性 panic=0，保留 BASE 里的 panic=5 与 ramoops。改完打印 diff 留证，打包后 always() 还原。
+      - name: Boot image（daily_mode 时临时恢复正常重启）
+        id: bootimg
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.daily_mode }}" = "true" ]; then
+            sed -i -E '/^CMDLINE=\$\{CMDLINE:-/ s/ op13_hold_reboot=1//; /^CMDLINE=\$\{CMDLINE:-/ s/ panic=0\}/}/' scripts/build_bootimg.sh
+            if grep -q '^CMDLINE=.*op13_hold_reboot' scripts/build_bootimg.sh \
+               || grep -q '^CMDLINE=.*panic=0' scripts/build_bootimg.sh; then
+              echo "::error::daily_mode 清理失败：CMDLINE 仍含 op13_hold_reboot 或 panic=0"
+              exit 1
+            fi
+            echo "=== daily_mode 生效，git diff（留证）==="
+            git diff scripts/build_bootimg.sh || true
+          else
+            echo "daily_mode=false：保持上游 CMDLINE（含 op13_hold_reboot=1 与 panic=0）"
+          fi
+          bash scripts/build_bootimg.sh
+
+      - name: 还原 scripts/build_bootimg.sh（保持工作树干净）
+        if: always()
+        run: git checkout -- scripts/build_bootimg.sh
+
+      - name: Collect
+        if: always()
+        run: |
+          ccache -s || true
+          mkdir -p dist/gki dist/soc dist/logs
+          cp out/gki/arch/arm64/boot/Image out/gki/.config out/gki/Module.symvers \
+            out/gki/include/config/kernel.release dist/gki/ 2>/dev/null || true
+          [ -d out/gki-staging ] && cp -r out/gki-staging dist/gki/ || true
+          find src/soc -name '*.ko' -exec cp {} dist/soc/ \; 2>/dev/null || true
+          cp src/soc/Module.symvers dist/soc/ 2>/dev/null || true
+          mkdir -p dist/tp && cp out/tpmods/*.ko dist/tp/ 2>/dev/null || true
+          cp -r out/tp-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/oplus && cp out/oplusmods/*.ko dist/oplus/ 2>/dev/null || true
+          cp -r out/oplus-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/extra && cp out/extramods/*.ko dist/extra/ 2>/dev/null || true
+          cp -r out/extra-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/vendor && cp out/vendormods/*.ko dist/vendor/ 2>/dev/null || true
+          cp -r out/vendor-log dist/logs/ 2>/dev/null || true
+          mkdir -p dist/walt && cp out/waltmods/*.ko dist/walt/ 2>/dev/null || true
+          cp -r out/walt-log dist/logs/ 2>/dev/null || true
+          cp -r out/display-log dist/logs/ 2>/dev/null && rm -f dist/logs/display-log/*.ko || true
+          cp out/vendor/modules.json out/vendor/plan.txt dist/logs/ 2>/dev/null || true
+          cp -r out/boot/full dist/logs/full-lists 2>/dev/null || true
+          cp out/*.log out/*.txt dist/logs/ 2>/dev/null || true
+          cp out/soc-kconfig/.config dist/logs/soc.config 2>/dev/null || true
+          cp out/boot/*.img dist/ 2>/dev/null || true
+          cp out/boot/*.txt out/boot/*.log out/boot/depmod.err dist/logs/ 2>/dev/null || true
+          cp -r out/boot/stage/rd/lib/modules dist/layer-modules 2>/dev/null && rm -f dist/layer-modules/*.ko || true
+          echo "soc modules: $(ls dist/soc/*.ko 2>/dev/null | wc -l), techpack modules: $(ls dist/tp/*.ko 2>/dev/null | wc -l)"
+          du -sh dist/*
+
+          # 本地留档：最新产物固定同步到 200 GB 盘的 out-latest/
+          mkdir -p /home/dev/k618/out-latest
+          cp -f out/boot/boot-full.img /home/dev/k618/out-latest/ 2>/dev/null || true
+          cp -f out/gki/.config /home/dev/k618/out-latest/gki.config 2>/dev/null || true
+          {
+            echo '### 本地产物'
+            ls -l /home/dev/k618/out-latest/ || true
+            sha256sum /home/dev/k618/out-latest/boot-full.img 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: op13-618-local-${{ github.run_number }}
+          path: dist/
+          retention-days: 14
+
+      # 严格门禁：所有构建步骤 success 且 dist/boot-full.img 存在，否则本次运行失败
+      - name: Result
+        if: always()
+        run: |
+          fail=
+          for s in "GKI kernel=${{ steps.gki.outcome }}" "SoC modules=${{ steps.soc.outcome }}" \
+              "techpack modules=${{ steps.tp.outcome }}" "OnePlus boot modules=${{ steps.oplus.outcome }}" \
+              "OnePlus extra modules=${{ steps.extra.outcome }}" \
+              "OnePlus drivers and WALT=${{ steps.vendor.outcome }}" \
+              "display driver=${{ steps.display.outcome }}" "boot image=${{ steps.bootimg.outcome }}"; do
+            [ "${s#*=}" = success ] || { echo "::error::${s%%=*}: ${s#*=}"; fail=1; }
+          done
+          [ -f dist/boot-full.img ] || { echo "::error::no boot-full.img"; fail=1; }
+          [ -z "$fail" ] && echo "every step built; boot-full.img is there"
+          [ -z "$fail" ]
