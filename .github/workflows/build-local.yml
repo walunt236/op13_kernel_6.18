@@ -33,6 +33,7 @@ jobs:
       CCACHE_COMPRESS: 'true'
       LIBCLANG_PATH: /usr/lib/llvm-22/lib
       JOBS: ${{ inputs.jobs }}
+      LC_ALL: C.UTF-8
     steps:
       # clean: false —— 保留热工作区里的 src/、ref_8550/ 与 out/，不让 checkout 清掉
       - uses: actions/checkout@v4
