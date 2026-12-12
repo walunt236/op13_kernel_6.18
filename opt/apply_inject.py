@@ -410,16 +410,6 @@ def patch_build_vendor():
         if s.count(held) != 1:
             raise SystemExit("[opt] build_vendor.sh: 调度组 held 检查锚点 count != 1")
         s = s.replace(held, SG_DROP_BLOCK + held, 1)
-    # Makefile 目录编出的模块，summary 只写目录（"built (vendor/...)"），看不出来自哪个 pass：
-    # 上游 check_op15_fallback.sh 只认 "built (op15"，pass 2 的 Makefile 回退会被当成 op13 重试而漏报。
-    # 加上 pass 名（op13/op15），成功行变成 "built (op15: vendor/...)"
-    old_mk = 'echo "build_vendor: $n: built ($dir)" | tee -a "$LOG/summary.txt"'
-    new_mk = 'echo "build_vendor: $n: built ($(basename "$P"): $dir)" | tee -a "$LOG/summary.txt"'
-    if new_mk not in s:
-        if s.count(old_mk) != 1:
-            raise SystemExit("[opt] build_vendor.sh: Makefile 模块 built 行 count != 1")
-        s = s.replace(old_mk, new_mk, 1)
-        print("[opt] build_vendor.sh: Makefile 模块的 built 行带上 pass 名（回退检查不再漏报）")
     if "op13: vendor-prep-cache" not in s:
         a1 = 'P1=$W/op13\n'
         if s.count(a1) != 1:

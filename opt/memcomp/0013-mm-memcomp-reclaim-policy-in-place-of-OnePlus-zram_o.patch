@@ -5,8 +5,8 @@ Subject: [PATCH 13/14] mm: memcomp: reclaim policy in place of OnePlus'
  zram_opt
 
 ---
- mm/memcomp.c | 64 ++++++++++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 64 insertions(+)
+ mm/memcomp.c | 66 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 66 insertions(+)
 
 diff --git a/mm/memcomp.c b/mm/memcomp.c
 index 473e218f1..4aee69219 100644
@@ -22,7 +22,7 @@ index 473e218f1..4aee69219 100644
  #include <crypto/algapi.h>
  #include <linux/atomic.h>
  #include <linux/bitmap.h>
-@@ -3404,6 +3407,67 @@ static int __init memcomp_init(void)
+@@ -3404,6 +3407,69 @@ static int __init memcomp_init(void)
  }
  late_initcall(memcomp_init);
  
@@ -51,12 +51,14 @@ index 473e218f1..4aee69219 100644
 +static void memcomp_tune_swappiness(void *data, int *swappiness)
 +{
 +	u64 limit;
++	s64 stored;
 +
 +	if (!memcomp_available())
 +		return;
 +	limit = ((u64)totalram_pages() << PAGE_SHIFT) / 100 *
 +		READ_ONCE(memcomp_max_stored_pct);
-+	if ((u64)atomic64_read(&memcomp_stored_bytes) >= limit) {
++	stored = atomic64_read(&memcomp_stored_bytes);
++	if (stored >= 0 && (u64)stored >= limit) {
 +		*swappiness = 0;
 +		return;
 +	}

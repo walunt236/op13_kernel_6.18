@@ -22,7 +22,6 @@ if mode not in ("follow", "upstream") or len(args) != 1:
     sys.exit(__doc__)
 root = os.path.abspath(args[0])
 fetch_sh = os.path.join(root, "scripts", "fetch.sh")
-workflow = os.path.join(root, ".github", "workflows", "build-local.yml")
 warnings = []
 
 
@@ -154,7 +153,7 @@ for name, _, _, old, sha in rows:
     elif p["kind"] == "var":
         new, n = re.subn(rf'^({p["var"]}_REV=){old}$', lambda m: m.group(1) + sha, new, flags=re.M)
     else:
-        n = 1	# env: exported below
+        sys.exit(f"pins: {name}: unknown kind {p['kind']}")
     if n != 1:
         sys.exit(f"pins: {name}: rewrite matched {n} times")
 if new != text:

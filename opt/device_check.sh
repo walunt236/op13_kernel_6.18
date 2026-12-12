@@ -30,7 +30,7 @@ say boot_completed_s "${b:-unknown (dmesg no longer starts at 0)}"
 
 echo "## kernel"
 cfg() { zcat /proc/config.gz 2>/dev/null | grep -E "^CONFIG_$1=|^# CONFIG_$1 is not set" | head -1; }
-say config "$(cfg LTO_CLANG_THIN) | $(cfg AUTOFDO_CLANG) | $(cfg MODVERSIONS) | $(cfg KSU) | $(cfg NOMOUNT)"
+say config "$(cfg LTO_CLANG_THIN) | $(cfg AUTOFDO_CLANG) | $(cfg MODVERSIONS) | $(cfg KSU) | $(cfg NOMOUNT) | $(cfg MEMCOMP)"
 ctx=$(cat /proc/self/attr/current 2>/dev/null)
 check kernelsu "$([ "$ctx" = u:r:ksu:s0 ] && echo 0 || echo 1)" "$ctx"
 nmod=$(wc -l < /proc/modules)
@@ -97,7 +97,17 @@ for p in /sys/devices/system/cpu/cpufreq/policy*; do
 done
 say mem "$(awk '/^MemTotal|^MemAvailable|^SwapTotal|^SwapFree/ {printf "%s=%dMB ", $1, $2/1024}' /proc/meminfo)"
 # （sh 的整数是 32 位：字节数用 awk 算）
-say zram "$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | grep -oE '\[[a-z0-9-]+\]') disksize=$(awk '{printf "%dMB", $1/1048576}' /sys/block/zram0/disksize 2>/dev/null)"
+if [ -d /sys/block/zram0 ]; then
+	say zram "$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | grep -oE '\[[a-z0-9-]+\]') disksize=$(awk '{printf "%dMB", $1/1048576}' /sys/block/zram0/disksize 2>/dev/null)"
+else
+	say zram "absent"
+fi
+# memcomp（CONFIG_MEMCOMP=y）：zram 关闭时的内存压缩。stat 的三列是字节数，同样用 awk 算
+if [ -r /sys/kernel/mm/memcomp/stat ]; then
+	say memcomp "$(awk -v comp="$(cat /sys/kernel/mm/memcomp/compressor 2>/dev/null || echo unknown)" '{r=$2>0?$1/$2:0; printf "comp=%s stored=%dMB compr=%dMB pool=%dMB ratio=%.2fx", comp, $1/1048576, $2/1048576, $3/1048576, r}' /sys/kernel/mm/memcomp/stat)"
+else
+	say memcomp "absent"
+fi
 say io_scheduler "$(cat /sys/block/sda/queue/scheduler 2>/dev/null)"
 say tcp_congestion "$(cat /proc/sys/net/ipv4/tcp_congestion_control)"
 say loadavg "$(cut -d' ' -f1-3 /proc/loadavg)"
