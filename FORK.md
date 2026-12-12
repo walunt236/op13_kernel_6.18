@@ -50,6 +50,8 @@
 [memcomp](https://github.com/nakixii/linux/tree/memcomp/series-v1) 把回收的匿名页和 shmem 页压缩进 zsmalloc，通过一个专用的 swap entry 类型映射回去，中间没有块设备。移植到 6.18 后，不含写回 swap 的部分。
 
 - 14 个补丁：series 的 10 个提交、6.18 API 适配、Android 的 vendor hook、代替一加 zram_opt 的回收策略、把 PMD 大页拆成 64K 再交给 memcomp。
+- 第 15 个补丁（本 fork）：压缩算法是 lz4 时直接调用内核内置的 `LZ4_compress_default` / `LZ4_decompress_safe`，不再经过 crypto 的 acomp、scomp 两层封装，解压也不再等每 CPU 的解压锁；其他压缩算法仍走原来的路径。内核日志里出现 `using lz4 (direct)` 表示快速路径已生效。异步压缩的那一批前台页仍经 crypto 压缩，不走这条路径。
+- `zsmalloc.o` 和 `memcomp.o` 用 `-O3` 编译（`opt/common_fix.py`，只在性能调整打开时追加）。
 - 开关打开时的配置：`CONFIG_MEMCOMP=y`、`ZRAM=n`、`ZSWAP=n`，压缩算法 lz4（`opt/memcomp/gki.conf`）。同时去掉一加的 hybridswap_zram 和依赖它的 3 个模块（`opt/memcomp/mods-drop.txt`）。没有 zram0 时，ColorOS 不会 swapon。
 - 回收策略的参数在 `/sys/module/memcomp/parameters/`：`kswapd_swappiness`（默认 160）、`direct_swappiness`（默认 60）、`max_stored_pct`（默认 75，压缩池里的数据按压缩前大小计，超过内存的这个比例就停止回收匿名页）。压缩池状态看 `/sys/kernel/mm/memcomp/stat`，三个数分别是压缩前字节、压缩后字节、池占用字节。
 - 测试（`opt/memcomp/test/`，构建和运行方法写在各文件开头）：`mctest.c` 在 QEMU 里作为 init 运行；`mc64k.c` 在真机上检查 64K 大页能否整块压缩、整块读回；`uffd64k.c` 复现 6.6 记录的 64K UFFDIO_MOVE 边界现象；`uffddbg.c` 查看 UFFDIO_MOVE 停在哪里。

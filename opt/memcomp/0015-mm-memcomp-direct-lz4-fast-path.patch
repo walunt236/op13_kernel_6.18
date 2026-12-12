@@ -1,0 +1,186 @@
+From 42fb72e98425c58797b93d00e1392988a4adf4ad Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 22:20:06 +0800
+Subject: [PATCH] mm: memcomp: direct LZ4 fast path for the lz4 compressor
+
+With memcomp.compressor=lz4 every store and every restore goes through the
+crypto acomp/scomp wrappers around LZ4_compress_default() and
+LZ4_decompress_safe(), and restores serialize on the per-CPU
+memcomp_decomp_ctxs local_lock that guards the decompression tfm.  Neither
+layer adds anything for lz4: the kernel's lib/lz4 is built in.
+
+When the built-in LZ4 is available and lz4 is the selected compressor,
+memcomp now calls it directly.  Each compression context gets its own
+LZ4_MEM_COMPRESS work memory, used under the context's lock; a restore
+needs no lock at all.  The switch is a static branch, enabled at the end
+of memcomp_start(); any other compressor, or a kernel without built-in
+LZ4, takes the crypto path unchanged.  A payload LZ4 could not compress
+into the destination is reported as -ENOSPC and stored raw.
+
+The asynchronous foreground batches (the memcomp_async_pool of the
+"compress foreground batches asynchronously" patch) keep compressing
+through their own acomp requests; this patch covers the synchronous
+compression contexts and the restores.
+
+dmesg shows "using lz4 (direct)" when the fast path is on.
+---
+ mm/memcomp.c | 72 +++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 024ddea..d3c3946 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -30,6 +30,7 @@
+ #include <linux/hash.h>
+ #include <linux/init.h>
+ #include <linux/jiffies.h>
++#include <linux/jump_label.h>
+ #include <linux/kobject.h>
+ #include <linux/kref.h>
+ #include <linux/kthread.h>
+@@ -56,6 +57,7 @@
+ #include <linux/swap.h>
+ #include <linux/swapops.h>
+ #include <linux/timekeeping.h>
++#include <linux/vmalloc.h>
+ #include <linux/wait.h>
+ #include <linux/wait_bit.h>
+ #include <linux/writeback.h>
+@@ -64,6 +66,9 @@
+ #include <linux/pgtable.h>
+ #include <linux/xarray.h>
+ #include <linux/zsmalloc.h>
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++#include <linux/lz4.h>
++#endif
+ 
+ #include "swap.h"
+ #include "memcomp/fault_alloc.h"
+@@ -292,6 +297,9 @@ struct memcomp_reclaim_ctx {
+ 	struct mutex lock;
+ 	struct crypto_acomp *tfm;
+ 	unsigned char *dst;
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++	void *lz4_wrkmem;
++#endif
+ 	struct memcomp_ctx_timing_record timing;
+ 	u32 timing_seq[MEMCOMP_RECLAIM_SOURCE_NR];
+ 	bool borrowed;
+@@ -436,6 +444,16 @@ static int memcomp_crypto_run(struct crypto_acomp *tfm, bool compress,
+ 	return ret;
+ }
+ 
++/*
++ * op13 fork: with lz4 as the compressor, call the built-in LZ4 directly,
++ * past the crypto acomp/scomp wrappers and the per-CPU decompression
++ * lock.  Enabled at the end of memcomp_start(); anything else takes the
++ * crypto path.
++ */
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++static DEFINE_STATIC_KEY_FALSE(memcomp_direct_lz4);
++#endif
++
+ static bool memcomp_enabled;
+ static char memcomp_compressor[MEMCOMP_COMPRESSOR_NAME_LEN] =
+ 	MEMCOMP_DEFAULT_COMPRESSOR;
+@@ -1447,6 +1465,15 @@ static int memcomp_decompress_payload(const void *src,
+ 		return 0;
+ 	}
+ 
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++	if (static_branch_likely(&memcomp_direct_lz4)) {
++		ret = LZ4_decompress_safe(src, dst, compressed_len,
++					  PAGE_SIZE);
++		if (ret != PAGE_SIZE)
++			return ret < 0 ? -EINVAL : -EIO;
++		return 0;
++	}
++#endif
+ 	local_lock(&memcomp_decomp_ctxs.lock);
+ 	decomp_ctx = this_cpu_ptr(&memcomp_decomp_ctxs);
+ 	decompressed_len = PAGE_SIZE;
+@@ -2247,8 +2274,24 @@ memcomp_prepare_payload_locked(struct memcomp_reclaim_ctx **ctxp,
+ 	if (staging)
+ 		preempt_disable();
+ 	compress_timing = memcomp_compress_timing_start(timing);
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++	if (static_branch_likely(&memcomp_direct_lz4)) {
++		int out = LZ4_compress_default(src, compressed, src_len,
++						dst_len,
++						ctx->lz4_wrkmem);
++
++		if (out <= 0) {
++			ret = -ENOSPC;
++		} else {
++			dst_len = out;
++			ret = 0;
++		}
++	} else
++#endif
++	{
+ 		ret = memcomp_crypto_run(ctx->tfm, true, src, src_len,
+ 					 compressed, &dst_len);
++	}
+ 	ret = memcomp_compress_result(ret, &dst_len, src_len);
+ 	if (!ret)
+ 		raw_reason = memcomp_payload_raw_reason(dst_len, src_len,
+@@ -3120,6 +3163,10 @@ static void memcomp_destroy_comp_ctxs(void)
+ 		}
+ 		kfree(ctx->dst);
+ 		ctx->dst = NULL;
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++		kvfree(ctx->lz4_wrkmem);
++		ctx->lz4_wrkmem = NULL;
++#endif
+ 	}
+ 	memcomp_nr_comp_ctxs = 0;
+ 	memcomp_nr_reserved_comp_ctxs = 0;
+@@ -3156,6 +3203,12 @@ static int memcomp_start(void)
+ 	int ret = -ENOMEM;
+ 	int cpu;
+ 	int i;
++	bool use_direct_lz4 = false;
++
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++	if (!strcmp(memcomp_compressor, "lz4"))
++		use_direct_lz4 = true;
++#endif
+ 
+ 	for (i = 0; i < MAX_NUMNODES; i++) {
+ 		spin_lock_init(&memcomp_lrus[i].lock);
+@@ -3198,6 +3251,18 @@ static int memcomp_start(void)
+ 			ctx->tfm = NULL;
+ 			break;
+ 		}
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++		if (use_direct_lz4) {
++			ctx->lz4_wrkmem = kvmalloc(LZ4_MEM_COMPRESS, GFP_KERNEL);
++			if (!ctx->lz4_wrkmem) {
++				kfree(ctx->dst);
++				ctx->dst = NULL;
++				crypto_free_acomp(ctx->tfm);
++				ctx->tfm = NULL;
++				break;
++			}
++		}
++#endif
+ 		memcomp_nr_comp_ctxs++;
+ 		__set_bit(i, &memcomp_comp_ctx_all);
+ 	}
+@@ -3273,9 +3338,14 @@ static int memcomp_start(void)
+ 		shrinker_register(memcomp_meta_shrinker);
+ 	}
+ 	memcomp_async_init(&memcomp_async_pool, memcomp_compressor);
++#if IS_ENABLED(CONFIG_LZ4_COMPRESS) && IS_ENABLED(CONFIG_LZ4_DECOMPRESS)
++	if (use_direct_lz4)
++		static_branch_enable(&memcomp_direct_lz4);
++#endif
+ 	/* Make every initialized resource visible before enabling callers. */
+ 	smp_store_release(&memcomp_enabled, true);
+-	pr_info("using %s\n", memcomp_compressor);
++	pr_info("using %s%s\n", memcomp_compressor,
++		 use_direct_lz4 ? " (direct)" : "");
+ 
+ 	return 0;
+ 

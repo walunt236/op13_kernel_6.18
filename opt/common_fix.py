@@ -37,4 +37,22 @@ edit("arch/arm64/kernel/cpufeature.c",
 
 # 缺页重试（Barry Song v2 的 1、2、4、5）已进上游：tools/perf_tune.py 的 fault_retry()（上游 53b58f4，
 # OP13_PERF=1 时施加），这里不再重复
+
+# memcomp / zsmalloc -O3：上游 tools/perf_tune.py 的 -O3 名单里没有这两个文件。名单的标记不在（OP13_PERF=0）就
+# 跳过，不报错；memcomp.c 只在 memcomp 打开时存在
+_MK = "mm/Makefile"
+_MK_MARK = "# op13 fork: memcomp/zsmalloc -O3 (opt/common_fix.py)"
+_mk_path = os.path.join(C, _MK)
+with open(_mk_path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+    _mk = f.read()
+if "# op13 perf: -O3 (tools/perf_tune.py)" in _mk and _MK_MARK not in _mk:
+    if not _mk.endswith("\n"):
+        _mk += "\n"
+    _mk += "\n" + _MK_MARK + "\n" + "CFLAGS_zsmalloc.o += -O3 -mno-global-merge\n"
+    if os.path.exists(os.path.join(C, "mm/memcomp.c")):
+        _mk += "CFLAGS_memcomp.o += -O3 -mno-global-merge\n"
+    with open(_mk_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        f.write(_mk)
+    changed.append(_MK)
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))
