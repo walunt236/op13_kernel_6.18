@@ -1,0 +1,354 @@
+From 6d1c2b0f0d9a7c9e6b1f3a5c7e9d1b3f5a7c9e01 Mon Sep 17 00:00:00 2001
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 23:58:00 +0800
+Subject: [PATCH] mm: folio_zero_user: clear page ranges (Linux 7.0 rebase for
+ ACK 6.18.67)
+
+反移植 Linux 7.0 的 folio_zero_user 连续页清零系列（Ankur Arora / David
+Hildenbrand，v11）到 ACK 6.18.67，并给 arm64 补上 clear_pages()，让
+PROCESS_PAGES_NON_PREEMPT_BATCH 取批量值（SZ_32M >> PAGE_SHIFT，4K 页即 8192）
+而不是无 clear_pages() 时回退的 1。
+
+来源提交（按应用顺序）：
+  8e38607aa4aa treewide: provide a generic clear_user_page() variant
+  62a9f5a85b98 mm: provide clear_pages()/clear_user_pages()
+  8d846b723e57 mm: provide clear_user_highpages()
+  9890ecab6ad9 mm: folio_zero_user: clear pages in order
+  94962b2628e6 mm: folio_zero_user: clear page ranges
+  93552c9a3350 mm: folio_zero_user: cache neighbouring pages
+
+与上游的差异（rebase 时手工处理的地方）：
+  - arch/arm64/include/asm/page.h：只删 clear_user_page() 宏（改由
+    include/linux/highmem.h 的通用实现提供）；ACK 的 tag_clear_highpages() 已是
+    3 参（MTE 选 DC ZVA 还是 STGM），保持原样不动。另加 arm64 的 clear_pages()：
+    连续区间逐页 clear_page()，交给处理器一个完整区段。
+  - include/linux/highmem.h：8e38607a 的通用 clear_user_page()、62a9f5a8 的
+    clear_user_pages()、8d846b72 的 clear_user_highpages() 合到同一段
+    （上游分三次提交，hunk 上下文按 6.18 重算）。
+  - include/linux/mm.h：clear_pages() 回退定义与 PROCESS_PAGES_NON_PREEMPT_BATCH
+    插在 clear_page_guard() 之后（6.18 行号不同，内容一致）。
+  - mm/memory.c：9890ecab/94962b26/93552c9a 依次落地，clear_gigantic_page() 与
+    clear_subpage() 合并为 clear_contig_highpages()；process_huge_page() 保留给
+    copy 路径。
+
+arm64 不开 CONFIG_HIGHMEM、也不自定义 clear_user_highpage()，所以
+clear_user_highpages() -> clear_user_pages() -> clear_pages() 一路走到本补丁新增的
+实现，批量值生效。不导出任何符号，改的都在头文件与本文件内，不影响 ABI。
+---
+ arch/arm64/include/asm/page.h | 15 ++++++-
+ include/linux/highmem.h       | 99 ++++++++++++++++++++++++++++++++++++++++++-
+ include/linux/mm.h            | 55 ++++++++++++++++++++++++
+ mm/memory.c                   | 75 +++++++++++++++++++++++---------
+ 4 files changed, 223 insertions(+), 21 deletions(-)
+
+diff --git a/arch/arm64/include/asm/page.h b/arch/arm64/include/asm/page.h
+index 5062d87..78daa43 100644
+--- a/arch/arm64/include/asm/page.h
++++ b/arch/arm64/include/asm/page.h
+@@ -36,7 +36,20 @@ struct folio *vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma,
+ bool tag_clear_highpages(struct page *to, int numpages, bool clear_pages);
+ #define __HAVE_ARCH_TAG_CLEAR_HIGHPAGES
+ 
+-#define clear_user_page(page, vaddr, pg)	clear_page(page)
++/*
++ * op13 fork: clear_pages() —— Linux 7.0 folio_zero_user 连续页清零的 arm64 落地
++ * （opt/patches/0001-mm-folio-zero-user-clear-page-ranges.patch）。把一段连续区间一次交给
++ * 处理器，DC ZVA 的批量路径（mops）才有机会生效；clear_page() 本身仍是逐页清零。
++ */
++static inline void clear_pages(void *addr, unsigned int npages)
++{
++	unsigned int i;
++
++	for (i = 0; i < npages; i++)
++		clear_page((char *)addr + ((unsigned long)i << PAGE_SHIFT));
++}
++#define clear_pages clear_pages
++
+ #define copy_user_page(to, from, vaddr, pg)	copy_page(to, from)
+ 
+ typedef struct page *pgtable_t;
+diff --git a/include/linux/highmem.h b/include/linux/highmem.h
+index 518cb1f..ca0b04e 100644
+--- a/include/linux/highmem.h
++++ b/include/linux/highmem.h
+@@ -197,15 +197,112 @@ static inline void invalidate_kernel_vmap_range(void *vaddr, int size)
+ }
+ #endif
+ 
+-/* when CONFIG_HIGHMEM is not set these will be plain clear/copy_page */
+ #ifndef clear_user_highpage
++#ifndef clear_user_page
++/**
++ * clear_user_page() - clear a page to be mapped to user space
++ * @addr: the address of the page
++ * @vaddr: the address of the user mapping
++ * @page: the page
++ *
++ * We condition the definition of clear_user_page() on the architecture
++ * not having a custom clear_user_highpage(). That's because if there
++ * is some special flushing needed for clear_user_highpage() then it
++ * is likely that clear_user_page() also needs some magic. And, since
++ * our only caller is the generic clear_user_highpage(), not defining
++ * is not much of a loss.
++ */
++static inline void clear_user_page(void *addr, unsigned long vaddr, struct page *page)
++{
++	clear_page(addr);
++}
++#endif
++
++/**
++ * clear_user_pages() - clear a page range to be mapped to user space
++ * @addr: start address
++ * @vaddr: start address of the user mapping
++ * @page: start page
++ * @npages: number of pages
++ *
++ * Assumes that the region (@addr, +@npages) has been validated
++ * already so this does no exception handling.
++ *
++ * If the architecture provides a clear_user_page(), use that;
++ * otherwise, we can safely use clear_pages().
++ */
++static inline void clear_user_pages(void *addr, unsigned long vaddr,
++		struct page *page, unsigned int npages)
++{
++
++#ifdef clear_user_page
++	do {
++		clear_user_page(addr, vaddr, page);
++		addr += PAGE_SIZE;
++		vaddr += PAGE_SIZE;
++		page++;
++	} while (--npages);
++#else
++	/*
++	 * Prefer clear_pages() to allow for architectural optimizations
++	 * when operating on contiguous page ranges.
++	 */
++	clear_pages(addr, npages);
++#endif
++}
++
++/**
++ * clear_user_highpage() - clear a page to be mapped to user space
++ * @page: start page
++ * @vaddr: start address of the user mapping
++ *
++ * With !CONFIG_HIGHMEM this (and the copy_user_highpage() below) will
++ * be plain clear_user_page() (and copy_user_page()).
++ */
+ static inline void clear_user_highpage(struct page *page, unsigned long vaddr)
+ {
+ 	void *addr = kmap_local_page(page);
+ 	clear_user_page(addr, vaddr, page);
+ 	kunmap_local(addr);
+ }
++#endif /* clear_user_highpage */
++
++/**
++ * clear_user_highpages() - clear a page range to be mapped to user space
++ * @page: start page
++ * @vaddr: start address of the user mapping
++ * @npages: number of pages
++ *
++ * Assumes that all the pages in the region (@page, +@npages) are valid
++ * so this does no exception handling.
++ */
++static inline void clear_user_highpages(struct page *page, unsigned long vaddr,
++		unsigned int npages)
++{
++
++#if defined(clear_user_highpage) || defined(CONFIG_HIGHMEM)
++	/*
++	 * An architecture defined clear_user_highpage() implies special
++	 * handling is needed.
++	 *
++	 * So we use that or, the generic variant if CONFIG_HIGHMEM is
++	 * enabled.
++	 */
++	do {
++		clear_user_highpage(page, vaddr);
++		vaddr += PAGE_SIZE;
++		page++;
++	} while (--npages);
++#else
++
++	/*
++	 * Prefer clear_user_pages() to allow for architectural optimizations
++	 * when operating on contiguous page ranges.
++	 */
++	clear_user_pages(page_address(page), vaddr, page, npages);
+ #endif
++}
++
+ 
+ #ifndef vma_alloc_zeroed_movable_folio
+ /**
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+index 69544df..a9fdc02 100644
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -4149,6 +4149,61 @@ static inline void clear_page_guard(struct zone *zone, struct page *page,
+ 				unsigned int order) {}
+ #endif	/* CONFIG_DEBUG_PAGEALLOC */
+ 
++#ifndef clear_pages
++/**
++ * clear_pages() - clear a page range for kernel-internal use.
++ * @addr: start address
++ * @npages: number of pages
++ *
++ * Use clear_user_pages() instead when clearing a page range to be
++ * mapped to user space.
++ *
++ * Does absolutely no exception handling.
++ *
++ * Note that even though the clearing operation is preemptible, clear_pages()
++ * does not (and on architectures where it reduces to a few long-running
++ * instructions, might not be able to) call cond_resched() to check if
++ * rescheduling is required.
++ *
++ * When running under preemptible models this is not a problem. Under
++ * cooperatively scheduled models, however, the caller is expected to
++ * limit @npages to no more than PROCESS_PAGES_NON_PREEMPT_BATCH.
++ */
++static inline void clear_pages(void *addr, unsigned int npages)
++{
++	do {
++		clear_page(addr);
++		addr += PAGE_SIZE;
++	} while (--npages);
++}
++#endif
++
++#ifndef PROCESS_PAGES_NON_PREEMPT_BATCH
++#ifdef clear_pages
++/*
++ * The architecture defines clear_pages(), and we assume that it is
++ * generally "fast". So choose a batch size large enough to allow the processor
++ * headroom for optimizing the operation and yet small enough that we see
++ * reasonable preemption latency for when this optimization is not possible
++ * (ex. slow microarchitectures, memory bandwidth saturation.)
++ *
++ * With a value of 32MB and assuming a memory bandwidth of ~10GBps, this should
++ * result in worst case preemption latency of around 3ms when clearing pages.
++ *
++ * (See comment above clear_pages() for why preemption latency is a concern
++ * here.)
++ */
++#define PROCESS_PAGES_NON_PREEMPT_BATCH		(SZ_32M >> PAGE_SHIFT)
++#else /* !clear_pages */
++/*
++ * The architecture does not provide a clear_pages() implementation. Assume
++ * that clear_page() -- which clear_pages() will fallback to -- is relatively
++ * slow and choose a small value for PROCESS_PAGES_NON_PREEMPT_BATCH.
++ */
++#define PROCESS_PAGES_NON_PREEMPT_BATCH		1
++#endif
++#endif
++
+ #ifdef __HAVE_ARCH_GATE_AREA
+ extern struct vm_area_struct *get_gate_vma(struct mm_struct *mm);
+ extern int in_gate_area_no_mm(unsigned long addr);
+diff --git a/mm/memory.c b/mm/memory.c
+index 7fb6f54..c60c2f4 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -7350,40 +7350,77 @@ static inline int process_huge_page(
+ 	return 0;
+ }
+ 
+-static void clear_gigantic_page(struct folio *folio, unsigned long addr_hint,
+-				unsigned int nr_pages)
++static void clear_contig_highpages(struct page *page, unsigned long addr,
++				   unsigned int nr_pages)
+ {
+-	unsigned long addr = ALIGN_DOWN(addr_hint, folio_size(folio));
+-	int i;
++	unsigned int i, count;
++	/*
++	 * When clearing we want to operate on the largest extent possible to
++	 * allow for architecture specific extent based optimizations.
++	 *
++	 * However, since clear_user_highpages() (and primitives clear_user_pages(),
++	 * clear_pages()), do not call cond_resched(), limit the unit size when
++	 * running under non-preemptible scheduling models.
++	 */
++	const unsigned int unit = preempt_model_preemptible() ?
++				   nr_pages : PROCESS_PAGES_NON_PREEMPT_BATCH;
+ 
+ 	might_sleep();
+-	for (i = 0; i < nr_pages; i++) {
++
++	for (i = 0; i < nr_pages; i += count) {
+ 		cond_resched();
+-		clear_user_highpage(folio_page(folio, i), addr + i * PAGE_SIZE);
++
++		count = min(unit, nr_pages - i);
++		clear_user_highpages(page + i, addr + i * PAGE_SIZE, count);
+ 	}
+ }
+ 
+-static int clear_subpage(unsigned long addr, int idx, void *arg)
+-{
+-	struct folio *folio = arg;
+-
+-	clear_user_highpage(folio_page(folio, idx), addr);
+-	return 0;
+-}
++/*
++ * When zeroing a folio, we want to differentiate between pages in the
++ * vicinity of the faulting address where we have spatial and temporal
++ * locality, and those far away where we don't.
++ *
++ * Use a radius of 2 for determining the local neighbourhood.
++ */
++#define FOLIO_ZERO_LOCALITY_RADIUS	2
+ 
+ /**
+  * folio_zero_user - Zero a folio which will be mapped to userspace.
+  * @folio: The folio to zero.
+- * @addr_hint: The address will be accessed or the base address if uncelar.
++ * @addr_hint: The address accessed by the user or the base address.
+  */
+ void folio_zero_user(struct folio *folio, unsigned long addr_hint)
+ {
+-	unsigned int nr_pages = folio_nr_pages(folio);
++	const unsigned long base_addr = ALIGN_DOWN(addr_hint, folio_size(folio));
++	const long fault_idx = (addr_hint - base_addr) / PAGE_SIZE;
++	const struct range pg = DEFINE_RANGE(0, folio_nr_pages(folio) - 1);
++	const int radius = FOLIO_ZERO_LOCALITY_RADIUS;
++	struct range r[3];
++	int i;
+ 
+-	if (unlikely(nr_pages > MAX_ORDER_NR_PAGES))
+-		clear_gigantic_page(folio, addr_hint, nr_pages);
+-	else
+-		process_huge_page(addr_hint, nr_pages, clear_subpage, folio);
++	/*
++	 * Faulting page and its immediate neighbourhood. Will be cleared at the
++	 * end to keep its cachelines hot.
++	 */
++	r[2] = DEFINE_RANGE(clamp_t(s64, fault_idx - radius, pg.start, pg.end),
++			    clamp_t(s64, fault_idx + radius, pg.start, pg.end));
++
++	/* Region to the left of the fault */
++	r[1] = DEFINE_RANGE(pg.start,
++			    clamp_t(s64, r[2].start - 1, pg.start - 1, r[2].start));
++
++	/* Region to the right of the fault: always valid for the common fault_idx=0 case. */
++	r[0] = DEFINE_RANGE(clamp_t(s64, r[2].end + 1, r[2].end, pg.end + 1),
++			    pg.end);
++
++	for (i = 0; i < ARRAY_SIZE(r); i++) {
++		const unsigned long addr = base_addr + r[i].start * PAGE_SIZE;
++		const unsigned int nr_pages = range_len(&r[i]);
++		struct page *page = folio_page(folio, r[i].start);
++
++		if (nr_pages > 0)
++			clear_contig_highpages(page, addr, nr_pages);
++	}
+ }
+ 
+ static int copy_user_gigantic_page(struct folio *dst, struct folio *src,

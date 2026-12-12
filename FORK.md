@@ -16,6 +16,7 @@
 | GKI 小改动 | Oryon 按 BBML2 no-abort 处理（实验）。page fault 等 I/O 后仍在 per-VMA 锁下重试（Barry Song v2 的 1、2、4、5）已合入上游，由上游 `tools/perf_tune.py` 施加（`OP13_PERF=1`） | `opt/common_fix.py` |
 | 热路径 `-O3` | 上游 `tools/perf_tune.py` 的 `-O3` 名单之外的补充：`mm/{vma,mmap,huge_memory,madvise}.o`、`arch/arm64/mm/contpte.o`，以及打开 memcomp 时的 `zsmalloc.o`、`memcomp.o`。同样只在 `OP13_PERF=1`（名单标记存在）时追加 | `opt/common_fix.py` |
 | SLUB sheaves | 6.18 只给 vma、maple_node 开了每 CPU sheaf（容量 32）；这里给 `dentry`、`filp`、`skbuff_head_cache` 也开容量 32，减少热 cache 的 slab freelist 争用。`bfilp` 保持默认；`slub_debug` 打开时内核忽略该参数 | `opt/common_fix.py` |
+| `opt/patches/` | Linux 7.0 的 `folio_zero_user` 连续页清零（Ankur Arora v11，6 个上游提交）反移植到 6.18.67：清零按连续区段下发，不再逐页交错；arm64 另加 `clear_pages()`，使 `PROCESS_PAGES_NON_PREEMPT_BATCH` 取批量值（32 MiB）而非回退的 1。`OP13_PERF=1` 时由 `tools/prep_common.sh` 按序 `git apply` | `opt/patches/`、`opt/apply_inject.py` |
 | 驱动修复 | 日志限频（含面板命令跟踪的日志）都已合入上游 `scripts/vendor_fix.py`。`opt/vendor_fix.py` 目前没有条目，框架留给本 fork 以后独有的驱动修复 | `opt/vendor_fix.py` |
 | 网络 | TTL/HL 改写、IPv6 NAT、ipset 等 netfilter 开关已进上游 `tools/config_gki.sh`，由上游打开并核对 | 无（上游 `tools/config_gki.sh`） |
 | 模块裁剪 | 用不到的模块不编、不进镜像 | `opt/mods-drop.txt` |
