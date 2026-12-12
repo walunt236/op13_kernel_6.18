@@ -13,9 +13,9 @@
 |:--|:--|:--|
 | KernelSU | 官方 tiann/KernelSU 编进内核，不是可加载模块；HMBird 管理器在 init.rc 片段里永久关闭 | `opt/apply_inject.py`、`opt/ksu_rc.py` |
 | ThinLTO | 保留（上游已去掉）；`MODVERSIONS` 随之关闭，gki_only 由 ABI 指纹护栏把关 | `opt/thinlto.py`、`opt/gki.conf` |
-| GKI 小改动 | Oryon 按 BBML2 no-abort 处理（实验）；page fault 等 I/O 后仍在 per-VMA 锁下重试（Barry Song v2 的 1、2、4、5） | `opt/common_fix.py` |
-| 驱动修复 | 面板命令跟踪的两条日志限频。其余的（Wi-Fi kCFI 重启 panic、充电 plc、vblank、日志限频、binder）出自本 fork，已合入上游的 `scripts/vendor_fix.py` 和 `tools/prep_common.sh` | `opt/vendor_fix.py` |
-| 网络 | TTL/HL 改写、IPv6 NAT、ipset 等 netfilter 选项 | `opt/gki.conf` |
+| GKI 小改动 | Oryon 按 BBML2 no-abort 处理（实验）。page fault 等 I/O 后仍在 per-VMA 锁下重试（Barry Song v2 的 1、2、4、5）已合入上游，由上游 `tools/perf_tune.py` 施加（`OP13_PERF=1`） | `opt/common_fix.py` |
+| 驱动修复 | 日志限频（含面板命令跟踪的日志）都已合入上游 `scripts/vendor_fix.py`。`opt/vendor_fix.py` 目前没有条目，框架留给本 fork 以后独有的驱动修复 | `opt/vendor_fix.py` |
+| 网络 | TTL/HL 改写、IPv6 NAT、ipset 等 netfilter 开关已进上游 `tools/config_gki.sh`，由上游打开并核对 | 无（上游 `tools/config_gki.sh`） |
 | 模块裁剪 | 用不到的模块不编、不进镜像 | `opt/mods-drop.txt` |
 | AVB | 96 MiB 直刷镜像，AVB 属性取自原厂 vbmeta | `opt/pack_avb.sh`、`opt/avb-props.conf` |
 | memcomp（实验，默认关） | 匿名页和 shmem 压缩后存内存、不经过 swap，代替 zram | `opt/memcomp/` |

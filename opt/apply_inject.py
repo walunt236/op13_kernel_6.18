@@ -214,6 +214,7 @@ fi
 # 上游 scripts/oplus_fix.py 对 op13 树的修复，oplus_fix.py 找不到原文时会静默跳过：
 # 模块要么悄悄回退成 op15 版，要么（GSI）照样编过但少了修复。prepare（或缓存恢复）之后逐条核对，
 # 没落到 op13 树里就中止。每行：<树内路径>|<必须包含的文本>，文本以 ! 开头表示必须不包含。
+# 面板命令跟踪两条日志的限频由上游 scripts/vendor_fix.py 施加（上游 53b58f4），标记是它的 "op13: rate-limited"
 op13_fix_ok=1
 while IFS='|' read -r _rel _want; do
 	[ -n "$_rel" ] || continue
@@ -228,7 +229,7 @@ while IFS='|' read -r _rel _want; do
 done <<'OP13FIX'
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ch->props.err_cb)
 vendor/qcom/opensource/dataipa/drivers/platform/msm/gsi/gsi.c|if (ev->props.err_cb)
-vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13 fork: rate-limited
+vendor/qcom/opensource/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c|op13: rate-limited
 OP13FIX
 [ -n "$op13_fix_ok" ] || { echo "build_vendor: opt 修复检查失败（见上），中止"; exit 1; }
 echo "build_vendor: opt 修复检查通过（op13 树）"
@@ -451,6 +452,33 @@ def patch_build_bootimg():
     if old_relink in s:
         s = s.replace(old_relink, "# [opt] skipped unused boot.img relink", 1)
         print("[opt] build_bootimg.sh: 跳过 boot.img 的二次 relink")
+    # 上游 9080d0e 起，build_bootimg.sh 自己给 boot-full.img 和 boot.img 加 AVB hash footer：下载 avbtool 和测试
+    # 密钥，按 device/op13/stock/avb-boot.txt 的属性封装。本 fork 保留自己的封装链路：这里产出不带 footer 的
+    # 裸包，CI 里由 opt/pack_avb.sh 封装成可直刷的镜像，裸包和封装包分开存。所以把上游的 4 行调用逐行注释掉
+    # （下载 2 行、封装 2 行）；avb_get / avb_footer 的函数定义、avb-boot.txt 的属性读取和校验不下载、不写
+    # 文件、保持不动。CONFIG_CMDLINE 的编入与还原也原样保留。每行必须正好一处，否则中止。
+    # 匹配按整行进行（前面是换行）：已注释的行以原行为结尾，不按行首匹配的话会被再注释一遍
+    avb_prefix = "# [opt] skipped: opt/pack_avb.sh packs the flashable image: "
+    avb_skipped = 0
+    for line in (
+        'avb_get avbtool.py e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b "$AVB/avbtool.py"',
+        'avb_get test/data/testkey_rsa4096.pem 6a224754880a57ab9cbd308267cd157d94cf05a1c8cb851aec4090e045d24121 '
+        '"$AVB/testkey_rsa4096.pem"',
+        'avb_footer "$B/boot-full.img"',
+        'avb_footer "$B/boot.img"',
+    ):
+        if s.count("\n" + avb_prefix + line) == 1 and s.count("\n" + line) == 0:
+            continue
+        if s.count("\n" + line) != 1:
+            raise SystemExit(f"[opt] build_bootimg.sh: AVB 行锚点 count != 1: {line.split()[0]} {line.split()[1]}")
+        s = s.replace("\n" + line, "\n" + avb_prefix + line, 1)
+        avb_skipped += 1
+    # 改完之后不能再有未注释的 avb_get / avb_footer 调用（函数定义行是 "名字() {"，不以此为前缀）
+    for ln in s.split("\n"):
+        if ln.startswith(("avb_get ", "avb_footer ")):
+            raise SystemExit(f"[opt] build_bootimg.sh: 仍有未注释的 AVB 调用: {ln}")
+    if avb_skipped:
+        print(f"[opt] build_bootimg.sh: 跳过上游的 AVB 调用 {avb_skipped} 行（avb_get ×2、avb_footer ×2；封装由 opt/pack_avb.sh 完成）")
     old_report = ('ls -la "$B/boot.img" | awk \'{print "build_bootimg: boot.img", $5, "bytes"}\'\n'
                   'sha256sum "$B/boot.img" | cut -c1-16\n')
     if old_report in s:

@@ -6,6 +6,10 @@ scripts/vendor_fix.py 没有的。
 本文件在它之后、存入 vendor-prep-cache 之前调用（opt/apply_inject.py），scripts/build_display.sh 从这棵树拷显示
 驱动，所以显示驱动的修复也在这里生效。每条修复在每个匹配文件里锚点必须正好一处，否则中止；不带 --if-present 时
 一个匹配文件都没有也中止。落地另由 build_vendor 的 opt 修复检查核对。
+
+面板命令跟踪两条日志（ADFR_INFO、OPLUS_DSI_INFO 的 dsi_cmd）的限频已合入上游 scripts/vendor_fix.py 的 RL_WRAP
+（上游 53b58f4，标记 "op13: rate-limited"），在 op13 树上由它施加；本文件的 RL_WRAP 现为空，框架留着放本 fork
+以后独有的驱动修复。往 RL_WRAP 加条目时，标记是 "op13 fork: rate-limited"，和上游的不同。
 """
 import os
 import pathlib
@@ -38,14 +42,7 @@ FIXES = []
 RL_MARK = "/* op13 fork: rate-limited (opt/vendor_fix.py) */"
 RL_COND = ("({ static struct ratelimit_state op13_rs = RATELIMIT_STATE_INIT_FLAGS(op13_rs, 60 * HZ, 3, "
            "RATELIMIT_MSG_ON_RELEASE); __ratelimit(&op13_rs); })")
-RL_WRAP = [
-    # 显示：面板命令跟踪里真正在刷屏的两条（run #54 开机 2 分钟 22 + 23 行：ADFR 最低帧率命令和其余面板命令各
-    # 一条）。上游限了同一函数里的 OPLUS_DSI_DEBUG_DCS 与 ADFR_DEBUG 两条，那两条只在调试开关打开时才走
-    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
-     'ADFR_INFO("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
-    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
-     'OPLUS_DSI_INFO("[%s] dsi_cmd: %s\\n", panel->oplus_panel.vendor_name,'),
-]
+RL_WRAP = []
 
 
 def stmt_end(t, i):
