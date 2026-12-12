@@ -146,9 +146,12 @@ else
 	mkdir -p "$VPCACHE"
 fi
 vp_key() {
-	# v2: 键版本号——v1 缓存保存时 Kbuild 与工作树共享 inode，已被 vendor_kbuild.py 原地改写，换键作废
-	local h="v2" r rev f
-	for r in "$ROOT/src/mods8750" "$ROOT/src/mods8850" "$ROOT/src/touch-drivers" "$ROOT/src/msm8750"; do
+	# v3: 键版本号——v1 缓存保存时 Kbuild 与工作树共享 inode，已被 vendor_kbuild.py 原地改写，换键作废；
+	# v2 缓存保存时 src/soc 没进键（prepare 的 oplus_overlay 扫 src/soc/include 并链接 pinctrl-msm.h，
+	# ref_8550 换了它而 out/soc-kconfig/.config 没变时缓存不失效），且 op15 缓存存的是 vendor_fix.py
+	# --only qcacld 之前的树（它 open(p,"w") 原地写 .c，经硬链接改写了缓存）。两者都已修，换键作废
+	local h="v3" r rev f
+	for r in "$ROOT/src/mods8750" "$ROOT/src/mods8850" "$ROOT/src/touch-drivers" "$ROOT/src/msm8750" "$ROOT/src/soc"; do
 		rev=$(git -C "$r" rev-parse HEAD 2>/dev/null) || return 1
 		h="$h$rev"
 	done
@@ -244,7 +247,10 @@ if [ -n "$VK2" ] && vp_restore "$P2" "op15-$VK2"; then
 else
 	rm -rf "$P2"
 	prepare "$P2" "$ROOT/src/mods8850" 6.12
-	# （它的 Wi-Fi 修复由上游的 scripts/vendor_fix.py --only qcacld 打，紧跟在后面，并由上游核对）
+	# Wi-Fi comes from this tree (check_op15_fallback.sh): its log floods too (scripts/vendor_fix.py)。
+	# 它 open(p,"w") 原地写 .c，而 vp_save 用 cp -al 硬链接：必须先打完补丁再存缓存，
+	# 否则补丁经硬链接改写缓存里的 .c（缓存命中时又打一遍）。缓存里的树已带上这个修复
+	python3 -I "$ROOT/scripts/vendor_fix.py" --only qcacld "$P2/tree"
 	if [ -n "$VK2" ]; then
 		vp_save "$P2" "op15-$VK2"
 	fi
@@ -428,7 +434,11 @@ def patch_build_vendor():
         if "msm8750" not in blk_p1 or blk_p1.rstrip().endswith("\\"):
             raise SystemExit("[opt] build_vendor.sh: build P1 命令解析异常")
         s = s[:m.start()] + VENDOR_CACHE_TAIL.replace("__BUILD__", blk_p1) + s[m.end():]
-        m2 = _re.search(r'^[ \t]*P2=\$W/op15\n([ \t]*prepare "\$P2" "\$ROOT/src/mods8850" 6\.12\n)', s, _re.M)
+        m2 = _re.search(
+            r'^[ \t]*P2=\$W/op15\n'
+            r'([ \t]*prepare "\$P2" "\$ROOT/src/mods8850" 6\.12\n'
+            r'[ \t]*# Wi-Fi comes from this tree[^\n]*\n'
+            r'[ \t]*python3 -I "\$ROOT/scripts/vendor_fix\.py" --only qcacld "\$P2/tree"\n)', s, _re.M)
         if not m2:
             raise SystemExit("[opt] build_vendor.sh: 未找到 P2 prepare 锚点")
         s = s[:m2.start()] + m2.group(0).split('prepare')[0] + VENDOR_CACHE_P2 + s[m2.end():]

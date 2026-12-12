@@ -104,6 +104,7 @@ jobs:
             echo "clean_build=true：已清理 vendor-prep-cache（下次 full 重新生成）"
             git -C src/soc clean -fdq 2>/dev/null || true
             [ -d src/common/.git ] && { git -C src/common checkout -- .; git -C src/common clean -fdq; } || true
+            [ -d src/KernelSU-LKM/.git ] && git -C src/KernelSU-LKM checkout -q -- kernel/runtime/ksud_integration.c 2>/dev/null || true
           fi
 
           echo "=== 工具链 ==="
@@ -170,6 +171,7 @@ jobs:
           fi
           # 已有源码目录与 fetch.sh 锁定版本不符时删掉重拉（fetch.sh 只看目录在不在，不核对版本）
           bash opt/check_pins.sh
+          [ -d src/KernelSU-LKM/.git ] && git -C src/KernelSU-LKM checkout -q -- kernel/runtime/ksud_integration.c 2>/dev/null || true
           bash scripts/fetch.sh
 
           # NoMount 由上游 scripts/fetch.sh 拉取（完整历史：它的版本号是 git rev-list --count）、tools/prep_common.sh 内置
@@ -374,6 +376,7 @@ jobs:
         run: |
           git checkout -- scripts/ tools/
           git diff --stat -- scripts/ tools/
+          [ -d src/KernelSU-LKM/.git ] && git -C src/KernelSU-LKM checkout -q -- kernel/runtime/ksud_integration.c 2>/dev/null || true
 
       - name: Collect
         id: collect
