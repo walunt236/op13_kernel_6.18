@@ -1,0 +1,11 @@
+# The stock boot image's AVB properties (scripts/build_bootimg.sh puts them in the boot images' hash
+# footer), as walunt236/op13_kernel_6.18 packs his flashable image (opt/pack_avb.sh, opt/avb-props.conf,
+# device/op13/stock/avb-stock.txt; 3fecb88). A flashed boot's os_version and security_patch are what
+# the bootloader reports to the TEE (KeyMint) as boot's OS version and patch level: without them a
+# flashed kernel stopped at the ColorOS logo and restarted into recovery (test-83 to test-85, 广胡),
+# while `fastboot boot` ran fine. These are the stock boot's own (boot's: init_boot's os_version is 17),
+# as the active slot's vbmeta records them on ColorOS CPH2653_17.0.1.202 (2026-11-01 patch); walunt's
+# image with them flashes on ColorOS 17. A ROM update that raises boot's patch level means a new value.
+os_version=15
+security_patch=2026-11-01
+fingerprint=qti/sun/sun:15/AP3A.240617.008/1794502610568:user/release-keys

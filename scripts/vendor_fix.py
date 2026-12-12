@@ -219,6 +219,12 @@ RL_WRAP = [
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c", 'OPLUS_DSI_DEBUG_DCS("dsi_cmd: %s\\n", buf);'),
     ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
      'ADFR_DEBUG("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
+    # (that one prints only with oplus_adfr_idle_min_fps_log set; the same function's next two print
+    # on every panel command: 22 + 23 lines in a boot's first two minutes; walunt236, f1d4ff8)
+    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
+     'ADFR_INFO("[%s] dsi_cmd: %s, count=%d\\n", panel->oplus_panel.vendor_name,'),
+    ("**/display-drivers/oplus/SM8750/oplus_display_panel_cmd.c",
+     'OPLUS_DSI_INFO("[%s] dsi_cmd: %s\\n", panel->oplus_panel.vendor_name,'),
     ("**/display-drivers/oplus/SM8750/oplus_display_bl.c",
      'OPLUS_DSI_INFO("bl_lvl=%u, read panel reg of 52=%u\\n", bl_lvl, bl_52_lvl);'),
     ("**/display-drivers/oplus/SM8750/oplus_display_bl.c", 'DSI_INFO("invalid disable_delay_bl_count\\n");'),

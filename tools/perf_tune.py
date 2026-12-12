@@ -252,6 +252,66 @@ def tunables():
     edit("init/Kconfig.gki", "        select CAN_RX_OFFLOAD\n", "        select CAN_RX_OFFLOAD if (CAN_DEV && CAN_NETLINK)\n")
 
 
+def fault_retry():
+    """Barry Song's "mm: reduce mmap_lock contention and improve page fault performance" v2
+    (linux-mm, 2026-04-30, under review), patches 1, 2, 4 and 5 (3 only moves folio_lock_or_retry()),
+    as walunt236/op13_kernel_6.18 ported it to 6.18 (88113c8, on his phone from his run #56 on).
+    A fault under the per-VMA lock that drops it only to wait for I/O retries under the per-VMA lock
+    again (VM_FAULT_RETRY_VMA) instead of falling back to mmap_lock, and an uptodate folio whose lock
+    is busy (a concurrent PTE installation, brief) is waited for without dropping the lock. The
+    author's numbers, an app's warm start on an 8 GB phone: mmap_lock read acquisitions -71%, read
+    wait -96%, write wait -81%. VM_FAULT_RETRY_VMA takes the free 0x008000; arm64's check sits before
+    the vendor hook android_vh_arm64_do_page_fault_retry_vma_lock (no module here registers it)"""
+    m = "\t/* op13 perf: retry under the per-VMA lock (tools/perf_tune.py) */\n"
+    edit("include/linux/mm_types.h",
+         "\tVM_FAULT_COMPLETED      = (__force vm_fault_t)0x004000,\n",
+         "\tVM_FAULT_COMPLETED      = (__force vm_fault_t)0x004000,\n"
+         "\tVM_FAULT_RETRY_VMA      = (__force vm_fault_t)0x008000,\t/* op13 perf (tools/perf_tune.py) */\n")
+    edit("include/linux/mm_types.h",
+         '\t{ VM_FAULT_COMPLETED,           "COMPLETED" },  \\\n',
+         '\t{ VM_FAULT_COMPLETED,           "COMPLETED" },  \\\n'
+         '\t{ VM_FAULT_RETRY_VMA,           "RETRY_VMA" },  \\\n')
+    edit("arch/arm64/mm/fault.c",
+         "\ttrace_android_vh_arm64_do_page_fault_retry_vma_lock(&vma_retry);\n",
+         m + "\tif (fault & VM_FAULT_RETRY_VMA)\n\t\tgoto lock_vma;\n\n"
+         "\ttrace_android_vh_arm64_do_page_fault_retry_vma_lock(&vma_retry);\n")
+    uptodate = ("\t/*\n\t * op13 perf: an uptodate folio is most likely locked by a concurrent PTE\n"
+                "\t * mapping, which is brief: wait for it without dropping the fault lock.\n\t */\n"
+                "\tif (folio_test_uptodate(folio))\n\t\tvmf->flags &= ~FAULT_FLAG_ALLOW_RETRY;\n")
+    # filemap_fault
+    edit("mm/filemap.c", "\tbool mapping_locked = false;\n",
+         "\tbool mapping_locked = false;\n\tbool retry_by_vma_lock = false;\t/* op13 perf (tools/perf_tune.py) */\n")
+    edit("mm/filemap.c", "\tif (!lock_folio_maybe_drop_mmap(vmf, folio, &fpin))\n\t\tgoto out_retry;\n",
+         uptodate + "\tif (!lock_folio_maybe_drop_mmap(vmf, folio, &fpin))\n\t\tgoto out_retry;\n")
+    edit("mm/filemap.c", "\tif (fpin) {\n\t\tfolio_unlock(folio);\n\t\tgoto out_retry;\n\t}\n",
+         "\tif (fpin) {\n\t\tfolio_unlock(folio);\n"
+         "\t\tif (vmf->flags & FAULT_FLAG_VMA_LOCK)\t/* op13 perf: dropped only for the I/O */\n"
+         "\t\t\tretry_by_vma_lock = true;\n\t\tgoto out_retry;\n\t}\n")
+    edit("mm/filemap.c",
+         "\t\trelease_fault_lock(vmf);\n\treturn ret | VM_FAULT_RETRY;\n}\nEXPORT_SYMBOL(filemap_fault);\n",
+         "\t\trelease_fault_lock(vmf);\n"
+         "\treturn ret | VM_FAULT_RETRY | (retry_by_vma_lock ? VM_FAULT_RETRY_VMA : 0);\n}\n"
+         "EXPORT_SYMBOL(filemap_fault);\n")
+    # do_swap_page
+    edit("mm/memory.c", "vm_fault_t do_swap_page(struct vm_fault *vmf)\n{\n",
+         "vm_fault_t do_swap_page(struct vm_fault *vmf)\n{\n"
+         "\tbool retry_by_vma_lock = false;\t/* op13 perf (tools/perf_tune.py) */\n")
+    edit("mm/memory.c",
+         "\ttrace_android_vh_do_swap_page_folio_lock_check(folio, vmf);\n"
+         "\tret |= folio_lock_or_retry(folio, vmf);\n\tif (ret & VM_FAULT_RETRY)\n\t\tgoto out_release;\n",
+         "\ttrace_android_vh_do_swap_page_folio_lock_check(folio, vmf);\n" + uptodate +
+         "\tret |= folio_lock_or_retry(folio, vmf);\n\tif (ret & VM_FAULT_RETRY) {\n"
+         "\t\t/* op13 perf: the per-VMA lock was dropped only to wait for the folio */\n"
+         "\t\tif (fault_flag_allow_retry_first(vmf->flags) &&\n"
+         "\t\t    !(vmf->flags & FAULT_FLAG_RETRY_NOWAIT) &&\n"
+         "\t\t    (vmf->flags & FAULT_FLAG_VMA_LOCK))\n"
+         "\t\t\tretry_by_vma_lock = true;\n\t\tgoto out_release;\n\t}\n")
+    edit("mm/memory.c",
+         "\t\ttrace_android_vh_do_swap_page_done(entry);\n\t}\n\tif (si)\n\t\tput_swap_device(si);\n\treturn ret;\n}\n",
+         "\t\ttrace_android_vh_do_swap_page_done(entry);\n\t}\n\tif (si)\n\t\tput_swap_device(si);\n"
+         "\treturn ret | (retry_by_vma_lock ? VM_FAULT_RETRY_VMA : 0);\n}\n")
+
+
 def main(argv):
     global C, PERF
     C, PERF = os.path.abspath(argv[1]), os.path.abspath(argv[2])
@@ -260,6 +320,7 @@ def main(argv):
     autofdo()
     lz4()
     tunables()
+    fault_retry()
     print(f"perf_tune: {len(changed)} changes" + (f" ({', '.join(sorted(set(changed)))})" if changed else ""))
     return 0
 

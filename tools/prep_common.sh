@@ -43,6 +43,173 @@ if ! grep -q 'k618: the old netlink checks' $SE; then
 	echo "netlink extended permissions off"
 fi
 
+# Android's netlink route permissions, back: android15-6.6 had "ANDROID: selinux: modify RTM_GETLINK
+# permission" and "... RTM_GETNEIGH permission": a policy built with Android's netlink flags (config
+# bits 31 and 30, set by Android's libsepol) has RTM_GETLINK checked as nlmsg_readpriv and
+# RTM_GETNEIGH/RTM_GETNEIGHTBL as nlmsg_getneigh, which apps don't have. 6.18 dropped both for
+# netlink_xperm, which is off above, so with nlmsg_read for all three any app read the Wi-Fi MAC and
+# the LAN neighbours (Duck Detector: "permission boundary check"; stock 6.6 answers EACCES)
+SD=$C/security/selinux
+if ! grep -q 'k618: Android netlink route permissions' $SD/nlmsgtab.c; then
+	python3 -I - "$SD" <<'PY2'
+import sys
+d = sys.argv[1]
+def edit(rel, old, new):
+	p = f"{d}/{rel}"; t = open(p).read()
+	assert t.count(old) == 1, f"selinux android netlink: {rel}: anchor"
+	open(p, "w").write(t.replace(old, new, 1))
+edit("include/classmap.h",
+     '\t{ "netlink_route_socket",\n\t  { COMMON_SOCK_PERMS, "nlmsg_read", "nlmsg_write", "nlmsg", NULL } },\n',
+     '\t{ "netlink_route_socket",\n\t  { COMMON_SOCK_PERMS, "nlmsg_read", "nlmsg_write", "nlmsg",\n'
+     '\t    "nlmsg_readpriv", "nlmsg_getneigh", NULL } },\t/* k618: Android\'s two */\n')
+edit("ss/policydb.h", "#define POLICYDB_CONFIG_MLS 1\n",
+     "#define POLICYDB_CONFIG_MLS 1\n"
+     "#define POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE (1U << 31)\t/* k618: Android's */\n"
+     "#define POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH (1U << 30)\n")
+edit("ss/policydb.h", "\tunsigned int allow_unknown : 1;\n",
+     "\tunsigned int allow_unknown : 1;\n"
+     "\tunsigned int android_netlink_route : 1;\t/* k618: Android's netlink flags */\n"
+     "\tunsigned int android_netlink_getneigh : 1;\n")
+edit("ss/policydb.c", "\tp->allow_unknown = !!(le32_to_cpu(buf[1]) & ALLOW_UNKNOWN);\n",
+     "\tp->allow_unknown = !!(le32_to_cpu(buf[1]) & ALLOW_UNKNOWN);\n"
+     "\tp->android_netlink_route = !!(le32_to_cpu(buf[1]) & POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE);\n"
+     "\tp->android_netlink_getneigh = !!(le32_to_cpu(buf[1]) & POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH);\n")
+edit("ss/policydb.c", "\tif (p->allow_unknown)\n\t\tconfig |= ALLOW_UNKNOWN;\n",
+     "\tif (p->allow_unknown)\n\t\tconfig |= ALLOW_UNKNOWN;\n"
+     "\tif (p->android_netlink_route)\t/* k618: Android's netlink flags */\n"
+     "\t\tconfig |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;\n"
+     "\tif (p->android_netlink_getneigh)\n"
+     "\t\tconfig |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;\n")
+# at the end: the KernelSU module reads status_page and status_lock, whose offsets stay
+edit("include/security.h", "\tstruct mutex policy_mutex;\n} __randomize_layout;\n",
+     "\tstruct mutex policy_mutex;\n"
+     "\tbool android_netlink_route;\t/* k618: Android's netlink flags (last: no offset moves) */\n"
+     "\tbool android_netlink_getneigh;\n} __randomize_layout;\n")
+edit("ss/services.c",
+     '\t\t\tpr_info("SELinux:  unknown policy capability %u\\n",\n\t\t\t\ti);\n\t}\n}\n',
+     '\t\t\tpr_info("SELinux:  unknown policy capability %u\\n",\n\t\t\t\ti);\n\t}\n\n'
+     "\t/* k618: Android's netlink flags (nlmsgtab.c) */\n"
+     "\tWRITE_ONCE(selinux_state.android_netlink_route, p->android_netlink_route);\n"
+     "\tWRITE_ONCE(selinux_state.android_netlink_getneigh, p->android_netlink_getneigh);\n}\n")
+edit("nlmsgtab.c",
+     "\t\treturn nlmsg_perm(nlmsg_type, perm, nlmsg_route_perms,\n\t\t\t\t  sizeof(nlmsg_route_perms));\n\t\tbreak;\n\tcase SECCLASS_NETLINK_TCPDIAG_SOCKET:\n",
+     "\t\t{\t/* k618: Android netlink route permissions, as android15-6.6 */\n"
+     "\t\t\tint err = nlmsg_perm(nlmsg_type, perm, nlmsg_route_perms,\n"
+     "\t\t\t\t\t     sizeof(nlmsg_route_perms));\n"
+     "\n"
+     "\t\t\tif (!err && nlmsg_type == RTM_GETLINK &&\n"
+     "\t\t\t    READ_ONCE(selinux_state.android_netlink_route))\n"
+     "\t\t\t\t*perm = NETLINK_ROUTE_SOCKET__NLMSG_READPRIV;\n"
+     "\t\t\telse if (!err && (nlmsg_type == RTM_GETNEIGH ||\n"
+     "\t\t\t\t\t  nlmsg_type == RTM_GETNEIGHTBL) &&\n"
+     "\t\t\t\t READ_ONCE(selinux_state.android_netlink_getneigh))\n"
+     "\t\t\t\t*perm = NETLINK_ROUTE_SOCKET__NLMSG_GETNEIGH;\n"
+     "\t\t\treturn err;\n"
+     "\t\t}\n"
+     "\tcase SECCLASS_NETLINK_TCPDIAG_SOCKET:\n")
+PY2
+	echo "selinux: Android's netlink route permissions (RTM_GETLINK nlmsg_readpriv, RTM_GETNEIGH nlmsg_getneigh)"
+fi
+
+# FUSE: no Android/data through invisible characters. /data/media is casefolded, and the kernel's
+# casefolding drops Unicode's default-ignorable code points (zero-width space and joiners, soft
+# hyphen, variation selectors...), but MediaProvider's FUSE daemon compares names only ignoring
+# letter case: "Android<U+200B>/data/<package>" is not Android/data to the daemon (no bind mount, no
+# FUSE-BPF backing, no per-app filter) while the lower file system resolves it to the real one, so
+# any app could test which packages exist (Duck Detector: "Android/data ZWC Bypass", "Ignorable
+# CodePoint Bypass"; stock 6.6 does it too). A name made only of ASCII and such code points, with at
+# least one of them, that reads Android, data, obb or media once they are dropped is refused here
+# (ENOENT, before FUSE-BPF and the daemon see it); every other name, emoji ones included, is
+# untouched. The kernel side of what 5ec1cff/FuseFixer does in the daemon, for every user
+FD=$C/fs/fuse/dir.c
+if ! grep -q 'k618: no Android/data through invisible characters' $FD; then
+	python3 -I - "$FD" <<'PY2'
+import sys
+p = sys.argv[1]; t = open(p).read()
+def edit(old, new):
+	global t
+	assert t.count(old) == 1, "fuse dir.c: anchor"
+	t = t.replace(old, new, 1)
+edit('#include <linux/kernel.h>\n', '#include <linux/kernel.h>\n#include <linux/ctype.h>\t/* k618 */\n')
+helpers = r'''/* k618: no Android/data through invisible characters (tools/prep_common.sh) */
+static bool fuse_k618_ignorable(u32 c)
+{
+	/* Unicode's Default_Ignorable_Code_Point, which casefolding drops */
+	return c == 0x00ad || c == 0x034f || c == 0x061c ||
+	       (c >= 0x115f && c <= 0x1160) || (c >= 0x17b4 && c <= 0x17b5) ||
+	       (c >= 0x180b && c <= 0x180f) || (c >= 0x200b && c <= 0x200f) ||
+	       (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) ||
+	       c == 0x3164 || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff ||
+	       c == 0xffa0 || (c >= 0xfff0 && c <= 0xfff8) ||
+	       (c >= 0x1bca0 && c <= 0x1bca3) || (c >= 0x1d173 && c <= 0x1d17a) ||
+	       (c >= 0xe0000 && c <= 0xe0fff);
+}
+
+static bool fuse_k618_disguised_name(const struct qstr *name)
+{
+	static const char * const guarded[] = { "android", "data", "obb", "media" };
+	char buf[8];
+	unsigned int i = 0, n = 0, k, l;
+	bool ignorable = false;
+	u32 c;
+
+	while (i < name->len) {
+		u8 b = name->name[i];
+
+		if (b < 0x80) {
+			if (n == sizeof(buf))
+				return false;
+			buf[n++] = tolower(b);
+			i++;
+			continue;
+		}
+		if ((b & 0xe0) == 0xc0) {
+			c = b & 0x1f;
+			l = 2;
+		} else if ((b & 0xf0) == 0xe0) {
+			c = b & 0x0f;
+			l = 3;
+		} else if ((b & 0xf8) == 0xf0) {
+			c = b & 0x07;
+			l = 4;
+		} else {
+			return false;
+		}
+		if (i + l > name->len)
+			return false;
+		for (k = 1; k < l; k++) {
+			if ((name->name[i + k] & 0xc0) != 0x80)
+				return false;
+			c = (c << 6) | (name->name[i + k] & 0x3f);
+		}
+		if (!fuse_k618_ignorable(c))
+			return false;
+		ignorable = true;
+		i += l;
+	}
+	if (!ignorable)
+		return false;
+	for (k = 0; k < ARRAY_SIZE(guarded); k++)
+		if (strlen(guarded[k]) == n && !memcmp(buf, guarded[k], n))
+			return true;
+	return false;
+}
+
+static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,
+				  unsigned int flags)
+{
+'''
+edit('static struct dentry *fuse_lookup(struct inode *dir, struct dentry *entry,\n\t\t\t\t  unsigned int flags)\n{\n', helpers)
+edit('#ifdef CONFIG_FUSE_BPF\n\tstruct fuse_err_ret fer;\n\n\tfer = fuse_bpf_backing(dir, struct fuse_lookup_io,\n\t\t\t       fuse_lookup_initialize, fuse_lookup_backing,\n',
+     '#ifdef CONFIG_FUSE_BPF\n\tstruct fuse_err_ret fer;\n#endif\n\n'
+     '\t/* k618: what reads Android, data, obb or media only without its invisible characters */\n'
+     '\tif (fuse_k618_disguised_name(&entry->d_name))\n\t\treturn ERR_PTR(-ENOENT);\n\n'
+     '#ifdef CONFIG_FUSE_BPF\n\tfer = fuse_bpf_backing(dir, struct fuse_lookup_io,\n\t\t\t       fuse_lookup_initialize, fuse_lookup_backing,\n')
+open(p, "w").write(t)
+PY2
+	echo "fuse: no Android/data through invisible characters"
+fi
+
 # vendor SMMU fault handlers on domains that already carry the DMA API's cookie. Only where the
 # handler shares the cookie's union (IOMMU_COOKIE_FAULT_HANDLER): android17-6.18-lts keeps it in
 # fields of its own and report_iommu_fault() calls it whenever one is set -- nothing to do there
