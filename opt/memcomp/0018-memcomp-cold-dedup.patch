@@ -417,7 +417,7 @@ index 8b84a9089..08485f9f3 100644
 +		cand_flags = entry->compr_flags;
 +		tried[nr_tried++] = cand_handle;
 +		if (cand_handle == old_handle || !cand_len ||
-+		    cand_len > PAGE_SIZE) {
++		    cand_len > PAGE_SIZE || cand_len > old_bytes) {
 +			mc16_dedup_put(0, cand_handle);
 +			continue;
 +		}
