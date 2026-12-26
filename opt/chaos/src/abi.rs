@@ -81,7 +81,7 @@ pub const PROFILE_POWERSAVE: u32 = 2;
 pub const PROFILE_CUSTOM: u32 = 3;
 pub const PROFILE_AUTO: u32 = 4;
 
-pub const STAT_NR: usize = 56;
+pub const STAT_NR: usize = 57;
 pub const STAT_TIER0: usize = 2;
 pub const STAT_TIER1: usize = 3;
 pub const STAT_TIER2: usize = 4;
@@ -101,6 +101,7 @@ pub const STAT_MPC_LUT_HIT: usize = 52;
 pub const STAT_MPC_FALLBACK: usize = 53;
 pub const STAT_L2_BULLY_ISOL: usize = 54;
 pub const STAT_BINDER_HANDOFF: usize = 55;
+pub const STAT_NOHZ_INF: usize = 56;
 
 pub const STAT_NAMES: [&str; STAT_NR] = [
     "local_fast",
@@ -159,6 +160,7 @@ pub const STAT_NAMES: [&str; STAT_NR] = [
     "mpc_fallback",
     "l2_bully_isol",
     "binder_handoff",
+    "nohz_prime_inf",
 ];
 
 #[repr(C)]
@@ -381,7 +383,7 @@ const _: () = assert!(size_of::<ChaosLockState>() == 40);
 const _: () = assert!(size_of::<ChaosMpcLut>() == 128);
 const _: () = assert!(size_of::<ChaosCpuSnap>() == 32);
 const _: () = assert!(size_of::<ChaosGpuState>() == 64);
-const _: () = assert!(size_of::<ChaosStats>() == 448);
+const _: () = assert!(size_of::<ChaosStats>() == 456);
 const _: () = assert!(size_of::<ChaosTopo>() == 40);
 const _: () = assert!(size_of::<ChaosFrameSample>() == 32);
 const _: () = assert!(size_of::<ChaosFrameHdr>() == 96);

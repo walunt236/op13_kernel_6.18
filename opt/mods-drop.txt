@@ -48,3 +48,18 @@ mac802154
 # 6.12 slab 结构不兼容调试模块 & OP13 无插件的 HMBird 模块
 oplus_bsp_memleak_detect
 oplus_bsp_sched_ext
+# M17: 去 WALT（53 vendor hooks + walt.c:2968 panic）及 12 个零外部消费者调度寄生/WALT强依赖模块
+# 保留 oplus_bsp_sched_assist + oplus_bsp_frame_boost 作为 chaos-sensor 被动感知源（零 WALT 符号依赖）
+sched-walt
+sched-penalty
+oplus_bsp_close_loop
+oplus_bsp_schedinfo
+cpufreq_bouncing
+oplus_bsp_task_overload
+oplus_bsp_task_cpustats
+oplus_bsp_qos_sched
+oplus_bsp_omrg
+oplus_bsp_schedtune
+oplus_bsp_task_sched
+hung_task_enh
+cpu_mpam

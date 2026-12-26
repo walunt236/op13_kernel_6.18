@@ -178,6 +178,7 @@ enum chaos_stat_idx {
 	STAT_MPC_FALLBACK,
 	STAT_L2_BULLY_ISOL,
 	STAT_BINDER_HANDOFF,
+	STAT_NOHZ_INF,		/* M17: Prime-core solo tickless SCX_SLICE_INF grants */
 	STAT_NR,
 };
 

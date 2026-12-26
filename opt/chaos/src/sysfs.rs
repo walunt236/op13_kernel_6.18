@@ -111,27 +111,49 @@ pub fn select_target_governor() -> &'static str {
     }
 }
 
+pub fn select_fallback_governor_from_avail(avail: &str) -> &'static str {
+    if has_word(avail, "walt") {
+        "walt"
+    } else {
+        "schedutil"
+    }
+}
+
+pub fn select_fallback_governor() -> &'static str {
+    read_sysfs(CHAOS_GOV_AVAIL_PATH)
+        .map(|avail| select_fallback_governor_from_avail(&avail))
+        .unwrap_or("schedutil")
+}
+
 fn orig_path(tag: &str) -> String {
     format!("{CHAOS_ORIG_DIR}/{tag}")
 }
 
-pub fn save_walt_bug_original() -> Result<(), String> {
-    let orig = read_sysfs(CHAOS_WALT_BUG_PATH)
-        .map_err(|e| format!("chaos: read {CHAOS_WALT_BUG_PATH} failed: {e}"))?;
+/// Returns `Ok(true)` if WALT's `panic_on_walt_bug` sysctl is present and backed up,
+/// or `Ok(false)` on WALT-free kernels (M17+).
+pub fn save_walt_bug_original() -> Result<bool, String> {
+    let orig = match read_sysfs(CHAOS_WALT_BUG_PATH) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("chaos: read {CHAOS_WALT_BUG_PATH} failed: {e}")),
+    };
     if orig.is_empty() {
         return Err(format!("chaos: {CHAOS_WALT_BUG_PATH} is empty; refusing to disarm"));
     }
     ensure_state_dirs();
     let bp = orig_path("panic_on_walt_bug");
-    write_text_file(&bp, &orig).map_err(|e| format!("chaos: write {bp} failed: {e}"))
+    write_text_file(&bp, &orig).map_err(|e| format!("chaos: write {bp} failed: {e}"))?;
+    Ok(true)
 }
 
 pub fn restore_walt_bug_original() {
     let bp = orig_path("panic_on_walt_bug");
-    if let Ok(orig) = read_sysfs(&bp) {
-        if !orig.is_empty() {
-            if let Err(e) = write_sysfs(CHAOS_WALT_BUG_PATH, &orig) {
-                eprintln!("chaos: restore {CHAOS_WALT_BUG_PATH} to '{orig}' failed: {e}");
+    if Path::new(CHAOS_WALT_BUG_PATH).exists() {
+        if let Ok(orig) = read_sysfs(&bp) {
+            if !orig.is_empty() {
+                if let Err(e) = write_sysfs(CHAOS_WALT_BUG_PATH, &orig) {
+                    eprintln!("chaos: restore {CHAOS_WALT_BUG_PATH} to '{orig}' failed: {e}");
+                }
             }
         }
     }
@@ -196,10 +218,11 @@ pub fn isolate_oppo_conflicts(gov_only: bool) -> (&'static str, usize) {
                 }
             }
         }
-        let _ = write_sysfs(k.path, want);
-        touched += 1;
-        if k.drain_after {
-            thread::sleep(Duration::from_millis(80));
+        if write_sysfs(k.path, want).is_ok() {
+            touched += 1;
+            if k.drain_after {
+                thread::sleep(Duration::from_millis(80));
+            }
         }
     }
     (gov, touched)
@@ -207,6 +230,7 @@ pub fn isolate_oppo_conflicts(gov_only: bool) -> (&'static str, usize) {
 
 pub fn restore_oppo_conflicts() -> usize {
     let gov_only = kernel_has_native_chaos_gate();
+    let fallback_gov = select_fallback_governor();
     let mut restored = 0usize;
 
     for k in CONFLICT_KNOBS.iter().rev() {
@@ -215,10 +239,19 @@ pub fn restore_oppo_conflicts() -> usize {
         if gov_only && !k.is_gov && saved.is_none() {
             continue;
         }
-        let val = saved.as_deref().unwrap_or(k.fallback_orig);
-        let _ = write_sysfs(k.path, val);
+        let val = if k.tag == "gov0" || k.tag == "gov6" {
+            match saved.as_deref() {
+                Some("walt") if fallback_gov != "walt" => fallback_gov,
+                Some(v) => v,
+                None => fallback_gov,
+            }
+        } else {
+            saved.as_deref().unwrap_or(k.fallback_orig)
+        };
+        if Path::new(k.path).exists() && write_sysfs(k.path, val).is_ok() {
+            restored += 1;
+        }
         let _ = fs::remove_file(&bp);
-        restored += 1;
     }
     restored
 }
@@ -289,4 +322,30 @@ pub fn wait_sched_ext_disabled() -> bool {
         eprintln!("chaos: timeout waiting for sched_ext disabled (state={last_state} after 5000 ms)");
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_governor_handles_walt_free_and_walt_kernels() {
+        assert_eq!(
+            select_fallback_governor_from_avail("conservative powersave performance chaos schedutil"),
+            "schedutil"
+        );
+        assert_eq!(
+            select_fallback_governor_from_avail("walt conservative powersave performance chaos schedutil"),
+            "walt"
+        );
+        assert_eq!(select_fallback_governor_from_avail(""), "schedutil");
+    }
+
+    #[test]
+    fn walt_bug_absent_is_non_fatal() {
+        // Host Linux lacks /proc/sys/walt/panic_on_walt_bug -> must return Ok(false).
+        if !Path::new(CHAOS_WALT_BUG_PATH).exists() {
+            assert_eq!(save_walt_bug_original(), Ok(false));
+        }
+    }
 }

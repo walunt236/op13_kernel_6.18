@@ -143,6 +143,7 @@ static u64 vtime_c1 __attribute__((aligned(64)));
 static u32 rt_busy_mask __attribute__((aligned(64)));		/* CPUs preempted by RT/DL/STOP */
 static u32 cpu_t3_mask __attribute__((aligned(64)));		/* CPUs currently running Tier 3 */
 static u32 cpu_busy_mask __attribute__((aligned(64)));		/* CPUs currently executing scx task */
+static u32 cpu_nohz_inf_mask __attribute__((aligned(64)));	/* M17: C1 CPUs running SCX_SLICE_INF */
 static u32 cpu_flush_mask __attribute__((aligned(64)));		/* Initial/hotplug cpuperf(0) mask */
 static u64 init_flush_ts;					/* Shares cold init line */
 static u32 dsq_hint_mask __attribute__((aligned(64)));		/* Dekker-safe non-empty DSQ bitmask */
@@ -1714,7 +1715,8 @@ static __always_inline void cctx_account_busy(struct cpu_ctx *cctx, s32 cpu,
 	if (cctx->is_busy && cctx->last_busy_ts && now > cctx->last_busy_ts) {
 		u64 delta = now - cctx->last_busy_ts;
 
-		if (delta > MAX_DUR_CLAMP_NS)
+		/* Tickless Prime runs can span >32ms without ticks; cap at 2s for suspend safety. */
+		if (delta > 2000000000ULL)
 			delta = MAX_DUR_CLAMP_NS;
 		cctx->busy_ns += delta;
 		cctx->busy_total_ns += delta;
@@ -2292,6 +2294,22 @@ static __always_inline u64 slice_for_task(const struct chaos_cfg *c, u8 tier,
 	return (u64)c->slice_t2_us * 1000ULL;
 }
 
+/* M17: Dekker-paired wakeup of tickless Prime CPU running SCX_SLICE_INF. */
+static __always_inline bool kick_nohz_inf_mask(u32 allowed, u32 range_mask)
+{
+	u32 inf = CHAOS_READ_ONCE(cpu_nohz_inf_mask) & allowed & range_mask;
+
+	if (likely(!inf))
+		return false;
+	s32 victim = first_bit8(inf);
+
+	if (__sync_fetch_and_and(&cpu_nohz_inf_mask, ~(1U << victim)) & (1U << victim)) {
+		scx_bpf_kick_cpu(victim, SCX_KICK_PREEMPT);
+		return true;
+	}
+	return false;
+}
+
 /* Claim the lowest idle CPU bit in @cand (inlined O(1) bitmask scan, zero subprogs). */
 static __always_inline s32 claim_idle_mask(u32 cand)
 {
@@ -2572,6 +2590,9 @@ done:
 		stat_inc(st, STAT_LOCAL_FAST);
 		stat_inc_tier(st, tier);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, sl, 0);
+		if (is_c1_cpu(cpu) &&
+		    (CHAOS_READ_ONCE(cpu_nohz_inf_mask) & (1U << (cpu & 7))))
+			kick_nohz_inf_mask(1U << (cpu & 7), topo_c1_mask);
 		return cpu;
 	}
 
@@ -2693,6 +2714,8 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL,
 					   slice_for_task(c, tier, is_c1_cpu(tcpu), heavy_game),
 					   enq_flags);
+			if (is_c1_cpu(tcpu))
+				kick_nohz_inf_mask(1U << tcpu, topo_c1_mask);
 			return;
 		}
 	}
@@ -2704,14 +2727,16 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 			scx_bpf_dsq_insert(p, DSQ_FALLBACK_BG,
 					   slice_for_task(c, tier, false, false), enq_flags);
 			dsq_mark_nonempty(DSQ_FALLBACK_BG, now);
-			if (!c->pack_enable || !kick_idle_mask(allowed, topo_pack_mask))
-				kick_idle_mask(allowed, 0xffU);
+			if ((!c->pack_enable || !kick_idle_mask(allowed, topo_pack_mask)) &&
+			    !kick_idle_mask(allowed, 0xffU))
+				kick_nohz_inf_mask(allowed, topo_c1_mask);
 		} else {
 			stat_inc(st, STAT_ENQ_FALLBACK);
 			scx_bpf_dsq_insert(p, DSQ_FALLBACK,
 					   slice_for_task(c, tier, false, heavy_game), enq_flags);
 			dsq_mark_nonempty(DSQ_FALLBACK, now);
-			kick_idle_mask(allowed, 0xffU);
+			if (!kick_idle_mask(allowed, 0xffU))
+				kick_nohz_inf_mask(allowed, topo_c1_mask);
 		}
 		return;
 	}
@@ -2760,6 +2785,7 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 			dsq_mark_nonempty(DSQ_C1_NORM, now);
 		}
 		if (!kick_idle_mask(allowed, topo_c1_mask) &&
+		    !kick_nohz_inf_mask(allowed, topo_c1_mask) &&
 		    tier == TIER_INTERACTIVE && task_is_t0_preempt(c, tctx, now))
 			preempt_t3_mask(allowed, topo_c1_mask);
 		return;
@@ -2812,6 +2838,8 @@ void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 			dsq_mark_nonempty(DSQ_C0_NORM, now);
 			kick_idle_mask(allowed, topo_c0_mask);
 		}
+		if (unlikely((CHAOS_READ_ONCE(online_mask) & topo_c0_mask) == 0))
+			kick_nohz_inf_mask(allowed, topo_c1_mask);
 	}
 }
 
@@ -3123,6 +3151,41 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 				record_t0_latency(st, now - tctx->enq_ts);
 			tctx->enq_ts = 0;
 		}
+		/* M17: Grant SCX_SLICE_INF on solo settled Prime tasks so NO_HZ_FULL halts 250Hz ticks.
+		 * Branchless + barrier_var() before update_cpuperf(): zero cpu/umin range split & zero live-reg leak. */
+		{
+			u32 cbit = 1U << (cpu & 7);
+			u32 is_c1 = ((u32)(cpu - 6) >> 31) ^ 1U;
+			u32 not_bg = (((u32)(tctx->tier & 3U) ^ TIER_BACKGROUND) + 3U) >> 2;
+			u32 not_kt = ((p->flags & CHAOS_PF_KTHREAD) - 1U) >> 31;
+			u32 u_hi = (579U - (u32)(tctx->util_ewma & 0xfffU)) >> 31;
+			u32 v_hvy = (u32)(tctx->vendor_heavy & 1U);
+			u32 cp = c->c1_promote_uclamp & 0xfffU;
+			u32 um_hi = (((umin & 0xfffU) - cp) >> 31) ^ 1U;
+			u32 r_hi = (u32)((2999999ULL - (tctx->run_avg_ns & 0x3fffffffULL)) >> 63);
+			u32 want_inf = is_c1 & not_bg & not_kt & (u_hi | v_hvy | um_hi | r_hi);
+
+			barrier_var(want_inf);
+			if (want_inf) {
+				u32 c1_comp = (1U << DSQ_C1_CRIT) | (1U << DSQ_C1_NORM) |
+					      (1U << DSQ_FALLBACK) | (1U << DSQ_FALLBACK_BG);
+
+				/* Dekker: publish bit BEFORE checking competing DSQs/local queue. */
+				__sync_fetch_and_or(&cpu_nohz_inf_mask, cbit);
+				if (!(CHAOS_READ_ONCE(dsq_hint_mask) & c1_comp) &&
+				    scx_bpf_dsq_nr_queued(SCX_DSQ_LOCAL_ON | cpu) == 0) {
+					p->scx.slice = SCX_SLICE_INF;
+					stat_inc(st, STAT_NOHZ_INF);
+				} else {
+					__sync_fetch_and_and(&cpu_nohz_inf_mask, ~cbit);
+					if (p->scx.slice == SCX_SLICE_INF)
+						p->scx.slice = (u64)c->slice_c1_us * 1000ULL;
+				}
+			} else if (unlikely(p->scx.slice == SCX_SLICE_INF)) {
+				__sync_fetch_and_and(&cpu_nohz_inf_mask, ~cbit);
+				p->scx.slice = (u64)c->slice_c1_us * 1000ULL;
+			}
+		}
 		{
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||
 					  (tctx->lat_sens != 0 && tctx->t0_direct != 0);
@@ -3146,6 +3209,10 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 			maybe_emit_soc_hint(p, tctx, cctx, c, now, mclass, false);
 		}
 	} else {
+		if (unlikely(p->scx.slice == SCX_SLICE_INF)) {
+			__sync_fetch_and_and(&cpu_nohz_inf_mask, ~(1U << (cpu & 7)));
+			p->scx.slice = (u64)c->slice_c1_us * 1000ULL;
+		}
 		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0,
 			       CHAOS_MCLASS_BALANCED);
 	}
@@ -3159,23 +3226,26 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 	struct cpu_ctx *cctx = get_cctx_cpu(cpu);
 	u64 dur = 0;
 
+	if (is_c1_cpu(cpu) && (CHAOS_READ_ONCE(cpu_nohz_inf_mask) & (1U << (cpu & 7))))
+		__sync_fetch_and_and(&cpu_nohz_inf_mask, ~(1U << (cpu & 7)));
 	set_cpu_tier_mask(cpu, cctx, 0);
 	cctx_account_busy(cctx, cpu, now, true, false);
 
 	if (tctx && tctx->last_run_ts && now > tctx->last_run_ts) {
-		dur = now - tctx->last_run_ts;
-		if (dur > MAX_DUR_CLAMP_NS)
-			dur = MAX_DUR_CLAMP_NS;
+		u64 raw_dur = now - tctx->last_run_ts;
+		u64 win_dur = raw_dur > 2000000000ULL ? MAX_DUR_CLAMP_NS : raw_dur;
+
+		dur = raw_dur > MAX_DUR_CLAMP_NS ? MAX_DUR_CLAMP_NS : raw_dur;
 
 		tctx->run_avg_ns = tctx->run_avg_ns
 			? (tctx->run_avg_ns * 3 + dur) >> 2
 			: dur;
 
 		if (!tctx->win_start_ns || now < tctx->win_start_ns) {
-			tctx->win_start_ns = now - dur;
-			tctx->win_busy_ns = dur;
+			tctx->win_start_ns = now - win_dur;
+			tctx->win_busy_ns = win_dur;
 		} else {
-			tctx->win_busy_ns += dur;
+			tctx->win_busy_ns += win_dur;
 			u64 elapsed = now - tctx->win_start_ns;
 
 			if (elapsed >= UTIL_WINDOW_NS) {
@@ -3432,8 +3502,11 @@ void BPF_STRUCT_OPS(chaos_cpu_release, s32 cpu,
 	struct chaos_stats *st = get_stats();
 	u32 moved;
 
-	if (cpu >= 0 && cpu < CHAOS_NR_CPUS)
+	if (cpu >= 0 && cpu < CHAOS_NR_CPUS) {
 		__sync_fetch_and_or(&rt_busy_mask, 1U << cpu);
+		if (CHAOS_READ_ONCE(cpu_nohz_inf_mask) & (1U << cpu))
+			__sync_fetch_and_and(&cpu_nohz_inf_mask, ~(1U << cpu));
+	}
 
 	stat_inc(st, STAT_RT_PREEMPT);
 	moved = scx_bpf_reenqueue_local();
@@ -3461,6 +3534,7 @@ void BPF_STRUCT_OPS(chaos_cpu_offline, s32 cpu)
 		__sync_fetch_and_and(&rt_busy_mask, ~bit);
 		__sync_fetch_and_and(&cpu_t3_mask, ~bit);
 		__sync_fetch_and_and(&cpu_busy_mask, ~bit);
+		__sync_fetch_and_and(&cpu_nohz_inf_mask, ~bit);
 		__sync_fetch_and_add(&hotplug_gen, 1U);
 	}
 }
@@ -3484,6 +3558,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(chaos_init)
 	c1_eff_cap = topo_c1_cap;
 
 	/* Sweep all 8 CPUs' default scx_enable() cpuperf_target=1024 5 ms after attach. */
+	cpu_nohz_inf_mask = 0;
 	cpu_flush_mask = online_mask;
 	init_flush_ts = bpf_ktime_get_ns();
 

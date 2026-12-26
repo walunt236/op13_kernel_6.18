@@ -43,7 +43,7 @@ if [ -r "$FAIL_FILE" ]; then
   FAILS=${FAILS:-0}
 fi
 if [ "$FAILS" -ge 2 ]; then
-  log "SAFE_MODE: boot_fail_cnt=$FAILS >= 2; staying on stock walt (delete $FAIL_FILE to re-enable)"
+  log "SAFE_MODE: boot_fail_cnt=$FAILS >= 2; staying on stock scheduler (delete $FAIL_FILE to re-enable)"
   exit 0
 fi
 
@@ -57,7 +57,7 @@ if [ -r "$PROF_FILE" ]; then
   auto|balanced|performance|powersave) PROFILE="$P" ;;
   disabled|off)
     rm -f "$FAIL_FILE"
-    log "DISABLED by profile=$P; staying on stock walt"
+    log "DISABLED by profile=$P; staying on stock scheduler"
     exit 0
     ;;
   esac
@@ -76,6 +76,6 @@ if [ "$SCX_STATE" = "enabled" ] && [ "$SCX_REJ" = "0" ]; then
   rm -f "$FAIL_FILE"
   log "OK: healthy (state=$SCX_STATE nr_rejected=$SCX_REJ profile=$PROFILE)"
 else
-  log "WARN: unhealthy (state=$SCX_STATE nr_rejected=$SCX_REJ); stopping & restoring walt"
+  log "WARN: unhealthy (state=$SCX_STATE nr_rejected=$SCX_REJ); stopping & restoring stock governor"
   "$BIN" stop >> "$LOG_FILE" 2>&1 || true
 fi

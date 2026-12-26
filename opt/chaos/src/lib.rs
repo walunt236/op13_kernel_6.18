@@ -120,16 +120,21 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
             return 1;
         }
     }
-    if let Err(msg) = save_walt_bug_original() {
-        eprintln!("{msg}");
-        let _ = fs::remove_dir(CHAOS_PIN_DIR);
-        return 1;
-    }
-    if let Err(e) = write_sysfs(CHAOS_WALT_BUG_PATH, "0") {
-        eprintln!("chaos: write {CHAOS_WALT_BUG_PATH}=0 failed: {e}");
-        restore_walt_bug_original();
-        let _ = fs::remove_dir(CHAOS_PIN_DIR);
-        return 1;
+    let has_walt_bug = match save_walt_bug_original() {
+        Ok(present) => present,
+        Err(msg) => {
+            eprintln!("{msg}");
+            let _ = fs::remove_dir(CHAOS_PIN_DIR);
+            return 1;
+        }
+    };
+    if has_walt_bug {
+        if let Err(e) = write_sysfs(CHAOS_WALT_BUG_PATH, "0") {
+            eprintln!("chaos: write {CHAOS_WALT_BUG_PATH}=0 failed: {e}");
+            restore_walt_bug_original();
+            let _ = fs::remove_dir(CHAOS_PIN_DIR);
+            return 1;
+        }
     }
 
     let topo = detect_soc_topology();
@@ -215,11 +220,12 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
 
     let state = read_sysfs("/sys/kernel/sched_ext/state").unwrap_or_else(|_| "unknown".into());
     println!(
-        "chaos: started (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, vsync_tp={vsync_tp}/1, lock_tp={lock_tp}/3, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, panic_on_walt_bug=0)",
+        "chaos: started (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, vsync_tp={vsync_tp}/1, lock_tp={lock_tp}/3, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, {})",
         if native_gate { "native-gated" } else { "legacy-isolated" },
         profile_name(init_cfg.profile_id),
         topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
         topo.c1_mask, topo.c1_cap, topo.c1_fmin_perf,
+        if has_walt_bug { "panic_on_walt_bug=0" } else { "walt=absent" },
     );
     if state == "enabled" { 0 } else { 1 }
 }
@@ -891,8 +897,10 @@ fn cmd_status() -> i32 {
     let sa = r("/proc/oplus_scheduler/sched_assist/sched_assist_enabled", "?");
     let sg = r("/proc/oplus_scheduler/sched_assist/sched_group_enabled", "?");
     let fb = r("/proc/sys/fbg/frame_boost_enabled", "?");
-    let ib = r("/proc/sys/walt/input_boost/input_boost_ms", "?");
+    let ib = r("/proc/sys/walt/input_boost/input_boost_ms", "off");
     let lb = r("/proc/oplus_scheduler/sched_assist/lb_enable", "?");
+    let nohz = r("/sys/devices/system/cpu/nohz_full", "off");
+    let walt_state = if Path::new("/proc/sys/walt").exists() { "loaded" } else { "absent" };
 
     let mut prof = "-";
     let cfd = bpf_obj_get_path(CHAOS_PIN_CFG);
@@ -908,7 +916,7 @@ fn cmd_status() -> i32 {
     let native_gate = kernel_has_native_chaos_gate();
     let pinned = i32::from(Path::new(CHAOS_PIN_LINK).exists());
     println!(
-        "state={state} ops={ops} mode={} sensor_bridge={} profile={prof} nr_rejected={rej} pinned={pinned} gov={gov0}/{gov6} core_ctl={cc0}/{cc6} bouncing={cb} sa={sa} sg={sg} fb={fb} ib={ib}ms lb={lb}",
+        "state={state} ops={ops} mode={} sensor_bridge={} profile={prof} nr_rejected={rej} pinned={pinned} gov={gov0}/{gov6} walt={walt_state} nohz_full={nohz} core_ctl={cc0}/{cc6} bouncing={cb} sa={sa} sg={sg} fb={fb} ib={ib} lb={lb}",
         if native_gate { "native-gated" } else { "legacy-isolated" },
         if native_gate { "yes" } else { "no" },
     );

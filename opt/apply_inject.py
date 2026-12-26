@@ -329,7 +329,7 @@ CONFIG_CMDLINE_FREEZE = r'''
 _OP13_RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
 _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
-_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on"
+_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on nohz_full=6-7"
 if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
 _OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
@@ -515,6 +515,18 @@ def patch_build_vendor():
         if s.count(held) != 1:
             raise SystemExit("[opt] build_vendor.sh: 调度组 held 检查锚点 count != 1")
         s = s.replace(held, SG_DROP_BLOCK + held, 1)
+    walt_def = '\t\tcase $dir in vendor/oplus/kernel/cpu/*) defs="$defs -DCONFIG_SCHED_WALT_MODULE=1" ;; esac\n'
+    walt_def_new = (
+        '\t\t# op13 M17: 去 WALT 构建时让 sched_assist/frame_boost 走原生 6.18 PELT 路径（opt/apply_inject.py）\n'
+        '\t\tif ! grep -qx "sched-walt" "$ROOT/opt/mods-drop.txt" 2>/dev/null; then\n'
+        '\t\t\tcase $dir in vendor/oplus/kernel/cpu/*) defs="$defs -DCONFIG_SCHED_WALT_MODULE=1" ;; esac\n'
+        '\t\tfi\n'
+    )
+    if "op13 M17: 去 WALT 构建" not in s:
+        if s.count(walt_def) != 1:
+            raise SystemExit("[opt] build_vendor.sh: CONFIG_SCHED_WALT_MODULE 锚点 count != 1")
+        s = s.replace(walt_def, walt_def_new, 1)
+        print("[opt] build_vendor.sh: 注入去 WALT PELT 门控（sched_assist/frame_boost）")
     if "op13: vendor-prep-cache" not in s:
         a1 = "P1=$W/op13\n"
         if s.count(a1) != 1:
@@ -541,12 +553,17 @@ def patch_build_vendor():
 
 def patch_build_bootimg():
     rel, s = "scripts/build_bootimg.sh", read("scripts/build_bootimg.sh")
-    if "fw_devlink=on" not in s:
+    if "nohz_full=6-7" not in s:
         a = 'BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"\n'
-        if s.count(a) != 1:
+        old_fw = 'BASE="$BASE fw_devlink=on"\n'
+        new_fw = 'BASE="$BASE fw_devlink=on nohz_full=6-7"\n'
+        if old_fw in s:
+            s = s.replace(old_fw, new_fw, 1)
+        elif s.count(a) == 1:
+            s = s.replace(a, a + new_fw, 1)
+        else:
             raise SystemExit("[opt] build_bootimg.sh: BASE cmdline anchor count != 1")
-        s = s.replace(a, a + 'BASE="$BASE fw_devlink=on"\n', 1)
-        print("[opt] build_bootimg.sh: 注入 fw_devlink=on（待机功耗修复）")
+        print("[opt] build_bootimg.sh: 注入 fw_devlink=on + nohz_full=6-7（待机功耗 + M17 Prime 无滴答）")
     drop = mods_drop()
     if "OP13_MODS_DROP" not in s and drop:
         a = 'for d in $DROP; do rm -f "$K/$d.ko"; done\n'
@@ -627,6 +644,19 @@ def patch_build_soc():
 
 
 def patch_build_walt():
+    inject_once(
+        "scripts/build_walt.sh",
+        ': > "$ROOT/out/waltmods.list"\n',
+        ': > "$ROOT/out/waltmods.list"\n'
+        '# op13 M17: sched-walt 在 opt/mods-drop.txt 中时直接跳过 WALT 模块构建（opt/apply_inject.py）\n'
+        'if grep -qx "sched-walt" "$ROOT/opt/mods-drop.txt" 2>/dev/null; then\n'
+        '\techo "build_walt: skipped (sched-walt in opt/mods-drop.txt)"\n'
+        '\texit 0\n'
+        'fi\n',
+        "op13 M17: sched-walt 在 opt/mods-drop.txt",
+        "[opt] build_walt.sh: waltmods.list anchor count != 1",
+        "[opt] build_walt.sh: 注入 M17 去 WALT 短路跳过",
+    )
     for a, add, err, msg in (
         ('python3 -I "$ROOT/scripts/walt_fix.py" "$W/walt"\n',
          'python3 -I "$ROOT/opt/walt_chaos_gate.py" "$W/walt"\n',
