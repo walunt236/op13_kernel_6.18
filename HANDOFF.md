@@ -1,12 +1,19 @@
-# 交接说明（2026-12-21 20:24）
+# 交接说明（2026-12-27）
 
 fork 的长期说明在 [FORK.md](FORK.md)。这里写交接时的状态、环境迁移、约定和没做完的事。
 
 ## 现状
 
-- `main` 是唯一的工作分支（`origin/main` 最新内核提交 **`954c9ad`**，最新 `chaos` 提交见 `git log -1`）；手机持久运行 **Run #131**（构建提交 `954c9ad`，活动槽 `_b`；当前通过 KSU 模块 `chaos_sched` **v5.8** 运行 **`chaos` v5.8 `auto`（`native-gated` + `sensor_bridge=yes`，零 `guard`）**，可随时 `/data/adb/modules/chaos_sched/bin/chaos stop` 还原 100% 原厂 `walt`）。
+- `main` 是唯一的工作分支（`origin/main` 最新代码提交 **`f39100c`（M17）**）；手机 `adb-ba46281e` 当前运行 **`6.18.70-oneplus13-4k-aosp17`**（构建时间 `Sat Dec 26 13:03:15 UTC`，仍为 M17 之前的内核：`walt=loaded`、`nohz_full=off`），用户态已部署兼容 M17 的 `chaos` KSU 套件（`state=enabled`、`ops=chaos`、`mode=native-gated`、`nr_rejected=0`、`mpc_lut_coverage=98.3%`、`pred=1069mW / meas=1021mW`、`dvfs_saved=69.8%`、`nohz_prime_inf=0`）。
+  - **M1–M17 仓库演进总览（详见 [docs/MOONSHOT_ROADMAP.md](docs/MOONSHOT_ROADMAP.md) 与 `git log`）**：
+    - **M1–M5**：`chaos` v9.0 闭环能耗模型 + 约束 MPC（`opt/chaos/`）；`rust_memcomp` 纯 Rust 分层压缩 + 64 分片去重 + 自适应 ZSTD（`0022`）；`markov_prefault` 64KB `CONTPTE` 推测预读（`0041`）；`ufs_bbr` UFS 4.0 MCQ 块调度器（`0042`）；`chaos_userland` 核心库 Oryon-1 + IR-PGO + Full-LTO 重铸（`libz`/`liblz4` 及 5 核心库已实机验收）。
+    - **M6–M10（`ff4490d`、`3701d34`、`0ae0af1`）**：双 12MiB L2 PMU 隔离 + LLCC SCID32 SCMI（`0045` + QCOM SCMI `rx_size=0` 修复解锁 `-ERANGE`）；Zero-TZ Adreno 830 GPU governor；Zero-IPI Sync Binder + 锁持有者直传（`0046`）；ARM64 NEON SIMD `memcomp` v2（`0023`）；Zero-kworker dm-verity/EROFS T0 iopoll + 3 级混合轮询退避防 `kverityd` 饥饿（`0047`）。
+    - **M11–M12（`f64db5d`、`a7bca2f`、`6e2b55c`、`f7c87d9`、`80219c9`）**：Adreno 830 Race-to-Pace GPU governor 与 GPU-bound CPU 裁剪；Frame-Time 闭环全 SoC Pareto 引擎 + 通用 SDE CRTC 观测器 + 低帧率环境 GIF/视频防误 boost 过滤 + `CLOCK_BOOTTIME` 休眠与背光阶跃 RLS 卫生控制。
+    - **M13–M16（`432485e`、`0ed777f`）**：`cache_ext` 回缺页锁风暴修复与碎片治理（M13）；`chaos_vrs` 按应用 opt-in 的 Vulkan VRS 层（M14）；`qcom_lpm` + 后台 `timerslack_ns` 唤醒合并（M15）；零重启 KonaBess GPU ARC 欠压 sysfs `/sys/class/kgsl/kgsl-3d0/chaos_gpu_uv` + GMU 故障自动回滚原厂电压（M16）。
+    - **M17（`f39100c`，待编包刷机）**：摘除 `sched-walt` 及 12 个调度寄生模块（共 13 个 KO，`opt/mods-drop.txt`），启用 `CONFIG_NO_HZ_FULL=y` + `CONFIG_RCU_NOCB_CPU=y` + `nohz_full=6-7` 并关闭 `CONFIG_SCHEDSTATS`（保留 `CONFIG_SCHED_INFO=y` via `TASK_DELAY_ACCT`）；`opt/chaos/*` 兼容无 WALT 回退并新增 Prime 核（CPU 6–7）Dekker 有序 `SCX_SLICE_INF` 无 tick 路径（`STAT_NOHZ_INF`）。
+  - **以下保留 Run #119–#131 历史基线档案**：
   - Linux **6.18.68**，Full LTO（补齐 `load-pre`/`constraint-elimination`）+ B1 VP + CS-PGO + 2MB `TEXT_HOT` + `CONFIG_CFI=n` + `SHADOW_CALL_STACK=n`（释放 `x18`，硬件 PAC 在位）+ `HARDENED_USERCOPY=n` + `memcomp` 64B 展开 + `binder_debug` 宏短路 + 68s `fast_relink` + `HDR_SCHEME=3`。
-  - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。两个 6.18 永久黑名单：`INIT_STACK_ALL_ZERO=y` 不可关；`SCHEDSTATS=y` 不可关；另永久禁用 `IOMMU_DEFAULT_DMA_LAZY`。
+  - **Tier 1（Run #119 起）**：`SLAB_FREELIST_HARDENED=n`、`SLAB_FREELIST_RANDOM=n`、`KASAN=n`、`KFENCE=n`、`SCHED_CLASS_EXT=y`。6.18 黑名单：`INIT_STACK_ALL_ZERO=y` 不可关；另永久禁用 `IOMMU_DEFAULT_DMA_LAZY`。（*注：`CONFIG_SCHEDSTATS` 原列为不可关；M17 `f39100c` 已改为关闭 `CONFIG_SCHEDSTATS=n` 并通过 `TASK_DELAY_ACCT` 保留 `CONFIG_SCHED_INFO=y`，待 M17 内核上机启动验证。*）
   - **工程 #1 SLUB Sheaves Everywhere（Run #120 已闭环，`13a5a27`）**、**工程 #2 原生 Rust Binder + Oplus Hans 桥接（Run #123 已闭环，`ad565f9`）**、**工程 #4 Per-VMA 无锁扩展（补丁已就位并本地 `clang-22` 零警告验毕，待用户手动触发 `gki_only` 编包）**：
     - `SCHED_MM_CID` 核实：`CONFIG_SCHED_MM_CID` 依赖 `CONFIG_RSEQ`，本机 GKI 已关 `CONFIG_RSEQ=n`（Android Bionic 不用 `rseq`），上下文切换本就零 `mm_cid` 开销，不引入死代码。
     - `opt/memcomp/0020-mm-memcomp-handle-fault-under-vma-lock.patch`：打通 `do_swap_page()` → `memcomp_load()` 直接在 `FAULT_FLAG_VMA_LOCK` 下执行（补齐 `mc16_load()` 入口 `vmf_anon_prepare()` 护栏），消灭全机 6.24 GB `memcomp` 压缩匿名页重缺页时退回全局 `mmap_read_lock` 重试的双重缺页惩罚。
@@ -120,7 +127,11 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
 
 ## 未完成 / 下一步（按顺序）
 
-**四大工程路线 + 新一代巨型工程（#5–#10 全线收口）**：✅ #1 SLUB Sheaves（Run #120）→ ✅ #2 Rust Binder + Hans（Run #123）→ ✅ #3 `chaos` v5.8 + `chaos_runtime` v2.1 → ✅ #4 Per-VMA 无锁（Run #131）→ ✅ **#5 `chaos-GPU` v6.0** → ✅ **#6 PMU IPC/内存墙感知 v6.1（全 8 核实机验通）** → ✅ **#7 LLVM 22 `ExtTSP` 基本块重排（实测零售机 `cs-etm` 不可用；已在 `opt/pgo.py` 叠加 Full LTO + CS-PGO + `-fsplit-machine-functions` + `cdsort`）** → ✅ **#8 `memcomp` 16KB mTHP（源码实证 `mm/memcomp` + `mm/vmscan.c` 已原生内置异步双缓冲整 folio 批压）** → ✅ **#9 内核根因门控与去税补丁已全部就绪** → ✅ **#10 Rust Binder × `chaos` v6.2（`0028` VIP 同步队列补丁 `rustc` 实编通过 + `chaos` v6.2 四路 Binder TP 实机验通并已同步手机 KSU，待下次重启生效）**。
+**当前最高优先级：M16 + M17 内核上机验收**
+- **待用户手动触发 CI 编译**（建议 `mode=full`、`memcomp=true`、`lto=full`）：将已入库的 **M16（`0ed777f`）** 零重启 KonaBess GPU ARC 欠压 sysfs `/sys/class/kgsl/kgsl-3d0/chaos_gpu_uv` + GMU 故障自动回滚、以及 **M17（`f39100c`）** WALT + 12 调度寄生模块摘除、`CONFIG_NO_HZ_FULL=y` / `nohz_full=6-7`、`CONFIG_SCHEDSTATS=n` 编入并刷机（**切勿由 Agent 自行触发 CI workflow**）。
+- **刷入 M17 后实机验收项**：核实 `cat /sys/devices/system/cpu/nohz_full` 为 `6-7`、`chaos status` 显示 `walt=absent` 与 `nohz_full` 生效且 `nohz_prime_inf > 0`、`CONFIG_SCHEDSTATS=n` 下 `dmesg` 无异常与关键模块缺失报错；随后验通 M16 `chaos_gpu_uv` 读写与回滚保护，并视需要重采终局 B1 + CS-PGO。
+
+**前序工程路线归档（#1–#10 & M1–M17 代码均已合入 `main`）**：✅ #1 SLUB Sheaves（Run #120）→ ✅ #2 Rust Binder + Hans（Run #123）→ ✅ #3 `chaos` v5.8 + `chaos_runtime` v2.1 → ✅ #4 Per-VMA 无锁（Run #131）→ ✅ **#5 `chaos-GPU` v6.0** → ✅ **#6 PMU IPC/内存墙感知 v6.1** → ✅ **#7 LLVM 22 `ExtTSP`** → ✅ **#8 `memcomp` 16KB mTHP** → ✅ **#9 内核根因门控与去税补丁** → ✅ **#10 Rust Binder × `chaos` v6.2** → ✅ **M1–M17 代码与用户态组件**。
 
 1. **`chaos` 后续收尾（无需重编内核）**：
    - 多日日常长跑验证（信息流/视频/相机/游戏/`s2idle`），核查 `msm_performance`/`game_opt`/`oplus_omrg`/用户态 `scaling_governor` 有无旁路写入；后续迭代 `chaos` 后同步重打 `BUILD_OUT=/home/lily/k618/chaos_build bash opt/chaos/ksu/build_ksu_zip.sh` 并更新手机 `/data/adb/modules/chaos_sched/`，另可评估清理旧轮询 `guard` 代码。
@@ -151,10 +162,14 @@ simpleperf stat -a --duration 18 -e cpu-cycles:k,instructions:k,raw-l1i-cache-re
   - 暂勿删 `opt/chaos/ksu/`（用户明确选择保留 KSU 模块）。
 - 本地长期保留的脏文件/未追踪目录：`M opt/scx_oryon/*`、`?? _wsl_chaos_backup/`、`?? Microsoft/`（均勿误提交）。
 
-## 环境（原生 WSL2）
+## 环境（推荐：Windows 物理机本地窗口 + WSL2 工具链混合工作流）
 
-- **编译宿主**：原生 **WSL `3.0.5.0` + `Ubuntu-k618`**（Ubuntu 26.04.1 LTS，独立 NVMe `G:\WSL\Ubuntu`），默认用户 `lily`（`/home/dev -> /home/lily`），32 GB RAM / 16 核 / `networkingMode=mirrored`。
-- **WSL Git 直推已打通**：`/home/lily/.gitconfig` 已配 `whats_up` 身份、`http.version=HTTP/1.1` 及 `credential.helper` 桥接 Windows `gh.exe auth git-credential`（剥离 `\r`），在 WSL 内可直接 `git push origin main < /dev/null`。
-- **WSL 直连手机 ADB**：`/mnt/c/WINDOWS/system32/adb.exe` 可从 WSL 直接调用（`adb.exe -s ba46281e`，务必带 `< /dev/null`）；传输二进制文件**务必用 `adb.exe push` / `adb.exe pull`**（勿用 `adb.exe shell "cat ..." < bin` 或 `> bin`，Windows 文本管道会破坏二进制或挂起 WSL 互操作）。若 Windows `adb` 报 `cannot connect to daemon`，多为僵死 `adb.exe`，`taskkill /F /IM adb.exe && adb start-server` 即可恢复。
+- **为什么切到 Windows 本地窗口**：Antigravity 若走 Remote-WSL（即使工作区选了 `/mnt/d/Kernelbuild`），会话上下文仍存储在 WSL 虚拟盘里，WSL 假死/重启会导致对话断开且多吃一层 `9p` I/O 与 CRLF 开销。**推荐直接用纯 Windows 本地窗口打开 `D:\Kernelbuild`**（确认左下角无 `WSL:` 标识），会话状态落在 Windows 宿主 `C:\Users\Administrator\.gemini\antigravity\`，即使执行 `wsl --shutdown` 也不会丢上下文。
+- **混合分工约定**：
+  - **Windows 本地侧**：文件读写、`git`（仓内已设 `core.autocrlf=false`、`core.eol=lf`）、`adb`（无线连接 `adb-ba46281e`）、`gh` 直接在 Windows 跑；自定义规则已同步至 `C:\Users\Administrator\.gemini\config\rules\`（`kernel-build-policy.md`、`truthful-pragmatic-engineering.md`）。
+  - **WSL2 工具链侧（`Ubuntu-k618`）**：需要 Linux 编译/检查工具链（`clang-22`、`rustc`、`bpftool`、单 TU 内核编译校验、GitHub Runner 热工作区 `/home/dev/k618/...`）时通过 `wsl -d Ubuntu-k618 -- bash -lc '...'` 调用；**重型构建输出继续留在 WSL `ext4`（`/home/lily/k618/...`）**，避免把大量 `.o`/`.a` 写到 `D:\`。
+- **WSL2 编译宿主**：原生 **WSL `3.0.5.0` + `Ubuntu-k618`**（Ubuntu 26.04.1 LTS，独立 NVMe `G:\WSL\Ubuntu`），默认用户 `lily`（`/home/dev -> /home/lily`），32 GB RAM / 16 核 / `networkingMode=mirrored`。
+- **Git 直推**：Windows 侧与 WSL 侧均已配 `whats_up` 身份、`core.autocrlf=false`、`http.version=HTTP/1.1` 与 `gh.exe auth git-credential`。
+- **ADB**：Windows 侧直接调用 `adb -s <serial>`；若在 WSL 内调用 `/mnt/c/WINDOWS/system32/adb.exe`，务必带 `< /dev/null` 且传输二进制用 `adb.exe push`/`pull`（勿用文本管道）。若报 `cannot connect to daemon`，`taskkill /F /IM adb.exe && adb start-server` 即可恢复。
 - **GitHub Self-Hosted Runner**：`kbuild-618`（`id=22`，systemd 常驻），工作目录 `/home/dev/k618/actions-runner-618/_work/op13_kernel_6.18/op13_kernel_6.18`（Run #127 `mode=full` 后热工作区与 `.ccache` / `vendor-prep-cache` 均完好）。
 - **工具链**：`clang-22`/`lld-22` `22.1.2`、`pahole v1.31`、`rustc 1.95.0`（LLVM `22.1.2`，含 `rust-src`/`rustfmt` 与 arm64 musl/gnu 目标）、`bindgen 0.72.1`、`qemu-system-arm 10.2.1`、`ccache 4.12.3`；树内 `bpftool` 位于 `$WORK/src/mods8850/kernel_platform/oplus/tools/bpftool`；`arm64-sysroot` 位于 `/home/lily/k618/arm64-sysroot/lib`。
