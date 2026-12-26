@@ -3112,9 +3112,14 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 				u64 raw_u = *l_until;
 
 				if (now < (raw_u & ~1ULL)) {
+					u32 am = (p->nr_cpus_allowed >= CHAOS_NR_CPUS)
+						 ? CHAOS_READ_ONCE(online_mask)
+						 : tctx->allowed_mask;
+
 					eff_tier = TIER_INTERACTIVE;
 					if ((raw_u & 1ULL) && !is_c1_cpu(cpu) &&
-					    mask_allows_all_c1(tctx->allowed_mask))
+					    !p->migration_disabled &&
+					    mask_allows_all_c1(am))
 						p->scx.slice = 0;
 				}
 			}

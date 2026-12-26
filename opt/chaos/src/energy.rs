@@ -78,6 +78,9 @@ const RLS_INIT_VAR: [f64; RLS_DIM] = [1.5, 1.5, 4e5, 4e3, 4e4];
 #[inline]
 fn project_silicon_coupling(theta: &mut [f64; RLS_DIM]) {
     for i in 0..RLS_DIM {
+        if !theta[i].is_finite() {
+            theta[i] = THETA_PRIOR[i];
+        }
         theta[i] = theta[i].clamp(THETA_MIN[i], THETA_MAX[i]);
     }
     // C0 & C1 share the same N3E silicon & kernel EM unit; prevent collinearity from tearing them apart.
