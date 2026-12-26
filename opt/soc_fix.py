@@ -169,6 +169,10 @@ static void chaos_llcc_apply_boost(u32 level)
 """
 
 for _edit in (
+    ("drivers/firmware/arm_scmi/qcom_scmi_vendor.c",
+     "#define\tSCMI_MAX_TX_RX_SIZE\t\t128\n",
+     "#define\tSCMI_MAX_TX_RX_SIZE\t\t0\t/* op13: 6.18 shmem max_msg_size=104; 0 uses transport max (opt/soc_fix.py) */\n",
+     "6.18 shmem max_msg_size=104"),
     ("drivers/soc/qcom/dcvs/dcvs.c", "#include <soc/qcom/dcvs.h>\n",
      "#include <soc/qcom/dcvs.h>\n#include <linux/workqueue.h>\n#include <linux/jiffies.h>\n#include <linux/chaos_soc.h>\n",
      "#include <linux/chaos_soc.h>"),
