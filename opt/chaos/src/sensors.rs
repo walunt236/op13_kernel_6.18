@@ -158,6 +158,7 @@ pub struct TickTelemetry {
     pub d_dvfs_set: u64,
     pub d_mpc_hit: u64,
     pub d_mpc_fb: u64,
+    pub therm_updated: bool,
     pub therm: ThermalReading,
     pub power: PowerReading,
 }
@@ -595,7 +596,8 @@ impl SensorHub {
         self.prev_stats = cur_stats;
 
         // Decimate sysfs thermal zone reads to 300ms (silicon thermal time constant > 500ms).
-        if !self.initialized || self.sample_seq % 3 == 0 {
+        let therm_updated = !self.initialized || self.sample_seq % 3 == 0;
+        if therm_updated {
             self.cached_therm = self.thermal.read();
         }
         let therm = self.cached_therm.clone();
@@ -638,6 +640,7 @@ impl SensorHub {
             d_dvfs_set,
             d_mpc_hit,
             d_mpc_fb,
+            therm_updated,
             therm,
             power,
         }

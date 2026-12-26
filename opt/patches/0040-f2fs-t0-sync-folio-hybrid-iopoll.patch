@@ -19,7 +19,7 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
  
  #include "f2fs.h"
  #include "node.h"
-@@ -2975,6 +2976,49 @@
+@@ -2975,6 +2976,50 @@
   * This function was originally taken from fs/mpage.c, and customized for f2fs.
   * Major change was from block_size == page_size in f2fs by default.
   */
@@ -30,14 +30,15 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
 +
 +	/*
 +	 * SAFETY: HCTX_TYPE_POLL queues (UFS 4.0 MCQ poll_queues) raise no IRQ,
-+	 * so we hold a bio reference (raising __bi_cnt to 2), flush any active
-+	 * blk plug immediately, and poll until f2fs_read_end_io() drops its ref
-+	 * (__bi_cnt -> 1) or dm/blk clears REQ_POLLED for IRQ fallback.
++	 * so we mark REQ_NOMERGE (preventing plug/sched merges from stranding
++	 * bi_cookie at BLK_QC_T_NONE), hold a bio reference (__bi_cnt -> 2),
++	 * flush any active blk plug immediately, and poll until
++	 * f2fs_read_end_io() drops its ref (__bi_cnt -> 1) or dm/blk clears
++	 * REQ_POLLED for IRQ fallback (including DM suspend queue_io()).
 +	 * Never break on bi_cookie == BLK_QC_T_NONE while REQ_POLLED is still
-+	 * set (e.g. DM suspend queue_io or async kblockd dispatch), or the
-+	 * deferred REQ_POLLED bio would be orphaned without a poller.
++	 * set (e.g. async kblockd elevator dispatch on raw blk-mq).
 +	 */
-+	bio->bi_opf |= REQ_POLLED;
++	bio->bi_opf |= REQ_POLLED | REQ_NOMERGE;
 +	bio_get(bio);
 +	f2fs_submit_read_bio(sbi, bio, DATA);
 +	blk_flush_plug(current->plug, false);
@@ -69,7 +70,7 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
  static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
  		struct readahead_control *rac, struct folio *folio)
  {
-@@ -3099,6 +3143,15 @@
+@@ -3099,6 +3144,15 @@
  		}
  #endif
  	}
@@ -85,3 +86,21 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
  	f2fs_submit_read_bio(F2FS_I_SB(inode), bio, DATA);
  	return ret;
  }
+diff --git a/drivers/md/dm.c b/drivers/md/dm.c
+--- a/drivers/md/dm.c
++++ b/drivers/md/dm.c
+@@ -670,6 +670,14 @@
+ {
+ 	unsigned long flags;
+ 
++	/*
++	 * Deferred bios are resubmitted later from dm_wq_work; drop REQ_POLLED
++	 * synchronously here so pollers fall back to IRQ instead of racing
++	 * dm_poll_bio() against dm_queue_poll_io().
++	 */
++	if (bio->bi_opf & REQ_POLLED)
++		bio_clear_polled(bio);
++
+ 	spin_lock_irqsave(&md->deferred_lock, flags);
+ 	bio_list_add(&md->deferred, bio);
+ 	spin_unlock_irqrestore(&md->deferred_lock, flags);

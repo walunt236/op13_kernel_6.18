@@ -944,20 +944,15 @@ int tp_kgsl_waittimestamp_exit_prog(struct tp_kgsl_waittimestamp_exit *ctx)
 
 	if (tctx && tctx->gpu_wait_start_ts) {
 		u64 start_ts = tctx->gpu_wait_start_ts;
-		int tries;
+		u32 prev;
 
 		tctx->gpu_wait_start_ts = 0;
-		#pragma unroll
-		for (tries = 0; tries < 4; tries++) {
-			u32 w = CHAOS_READ_ONCE(g_gpu.active_waiters);
-
-			if (w == 0)
-				break;
-			if (__sync_val_compare_and_swap(&g_gpu.active_waiters, w, w - 1) == w) {
-				if (w == 1)
-					sync_gpu_map();
-				break;
-			}
+		/* Entry/exit are strictly 1:1 paired via per-task gpu_wait_start_ts. */
+		prev = __sync_fetch_and_sub(&g_gpu.active_waiters, 1);
+		if (prev <= 1) {
+			if (prev == 0)
+				__sync_fetch_and_add(&g_gpu.active_waiters, 1);
+			sync_gpu_map();
 		}
 		if (now > start_ts) {
 			u64 wait_us = (now - start_ts) / 1000ULL;
@@ -1715,16 +1710,17 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 			c1_cap = lut->c1_perf_cap;
 			cfg_deadband = lut->dvfs_deadband ? lut->dvfs_deadband : cfg_deadband;
 		} else {
-			if (gpu_bound && c0 && umin < 720U) {
+			/* System-capacity units (0..topo_c0_cap): 600/620 -> ~2.48/2.55 GHz (2.75 GHz OPP). */
+			if (gpu_bound && c0 && umin < 600U) {
 				if (headroom > 104U)
 					headroom = 104U;
-				c0_cap = 720U;
+				c0_cap = 600U;
 			}
-			if (memwall && c0 && umin < 740U) {
+			if (memwall && c0 && umin < 620U) {
 				if (headroom > 104U)
 					headroom = 104U;
-				if (!c0_cap || c0_cap > 740U)
-					c0_cap = 740U;
+				if (!c0_cap || c0_cap > 620U)
+					c0_cap = 620U;
 			}
 		}
 	}
@@ -1792,9 +1788,12 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 			target = 0;
 	} else {
 		target = demand;
-		if (c1_min > 0 && tier != TIER_BACKGROUND && demand > 0 &&
-		    target < c1_min)
-			target = c1_min;
+		if (c1_min > 0 && tier != TIER_BACKGROUND && demand > 0) {
+			u32 eff_c1_min = (umax < 1024 && c1_min > umax) ? umax : c1_min;
+
+			if (target < eff_c1_min)
+				target = eff_c1_min;
+		}
 		if (c1_cap >= 500U && umin < c1_cap && target > c1_cap)
 			target = c1_cap;
 		if (target <= topo_c1_fmin_perf)

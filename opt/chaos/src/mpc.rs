@@ -61,6 +61,7 @@ pub struct MpcController {
     pub last_regime: u16,
     prev_t_c0: f64,
     prev_t_c1: f64,
+    therm_seeded: bool,
     therm_dt_s: f64,
     last_d_tc0: f64,
     last_d_tc1: f64,
@@ -87,6 +88,7 @@ impl MpcController {
             last_regime: REGIME_IDLE,
             prev_t_c0: 38.0,
             prev_t_c1: 38.0,
+            therm_seeded: false,
             therm_dt_s: 0.0,
             last_d_tc0: 0.0,
             last_d_tc1: 0.0,
@@ -191,20 +193,29 @@ impl MpcController {
         };
 
         // 2. 3-step thermal horizon prediction (H=3 -> 300ms lookahead).
-        // Sensors decimate thermal sysfs reads to ~300ms; accumulate dt across held ticks
-        // so dT/dt reflects real slope rather than a 3x sawtooth spike every 3rd tick.
+        // Sensors decimate thermal sysfs reads to ~300ms and signal `therm_updated`;
+        // accumulate dt across held ticks so dT/dt uses the exact measurement interval.
         let dt = tel.dt_s.clamp(0.05, 1.0);
-        self.therm_dt_s = (self.therm_dt_s + dt).clamp(0.05, 2.0);
-        let therm_changed = (tel.therm.c0_max_c - self.prev_t_c0).abs() > 1e-4
-            || (tel.therm.c1_max_c - self.prev_t_c1).abs() > 1e-4;
-        if therm_changed || self.therm_dt_s >= 0.28 {
-            self.last_d_tc0 =
-                ((tel.therm.c0_max_c - self.prev_t_c0) / self.therm_dt_s).clamp(-6.0, 12.0);
-            self.last_d_tc1 =
-                ((tel.therm.c1_max_c - self.prev_t_c1) / self.therm_dt_s).clamp(-6.0, 12.0);
+        if !self.therm_seeded {
             self.prev_t_c0 = tel.therm.c0_max_c;
             self.prev_t_c1 = tel.therm.c1_max_c;
             self.therm_dt_s = 0.0;
+            self.last_d_tc0 = 0.0;
+            self.last_d_tc1 = 0.0;
+            self.therm_seeded = true;
+        } else {
+            self.therm_dt_s = (self.therm_dt_s + dt).clamp(0.05, 2.0);
+            let therm_changed = (tel.therm.c0_max_c - self.prev_t_c0).abs() > 1e-4
+                || (tel.therm.c1_max_c - self.prev_t_c1).abs() > 1e-4;
+            if tel.therm_updated || therm_changed {
+                self.last_d_tc0 =
+                    ((tel.therm.c0_max_c - self.prev_t_c0) / self.therm_dt_s).clamp(-6.0, 12.0);
+                self.last_d_tc1 =
+                    ((tel.therm.c1_max_c - self.prev_t_c1) / self.therm_dt_s).clamp(-6.0, 12.0);
+                self.prev_t_c0 = tel.therm.c0_max_c;
+                self.prev_t_c1 = tel.therm.c1_max_c;
+                self.therm_dt_s = 0.0;
+            }
         }
         let d_tc0 = self.last_d_tc0;
         let d_tc1 = self.last_d_tc1;
@@ -701,6 +712,37 @@ mod tests {
             mpc.dual_lat < 0.05,
             "smooth scrolling must not saturate dual_lat: got {}",
             mpc.dual_lat
+        );
+    }
+
+    #[test]
+    fn test_thermal_slope_jitter_immune_and_zero_startup_spike() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Tick 0 seeds at live 55C without a fake +12C/s jump from default 38C.
+        let mut t = base_tel();
+        t.therm.c0_max_c = 55.0;
+        t.therm.c1_max_c = 55.0;
+        t.therm_updated = true;
+        mpc.step(&t);
+        assert_eq!(mpc.last_d_tc0, 0.0);
+
+        // Two jittered held ticks (0.15 + 0.15 = 0.30s >= 0.28s) must NOT reset therm_dt_s.
+        t.therm_updated = false;
+        t.dt_s = 0.15;
+        mpc.step(&t);
+        mpc.step(&t);
+        // Fresh read on tick 3 (dt=0.10s -> total 0.40s, +0.4C -> exact 1.0C/s, not 4.0C/s).
+        t.dt_s = 0.10;
+        t.therm_updated = true;
+        t.therm.c0_max_c = 55.4;
+        mpc.step(&t);
+        assert!(
+            (mpc.last_d_tc0 - 1.0).abs() < 1e-6,
+            "expected 1.0 C/s slope across jittered held ticks, got {}",
+            mpc.last_d_tc0
         );
     }
 }
