@@ -24,11 +24,16 @@ pub const CHAOS_PIN_VSYNC: &str = "/sys/fs/bpf/chaos/vsync";
 pub const CHAOS_PIN_LOCK: &str = "/sys/fs/bpf/chaos/lock";
 pub const CHAOS_PIN_MPC_LUT: &str = "/sys/fs/bpf/chaos/mpc_lut";
 pub const CHAOS_PIN_CPU_SNAP: &str = "/sys/fs/bpf/chaos/cpu_snap";
+pub const CHAOS_PIN_FRAME_HDR: &str = "/sys/fs/bpf/chaos/frame_hdr";
+pub const CHAOS_PIN_FRAME_RING: &str = "/sys/fs/bpf/chaos/frame_ring";
+pub const CHAOS_FRAME_RING_SIZE: usize = 64;
 
 pub const CHAOS_MPC_F_ACTIVE: u32 = 1 << 0;
 pub const CHAOS_MPC_F_THERM_GUARD: u32 = 1 << 1;
 pub const CHAOS_MPC_F_LAT_BOOST: u32 = 1 << 2;
 pub const CHAOS_MPC_F_RLS_LIVE: u32 = 1 << 3;
+pub const CHAOS_MPC_F_FRAME_LIVE: u32 = 1 << 4;
+pub const CHAOS_MPC_F_PARETO: u32 = 1 << 5;
 
 pub const CHAOS_MCLASS_BALANCED: usize = 0;
 pub const CHAOS_MCLASS_COMPUTE: usize = 1;
@@ -65,6 +70,8 @@ pub const ALL_PIN_FILES: &[&str] = &[
     "/sys/fs/bpf/chaos/tp_sys_futex",
     CHAOS_PIN_MPC_LUT,
     CHAOS_PIN_CPU_SNAP,
+    CHAOS_PIN_FRAME_HDR,
+    CHAOS_PIN_FRAME_RING,
     "/sys/fs/bpf/chaos/timer",
 ];
 
@@ -318,6 +325,45 @@ pub struct ChaosTopo {
     pub c1_rep_cpu: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ChaosFrameSample {
+    pub seq: u64,
+    pub done_ns: u64,
+    pub dt_us: u32,
+    pub gpu_e2e_us: u32,
+    pub ctx_id: u32,
+    pub tgid_flags: u32,
+}
+
+impl ChaosFrameSample {
+    #[inline]
+    pub fn tgid(&self) -> u32 {
+        self.tgid_flags & 0x00ff_ffff
+    }
+    #[inline]
+    pub fn is_comp(&self) -> bool {
+        (self.tgid_flags & (1u32 << 24)) != 0
+    }
+    #[inline]
+    pub fn valid_dt(&self) -> bool {
+        (self.tgid_flags & (1u32 << 25)) != 0
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ChaosFrameHdr {
+    pub write_idx: u64,
+    pub eof_queued: u64,
+    pub eof_done: u64,
+    pub rej_non_eof: u64,
+    pub rej_marker_sync: u64,
+    pub rej_dup_eof: u64,
+    pub rej_gap_pause: u64,
+    pub sde_underruns: u64,
+}
+
 const _: () = assert!(size_of::<ChaosCfg>() == 108);
 const _: () = assert!(size_of::<ChaosPmuState>() == 56);
 const _: () = assert!(size_of::<ChaosBinderState>() == 40);
@@ -328,6 +374,8 @@ const _: () = assert!(size_of::<ChaosCpuSnap>() == 32);
 const _: () = assert!(size_of::<ChaosGpuState>() == 64);
 const _: () = assert!(size_of::<ChaosStats>() == 448);
 const _: () = assert!(size_of::<ChaosTopo>() == 40);
+const _: () = assert!(size_of::<ChaosFrameSample>() == 32);
+const _: () = assert!(size_of::<ChaosFrameHdr>() == 64);
 
 pub const PRESET_AUTO: ChaosCfg = ChaosCfg {
     profile_id: PROFILE_AUTO,
@@ -602,6 +650,10 @@ extern "C" {
     pub fn chaos_ffi_stats_sum_compat(fd: i32, sums: *mut u64, nr_stats: u32) -> i32;
     pub fn chaos_ffi_map_update(fd: i32, key: *const c_void, val: *const c_void) -> i32;
     pub fn chaos_ffi_num_possible_cpus() -> i32;
+    pub fn chaos_ffi_frame_open_attach(pin_maps: bool, attached_out: *mut i32) -> *mut c_void;
+    pub fn chaos_ffi_frame_detach(handle: *mut c_void);
+    pub fn chaos_ffi_frame_read_hdr(handle: *mut c_void, out: *mut ChaosFrameHdr) -> i32;
+    pub fn chaos_ffi_frame_read_slot(handle: *mut c_void, idx: u32, out: *mut ChaosFrameSample) -> i32;
 }
 
 #[cfg(test)]
@@ -644,3 +696,14 @@ pub unsafe fn chaos_ffi_stats_sum_compat(_: i32, _: *mut u64, _: u32) -> i32 { -
 pub unsafe fn chaos_ffi_map_update(_: i32, _: *const c_void, _: *const c_void) -> i32 { -1 }
 #[cfg(test)]
 pub unsafe fn chaos_ffi_num_possible_cpus() -> i32 { CHAOS_NR_CPUS as i32 }
+#[cfg(test)]
+pub unsafe fn chaos_ffi_frame_open_attach(_: bool, attached_out: *mut i32) -> *mut c_void {
+    if !attached_out.is_null() { *attached_out = 0; }
+    std::ptr::null_mut()
+}
+#[cfg(test)]
+pub unsafe fn chaos_ffi_frame_detach(_: *mut c_void) {}
+#[cfg(test)]
+pub unsafe fn chaos_ffi_frame_read_hdr(_: *mut c_void, _: *mut ChaosFrameHdr) -> i32 { -1 }
+#[cfg(test)]
+pub unsafe fn chaos_ffi_frame_read_slot(_: *mut c_void, _: u32, _: *mut ChaosFrameSample) -> i32 { -1 }

@@ -44,12 +44,17 @@
 #define CHAOS_PIN_TP_FUTEX	"/sys/fs/bpf/chaos/tp_sys_futex"
 #define CHAOS_PIN_MPC_LUT	"/sys/fs/bpf/chaos/mpc_lut"
 #define CHAOS_PIN_CPU_SNAP	"/sys/fs/bpf/chaos/cpu_snap"
+#define CHAOS_PIN_FRAME_HDR	"/sys/fs/bpf/chaos/frame_hdr"
+#define CHAOS_PIN_FRAME_RING	"/sys/fs/bpf/chaos/frame_ring"
+#define CHAOS_FRAME_RING_SIZE	64U
 
 /* MPC LUT flags & micro-architecture classes (0..3). */
 #define CHAOS_MPC_F_ACTIVE	(1U << 0)
 #define CHAOS_MPC_F_THERM_GUARD	(1U << 1)
 #define CHAOS_MPC_F_LAT_BOOST	(1U << 2)
 #define CHAOS_MPC_F_RLS_LIVE	(1U << 3)
+#define CHAOS_MPC_F_FRAME_LIVE	(1U << 4)
+#define CHAOS_MPC_F_PARETO	(1U << 5)
 
 #define CHAOS_MCLASS_BALANCED	0U
 #define CHAOS_MCLASS_COMPUTE	1U
@@ -200,7 +205,34 @@ struct chaos_mpc_lut {
 	__u16 gpu_max_mhz;		/* M7: MPC Adreno 830 thermal cap (MHz, 0=uncapped) */
 	__u16 gpu_headroom_pct;		/* M7: MPC GPU headroom % (100..145, 0=default) */
 	__u16 llcc_boost;		/* M6: LLCC_CPUSS SCID 32 boost level (0..2) */
+	/* M12 packed observability inside reserved[0..2] (exact 128B, zero BPF ABI break):
+	 * [0]: target_fps(u16) | actual_fps_x10(u16)<<16 | dt_p95_us(u32)<<32
+	 * [1]: gpu_e2e_p95_us(u32) | jank_pm(u16)<<32 | pareto_trim_pct(u8)<<48 | bn(u8)<<56
+	 * [2]: dom_tgid(u32) | m12_state_flags(u16)<<32 | rej_total_u16(u16)<<48
+	 */
 	__u64 reserved[3];		/* reserved to exact 128B */
+};
+
+/* 32B lockless per-frame EOF sample published by standalone frame_obs.bpf.c. */
+struct chaos_frame_sample {
+	__u64 seq;			/* 1-based monotonic seq (committed last) */
+	__u64 done_ns;			/* CLOCK_MONOTONIC ns on adreno_cmdbatch_done */
+	__u32 dt_us;			/* present-to-present interval (us), 0 if first */
+	__u32 gpu_e2e_us;		/* submit-to-done GPU frame latency (us) */
+	__u32 ctx_id;			/* KGSL context ID */
+	__u32 tgid_flags;		/* [0..23]=tgid, [24]=is_comp, [25]=valid_dt */
+};
+
+/* 64B header + BPF-side noise rejection counters for frame_obs.bpf.c. */
+struct chaos_frame_hdr {
+	__u64 write_idx;		/* total samples allocated in frame_ring */
+	__u64 eof_queued;
+	__u64 eof_done;
+	__u64 rej_non_eof;
+	__u64 rej_marker_sync;
+	__u64 rej_dup_eof;
+	__u64 rej_gap_pause;
+	__u64 sde_underruns;
 };
 
 /* 32B per-CPU live telemetry snapshot exported by kernel fast path (4ms throttled). */

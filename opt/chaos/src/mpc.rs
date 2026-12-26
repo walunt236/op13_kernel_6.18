@@ -2,10 +2,11 @@
 
 use crate::abi::{
     ChaosMpcLut, CHAOS_MCLASS_BALANCED, CHAOS_MCLASS_COMPUTE, CHAOS_MCLASS_GPU,
-    CHAOS_MCLASS_MEMWALL, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_LAT_BOOST, CHAOS_MPC_F_RLS_LIVE,
-    CHAOS_MPC_F_THERM_GUARD,
+    CHAOS_MCLASS_MEMWALL, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_FRAME_LIVE, CHAOS_MPC_F_LAT_BOOST,
+    CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD,
 };
 use crate::energy::{freq_elasticity, EnergyModel, RLS_STATE_PATH};
+use crate::frame::{Bottleneck, FrameClosedLoop, FrameInput};
 use crate::sensors::TickTelemetry;
 
 pub const MPC_LEASE_NS: u64 = 600_000_000; // 600 ms fail-safe lease
@@ -81,6 +82,8 @@ pub struct MpcController {
     // M11 Race-to-Pace GPU effective-work tracker & steady high-cliff counter.
     gpu_work_ewma_mhz: f64,
     gpu_pace_streak: u8,
+    // M12 Frame-Time Closed-Loop Full-SoC Pareto controller.
+    pub frame: FrameClosedLoop,
 }
 
 impl MpcController {
@@ -113,6 +116,7 @@ impl MpcController {
             display_seeded: false,
             gpu_work_ewma_mhz: 0.0,
             gpu_pace_streak: 0,
+            frame: FrameClosedLoop::new(),
         }
     }
 
@@ -166,6 +170,24 @@ impl MpcController {
         } else if self.bl_settle_ticks > 0 {
             self.bl_settle_ticks -= 1;
         }
+
+        // 0b. M12 frame-time closed-loop hygiene, bottleneck attribution & AIMD Pareto trim.
+        let fctl = self.frame.step(&FrameInput {
+            now_ns: tel.now_ns,
+            screen_on: tel.screen_on,
+            resumed_from_suspend: tel.resumed_from_suspend,
+            bl_settle_ticks: self.bl_settle_ticks,
+            vsync_hz: tel.vsync_hz,
+            gpu_busy_pct: tel.gpu_busy_pct,
+            c0_busy_cores: tel.c0_busy_cores,
+            c1_busy_cores: tel.c1_busy_cores,
+            mem_stall_frac: tel.mem_stall_frac,
+            avg_l2_mpki: tel.avg_l2_mpki,
+            d_sde_underruns: tel.d_sde_underruns,
+            obs_attached: tel.frame_obs_attached,
+            m12_enabled: tel.m12_enabled,
+            samples: &tel.frame_samples,
+        });
 
         // 1. Physical energy prediction + bounded online RLS calibration
         //    (strictly frozen on USB/charging, screen-off standby, suspend wakeup, or OLED step).
@@ -300,7 +322,12 @@ impl MpcController {
         } else {
             0.0
         };
-        let lat_err = (lat_violation + vsync_overload) - LAT_TARGET_RATE;
+        let frame_cpu_err = if fctl.actuate && fctl.bottleneck == Bottleneck::Cpu {
+            (0.06 * fctl.jank_severity).clamp(0.02, 0.18)
+        } else {
+            0.0
+        };
+        let lat_err = (lat_violation + vsync_overload + frame_cpu_err) - LAT_TARGET_RATE;
         // Fast boost on real stall; crisp 0.06/tick decay when calm (~2-3s recovery, never latches).
         if lat_err > 0.0 {
             self.dual_lat = (self.dual_lat + 1.5 * lat_err).clamp(0.0, 2.0);
@@ -336,7 +363,14 @@ impl MpcController {
         let c1_promo_util = self.solve_c1_promo_matrix(tel);
 
         // 6. 3-step receding-horizon optimal DVFS headroom & per-mclass frequency ceilings.
-        let (headroom_pct, c0_perf_cap, c1_perf_cap) = self.solve_dvfs_controls(tel);
+        let (mut headroom_pct, c0_perf_cap, c1_perf_cap) = self.solve_dvfs_controls(tel);
+        if fctl.actuate && fctl.pareto_trim > 0.0 {
+            let hr_trim = (2.0 * fctl.pareto_trim).round() as u16;
+            headroom_pct[CHAOS_MCLASS_BALANCED] =
+                headroom_pct[CHAOS_MCLASS_BALANCED].saturating_sub(hr_trim).max(101);
+            headroom_pct[CHAOS_MCLASS_COMPUTE] =
+                headroom_pct[CHAOS_MCLASS_COMPUTE].saturating_sub(hr_trim).max(101);
+        }
 
         // 7. Auxiliary continuous controls (T0 floor, C1 min, deadband, packing, DDR hint).
         // M11a: track live GPU active work (MHz = freq * busy) before CPU/GPU joint trim.
@@ -362,7 +396,7 @@ impl MpcController {
             && (tel.gpu_busy_pct >= 65 || self.gpu_work_ewma_mhz >= 350.0)
             && tel.c0_busy_cores < 2.5
             && tel.c1_busy_cores < 0.5;
-        let raw_t0_floor = if regime == REGIME_GAME {
+        let mut raw_t0_floor = if regime == REGIME_GAME {
             if gpu_bound_cpu_light {
                 (220.0 - 35.0 * self.dual_therm).clamp(140.0, 240.0)
             } else {
@@ -373,8 +407,16 @@ impl MpcController {
         } else {
             0.0
         };
+        if fctl.actuate && fctl.pareto_trim > 0.0 && raw_t0_floor > 0.0 {
+            let min_f = if regime == REGIME_GAME { 140.0 } else { 0.0 };
+            raw_t0_floor = (raw_t0_floor - 45.0 * fctl.pareto_trim).max(min_f);
+        }
 
-        let raw_c1_min = if regime == REGIME_GAME && self.dual_therm < 0.5 && !gpu_bound_cpu_light {
+        let raw_c1_min = if regime == REGIME_GAME
+            && self.dual_therm < 0.5
+            && !gpu_bound_cpu_light
+            && !(fctl.actuate && fctl.pareto_trim >= 0.35)
+        {
             (280.0 + 40.0 * self.dual_lat).clamp(260.0, 360.0)
         } else {
             0.0
@@ -400,25 +442,49 @@ impl MpcController {
             240.0
         };
 
-        let raw_ddr = if regime == REGIME_MEMWALL || tel.mem_stall_frac >= 0.25 {
+        let mut raw_ddr = if regime == REGIME_MEMWALL || tel.mem_stall_frac >= 0.25 {
             (65.0 + 15.0 * self.dual_lat - 10.0 * self.dual_therm).clamp(40.0, 85.0)
         } else if regime == REGIME_GAME {
             (55.0 + 15.0 * self.dual_lat).clamp(40.0, 80.0)
         } else {
             0.0
         };
+        if fctl.actuate && fctl.bottleneck == Bottleneck::Mem {
+            raw_ddr = (raw_ddr.max(55.0) + 18.0 * fctl.jank_severity).clamp(60.0, 85.0);
+        } else if fctl.actuate
+            && fctl.pareto_trim > 0.0
+            && regime == REGIME_GAME
+            && tel.mem_stall_frac < 0.14
+            && tel.avg_l2_mpki < 14
+        {
+            raw_ddr = (raw_ddr - 25.0 * fctl.pareto_trim).max(30.0);
+        }
 
         let demote_off = (180.0 + 25.0 * self.dual_therm - 20.0 * self.dual_lat).clamp(140.0, 230.0);
 
-        // 8. Joint CPU + GPU Race-to-Pace (M11a) + LLCC_CPUSS SCID 32 (M6) controls inside 128B LUT.
-        let gpu_spike = tel.gpu_busy_pct >= 88 || self.dual_lat >= 0.25;
-        if regime == REGIME_GAME && tel.gpu_freq_mhz >= 850 && tel.gpu_busy_pct <= 70 && !gpu_spike {
+        // 8. Joint CPU + GPU Race-to-Pace (M11a) + M12 Frame Pareto + LLCC_CPUSS SCID 32 (M6).
+        let gpu_spike = tel.gpu_busy_pct >= 88
+            || self.dual_lat >= 0.25
+            || (fctl.actuate && fctl.bottleneck == Bottleneck::Gpu);
+        let pace_min_freq = if fctl.actuate
+            && fctl.pareto_trim >= 0.25
+            && fctl.gpu_budget_ratio <= 0.72
+        {
+            734
+        } else {
+            850
+        };
+        if regime == REGIME_GAME
+            && tel.gpu_freq_mhz >= pace_min_freq
+            && tel.gpu_busy_pct <= 70
+            && !gpu_spike
+        {
             self.gpu_pace_streak = self.gpu_pace_streak.saturating_add(1).min(20);
         } else if tel.gpu_busy_pct >= 86 || gpu_spike || regime != REGIME_GAME {
             self.gpu_pace_streak = 0;
         }
 
-        let raw_gpu_hr = if regime == REGIME_GAME {
+        let mut raw_gpu_hr = if regime == REGIME_GAME {
             if gpu_spike {
                 (120.0 + 8.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(112.0, 132.0)
             } else if tel.gpu_freq_mhz >= 850 {
@@ -433,15 +499,26 @@ impl MpcController {
         } else {
             (113.0 + 6.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(105.0, 126.0)
         };
+        if fctl.actuate && fctl.bottleneck == Bottleneck::Gpu {
+            raw_gpu_hr = (raw_gpu_hr + (6.0 * fctl.jank_severity).clamp(3.0, 10.0)).min(134.0);
+        } else if fctl.actuate && fctl.pareto_trim > 0.0 && regime != REGIME_IDLE {
+            raw_gpu_hr = (raw_gpu_hr - 3.0 * fctl.pareto_trim).max(105.0);
+        }
 
         // Work-driven floor: prevents idle dips without forcing light 2D/menu scenes to 420+ MHz.
-        let raw_gpu_min: f64 = if regime == REGIME_GAME && self.dual_therm < 0.45 {
+        let mut raw_gpu_min: f64 = if regime == REGIME_GAME && self.dual_therm < 0.45 {
             let base_floor = (self.gpu_work_ewma_mhz * 0.85).clamp(240.0, 480.0);
             let lat_bump = if self.dual_lat > 0.35 { 40.0 } else { 0.0 };
             (base_floor + lat_bump).min(520.0)
         } else {
             0.0
         };
+        if fctl.actuate && fctl.bottleneck == Bottleneck::Gpu && self.dual_therm < 0.45 {
+            let bump = (45.0 * fctl.jank_severity).clamp(25.0, 65.0);
+            raw_gpu_min = (raw_gpu_min.max(260.0) + bump).min(540.0);
+        } else if fctl.actuate && fctl.pareto_trim > 0.0 && raw_gpu_min > 0.0 {
+            raw_gpu_min = (raw_gpu_min * (1.0 - 0.15 * fctl.pareto_trim)).max(220.0);
+        }
 
         // Bit 0 encodes ceiling kind without changing 128B LUT / kfunc ABI:
         // even = hard thermal ceiling (always enforced), odd = soft pace ceiling (5ms spike bypass).
@@ -461,6 +538,7 @@ impl MpcController {
         let raw_gpu_max_u16 = if therm_gpu_max > 0 { therm_gpu_max } else { pace_gpu_max };
         let raw_llcc: u16 = if regime == REGIME_MEMWALL
             || tel.mem_stall_frac >= 0.25
+            || (fctl.actuate && fctl.bottleneck == Bottleneck::Mem)
             || (regime == REGIME_GAME && self.dual_lat > 0.25)
         {
             2
@@ -480,7 +558,9 @@ impl MpcController {
             flags: CHAOS_MPC_F_ACTIVE
                 | if self.dual_therm >= 0.35 { CHAOS_MPC_F_THERM_GUARD } else { 0 }
                 | if self.dual_lat >= 0.35 { CHAOS_MPC_F_LAT_BOOST } else { 0 }
-                | if self.em.rls_updates >= 10 { CHAOS_MPC_F_RLS_LIVE } else { 0 },
+                | if self.em.rls_updates >= 10 { CHAOS_MPC_F_RLS_LIVE } else { 0 }
+                | if fctl.active { CHAOS_MPC_F_FRAME_LIVE } else { 0 }
+                | if fctl.actuate && fctl.pareto_trim > 0.05 { CHAOS_MPC_F_PARETO } else { 0 },
             c1_promo_util,
             headroom_pct,
             c0_perf_cap,
@@ -500,7 +580,7 @@ impl MpcController {
             gpu_max_mhz: raw_gpu_max_u16,
             gpu_headroom_pct: raw_gpu_hr.round() as u16,
             llcc_boost: raw_llcc,
-            reserved: [0; 3],
+            reserved: fctl.packed,
         };
 
         if self.solve_seq > 1 {
@@ -1089,5 +1169,117 @@ mod tests {
         let slut = mpc.step(&spike);
         assert_eq!(slut.gpu_max_mhz, 0, "combat spike must uncap gpu_max_mhz immediately");
         assert!(slut.gpu_headroom_pct >= 118, "spike headroom did not attack in 1 tick: {}", slut.gpu_headroom_pct);
+    }
+
+    #[test]
+    fn test_m12_bottleneck_attribution_isolation_and_pause_toggle() {
+        use crate::abi::ChaosFrameSample;
+        use crate::frame::FramePackedSummary;
+
+        let mk = |seq: u64, done_ns: u64, dt_us: u32, gpu_us: u32| ChaosFrameSample {
+            seq,
+            done_ns,
+            dt_us,
+            gpu_e2e_us: gpu_us,
+            ctx_id: 77,
+            tgid_flags: 7700u32 | (1u32 << 25),
+        };
+
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Warmup 18 ticks at clean 60fps in a game.
+        let mut t = base_tel();
+        t.gpu_freq_mhz = 734;
+        t.gpu_busy_pct = 60;
+        t.c0_busy_cores = 2.6;
+        t.frame_obs_attached = true;
+        t.m12_enabled = true;
+        let mut seq = 1u64;
+        let mut clean_lut = ChaosMpcLut::default();
+        for _ in 0..34 {
+            t.now_ns += 100_000_000;
+            t.frame_samples = (0..6)
+                .map(|k| {
+                    seq += 1;
+                    mk(seq, t.now_ns - (5 - k) * 16_667_000, 16_667, 7_500)
+                })
+                .collect();
+            clean_lut = mpc.step(&t);
+        }
+        let fsum = FramePackedSummary::from_lut(&clean_lut);
+        assert_eq!(fsum.target_fps, 60);
+        assert!(fsum.pareto_trim_pct >= 35, "Pareto trim did not activate: {:?}", fsum);
+        assert_ne!(clean_lut.flags & CHAOS_MPC_F_PARETO, 0);
+        assert!(clean_lut.soc_ddr_floor_pct < 55, "Pareto should relax blind 55% game DDR floor: {}", clean_lut.soc_ddr_floor_pct);
+
+        // 1. GPU-bound jank (gpu_e2e = 14.5ms / 16.67ms = 87%) -> boosts GPU headroom & uncaps, leaves dual_lat at 0!
+        let mut gpu_lut = clean_lut;
+        for _ in 0..3 {
+            t.now_ns += 100_000_000;
+            t.frame_samples = (0..5)
+                .map(|k| {
+                    seq += 1;
+                    mk(seq, t.now_ns - (4 - k) * 21_500_000, 21_500, 14_500)
+                })
+                .collect();
+            gpu_lut = mpc.step(&t);
+        }
+        assert_eq!(FramePackedSummary::from_lut(&gpu_lut).bottleneck, Bottleneck::Gpu);
+        assert_eq!(gpu_lut.gpu_max_mhz, 0, "BN_GPU must uncap soft pace ceiling");
+        assert!(gpu_lut.gpu_headroom_pct > clean_lut.gpu_headroom_pct, "BN_GPU must boost GPU headroom");
+        assert_eq!(mpc.dual_lat, 0.0, "BN_GPU must not falsely inflate CPU dual_lat");
+
+        // 2. Memory-bound jank (high mem_stall, low gpu_e2e) -> boosts DDR & LLCC=2, leaves dual_lat at 0!
+        t.mem_stall_frac = 0.28;
+        t.avg_l2_mpki = 24;
+        let mut mem_lut = clean_lut;
+        for _ in 0..3 {
+            t.now_ns += 100_000_000;
+            t.frame_samples = (0..5)
+                .map(|k| {
+                    seq += 1;
+                    mk(seq, t.now_ns - (4 - k) * 21_000_000, 21_000, 6_000)
+                })
+                .collect();
+            mem_lut = mpc.step(&t);
+        }
+        assert_eq!(FramePackedSummary::from_lut(&mem_lut).bottleneck, Bottleneck::Mem);
+        assert_eq!(mem_lut.llcc_boost, 2);
+        assert!(mem_lut.soc_ddr_floor_pct >= 65, "BN_MEM must raise DDR floor: {}", mem_lut.soc_ddr_floor_pct);
+        assert_eq!(mpc.dual_lat, 0.0, "BN_MEM must not falsely inflate CPU dual_lat");
+
+        // 2. CPU-bound jank (low mem_stall, low gpu_e2e) -> lifts dual_lat!
+        t.mem_stall_frac = 0.06;
+        t.avg_l2_mpki = 4;
+        let mut cpu_lut = mem_lut;
+        for _ in 0..4 {
+            t.now_ns += 100_000_000;
+            t.frame_samples = (0..5)
+                .map(|k| {
+                    seq += 1;
+                    mk(seq, t.now_ns - (4 - k) * 22_000_000, 22_000, 5_500)
+                })
+                .collect();
+            cpu_lut = mpc.step(&t);
+        }
+        assert_eq!(FramePackedSummary::from_lut(&cpu_lut).bottleneck, Bottleneck::Cpu);
+        assert!(mpc.dual_lat > 0.05, "BN_CPU must lift CPU dual_lat");
+
+        // 3. M12 pause toggle: preserves telemetry (target_fps=60) while disabling actuation (bn=None, pareto=0).
+        t.m12_enabled = false;
+        t.now_ns += 100_000_000;
+        t.frame_samples = (0..5)
+            .map(|k| {
+                seq += 1;
+                mk(seq, t.now_ns - (4 - k) * 22_000_000, 22_000, 5_500)
+            })
+            .collect();
+        let paused_lut = mpc.step(&t);
+        let psum = FramePackedSummary::from_lut(&paused_lut);
+        assert_eq!(psum.target_fps, 60);
+        assert_eq!(psum.bottleneck, Bottleneck::None);
+        assert_eq!(psum.pareto_trim_pct, 0);
     }
 }

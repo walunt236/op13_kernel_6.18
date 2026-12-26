@@ -1,6 +1,7 @@
 mod abi;
 mod bench;
 mod energy;
+mod frame;
 mod mpc;
 mod sensors;
 mod sysfs;
@@ -17,25 +18,32 @@ use std::time::Duration;
 
 use abi::{
     chaos_ffi_attach_binder, chaos_ffi_attach_gpu, chaos_ffi_attach_lock, chaos_ffi_attach_ops,
-    chaos_ffi_attach_pmu, chaos_ffi_attach_vsync, chaos_ffi_destroy, chaos_ffi_link_destroy,
+    chaos_ffi_attach_pmu, chaos_ffi_attach_vsync, chaos_ffi_destroy, chaos_ffi_frame_detach,
+    chaos_ffi_frame_open_attach, chaos_ffi_frame_read_hdr, chaos_ffi_link_destroy,
     chaos_ffi_link_pin, chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat, chaos_ffi_map_update,
     chaos_ffi_obj_get, chaos_ffi_open_load, chaos_ffi_pin_core_maps, chaos_ffi_read_states,
     chaos_ffi_seed_cfg, chaos_ffi_stats_sum_compat, chaos_ffi_update_pmu_cpu, close, dup2, fork,
     get_profile_preset, kill, nice, open, open_pmu_event, profile_name, reset_and_install_signals,
-    setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosGpuState, ChaosLockState,
-    ChaosPmuState, ChaosVsyncState, ALL_PIN_FILES, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_LAT_BOOST,
-    CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD, CHAOS_NR_CPUS, CHAOS_PIN_BINDER,
-    CHAOS_PIN_CFG, CHAOS_PIN_DIR, CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU,
-    CHAOS_PIN_STATS, CHAOS_PIN_VSYNC, O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM,
-    SIGTERM, STAT_DVFS_RATELIMIT, STAT_DVFS_SET, STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200,
-    STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK,
-    STAT_MPC_LUT_HIT, STAT_NAMES, STAT_NR, STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3,
-    TUNE_TABLE,
+    setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosFrameHdr, ChaosGpuState,
+    ChaosLockState, ChaosPmuState, ChaosVsyncState, ALL_PIN_FILES, CHAOS_MPC_F_ACTIVE,
+    CHAOS_MPC_F_FRAME_LIVE, CHAOS_MPC_F_LAT_BOOST, CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE,
+    CHAOS_MPC_F_THERM_GUARD, CHAOS_NR_CPUS, CHAOS_PIN_BINDER, CHAOS_PIN_CFG, CHAOS_PIN_DIR,
+    CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC,
+    O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM, SIGTERM, STAT_DVFS_RATELIMIT,
+    STAT_DVFS_SET, STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
+    STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NAMES, STAT_NR,
+    STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3, TUNE_TABLE,
 };
 use bench::{cmd_bench_abba, set_mpc_paused, CHAOS_MPC_PAUSE_FILE};
 use energy::EnergyModel;
+use frame::{
+    FramePackedSummary, CHAOS_M12_PAUSE_FILE, M12_S_ACTIVE, M12_S_COMP, M12_S_ENABLED,
+    M12_S_OBS_OK, M12_S_WARMUP,
+};
 use mpc::{regime_name, MpcController};
-use sensors::{monotonic_ns, read_mpc_lut_pinned, SensorHub};
+use sensors::{
+    monotonic_ns, read_battery_power, read_frame_hdr_pinned, read_mpc_lut_pinned, SensorHub,
+};
 use sysfs::{
     enforce_conflicts_once, ensure_state_dirs, isolate_oppo_conflicts, kernel_has_native_chaos_gate,
     read_guard_pid, read_sysfs, read_u64_sysfs, restore_oppo_conflicts, restore_walt_bug_original,
@@ -232,6 +240,8 @@ fn cmd_verify() -> i32 {
     } else {
         ptr::null_mut()
     };
+    let mut frame_tp = 0i32;
+    let fhandle = unsafe { chaos_ffi_frame_open_attach(false, &mut frame_tp) };
 
     thread::sleep(Duration::from_millis(1500));
 
@@ -240,7 +250,12 @@ fn cmd_verify() -> i32 {
     let mut bs = ChaosBinderState::default();
     let mut vs = ChaosVsyncState::default();
     let mut ls = ChaosLockState::default();
+    let mut fhdr = ChaosFrameHdr::default();
     unsafe {
+        if !fhandle.is_null() {
+            let _ = chaos_ffi_frame_read_hdr(fhandle, &mut fhdr);
+            chaos_ffi_frame_detach(fhandle);
+        }
         chaos_ffi_read_states(skel, &mut gs, &mut ps, &mut bs, &mut vs, &mut ls);
         chaos_ffi_link_destroy(plink);
         for l in lock_links { chaos_ffi_link_destroy(l); }
@@ -251,13 +266,14 @@ fn cmd_verify() -> i32 {
     }
 
     println!(
-        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 lock_tp={lock_tp}/3 vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
+        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 lock_tp={lock_tp}/3 frame_tp={frame_tp}/4 eof_q={} eof_d={} underrun={} vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
+        fhdr.eof_queued, fhdr.eof_done, fhdr.sde_underruns,
         vs.hz, vs.pulses, ls.kernel_boosts, ls.futex_boosts, ls.futex_handoffs,
         bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits,
         ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct, ps.avg_l2_mpki, ps.l2_bully_hits,
         gs.busy_pct, gs.submit_cnt, gs.busy_samples
     );
-    if kgsl_tp == 6 && binder_tp == 4 && pmu_cpus == 8 && ps.samples > 0 { 0 } else { 1 }
+    if kgsl_tp == 6 && binder_tp == 4 && frame_tp >= 3 && pmu_cpus == 8 && ps.samples > 0 { 0 } else { 1 }
 }
 
 fn stop_internal(quiet: bool) -> i32 {
@@ -447,7 +463,7 @@ fn cmd_mpc(args: &[String]) -> i32 {
             let paused = Path::new(CHAOS_MPC_PAUSE_FILE).exists();
             let em = EnergyModel::load_or_default();
             println!(
-                "mpc={} paused={} regime={} seq={} lease_rem={}ms flags=0x{:x} (therm={} lat={} rls_live={})",
+                "mpc={} paused={} regime={} seq={} lease_rem={}ms flags=0x{:x} (therm={} lat={} rls_live={} frame={} pareto={})",
                 if active { "on" } else { "fallback" },
                 paused,
                 regime_name(lut.regime_id),
@@ -457,6 +473,8 @@ fn cmd_mpc(args: &[String]) -> i32 {
                 (lut.flags & CHAOS_MPC_F_THERM_GUARD) != 0,
                 (lut.flags & CHAOS_MPC_F_LAT_BOOST) != 0,
                 (lut.flags & CHAOS_MPC_F_RLS_LIVE) != 0,
+                (lut.flags & CHAOS_MPC_F_FRAME_LIVE) != 0,
+                (lut.flags & CHAOS_MPC_F_PARETO) != 0,
             );
             println!(
                 "power: pred={}mW meas={}mW ({}) | dual_lat={:.3} dual_therm={:.3}",
@@ -488,6 +506,24 @@ fn cmd_mpc(args: &[String]) -> i32 {
                 "soc:   gpu=[min:{}MHz max:{} hr:{}%] llcc_boost={}",
                 lut.gpu_min_mhz, gpu_max_str, lut.gpu_headroom_pct, lut.llcc_boost,
             );
+            let fsum = FramePackedSummary::from_lut(&lut);
+            println!(
+                "frame: m12={} obs={} active={} warmup={} ctx={}:{} target={}fps actual={:.1}fps p95={:.2}ms gpu_e2e={:.2}ms jank={:.1}% bn={} pareto={}% hy_rej={}",
+                (fsum.state_flags & M12_S_ENABLED) != 0,
+                (fsum.state_flags & M12_S_OBS_OK) != 0,
+                (fsum.state_flags & M12_S_ACTIVE) != 0,
+                (fsum.state_flags & M12_S_WARMUP) != 0,
+                if (fsum.state_flags & M12_S_COMP) != 0 { "comp" } else { "app" },
+                fsum.dom_tgid,
+                fsum.target_fps,
+                fsum.actual_fps_x10 as f64 / 10.0,
+                fsum.dt_p95_us as f64 / 1000.0,
+                fsum.gpu_e2e_p95_us as f64 / 1000.0,
+                fsum.jank_pm as f64 / 10.0,
+                fsum.bottleneck.name(),
+                fsum.pareto_trim_pct,
+                fsum.hygiene_rej_u16,
+            );
             println!("c1_promo_util[sib][mclass] (demote_offset={}):", lut.c1_demote_offset);
             let sib_lbl = ["solo(0-1)", "light(2) ", "med(3-4) ", "heavy(5+)"];
             for s in 0..4 {
@@ -504,6 +540,185 @@ fn cmd_mpc(args: &[String]) -> i32 {
         }
         other => {
             eprintln!("chaos mpc: unknown subcommand '{other}' (expected status|on|off|reset-rls)");
+            1
+        }
+    }
+}
+
+fn read_comm_for_tgid(tgid: u32) -> String {
+    if tgid == 0 {
+        return "-".into();
+    }
+    fs::read_to_string(format!("/proc/{tgid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "?".into())
+}
+
+fn cmd_frame(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "on" => {
+            let _ = fs::remove_file(CHAOS_M12_PAUSE_FILE);
+            println!("chaos frame: M12 closed-loop actuation enabled (live zero-unload)");
+            0
+        }
+        "off" => {
+            ensure_state_dirs();
+            let _ = write_text_file(CHAOS_M12_PAUSE_FILE, "1\n");
+            println!("chaos frame: M12 actuation paused (telemetry still live for A/B)");
+            0
+        }
+        "status" | "watch" => {
+            let secs: u64 = if sub == "watch" {
+                args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10).clamp(1, 300)
+            } else {
+                1
+            };
+            for i in 0..secs {
+                let Some(lut) = read_mpc_lut_pinned() else {
+                    eprintln!("chaos frame: mpc_lut unavailable");
+                    return 1;
+                };
+                let f = FramePackedSummary::from_lut(&lut);
+                let comm = read_comm_for_tgid(f.dom_tgid);
+                let hdr = read_frame_hdr_pinned().unwrap_or_default();
+                println!(
+                    "m12={} obs={} active={} warmup={} ctx={}:{}({}) target={}fps actual={:.1}fps p95={:.2}ms gpu_e2e={:.2}ms jank={:.1}% bn={} pareto={}% | pred={}mW gpu=[min:{} max:{} hr:{}%] ddr={}% llcc={} | bpf=[eof_q:{} eof_d:{} non_eof:{} mk_sync:{} dup:{} gap:{} underrun:{}] hy_rej={}",
+                    (f.state_flags & M12_S_ENABLED) != 0,
+                    (f.state_flags & M12_S_OBS_OK) != 0,
+                    (f.state_flags & M12_S_ACTIVE) != 0,
+                    (f.state_flags & M12_S_WARMUP) != 0,
+                    if (f.state_flags & M12_S_COMP) != 0 { "comp" } else { "app" },
+                    f.dom_tgid,
+                    comm,
+                    f.target_fps,
+                    f.actual_fps_x10 as f64 / 10.0,
+                    f.dt_p95_us as f64 / 1000.0,
+                    f.gpu_e2e_p95_us as f64 / 1000.0,
+                    f.jank_pm as f64 / 10.0,
+                    f.bottleneck.name(),
+                    f.pareto_trim_pct,
+                    lut.pred_power_mw,
+                    lut.gpu_min_mhz,
+                    lut.gpu_max_mhz,
+                    lut.gpu_headroom_pct,
+                    lut.soc_ddr_floor_pct,
+                    lut.llcc_boost,
+                    hdr.eof_queued,
+                    hdr.eof_done,
+                    hdr.rej_non_eof,
+                    hdr.rej_marker_sync,
+                    hdr.rej_dup_eof,
+                    hdr.rej_gap_pause,
+                    hdr.sde_underruns,
+                    f.hygiene_rej_u16,
+                );
+                if i + 1 < secs {
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+            0
+        }
+        "audit" => {
+            let secs: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8).clamp(2, 120);
+            let hdr0 = read_frame_hdr_pinned().unwrap_or_default();
+            let c0_max = read_sysfs("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq")
+                .unwrap_or_else(|_| "?".into());
+            let c1_max = read_sysfs("/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq")
+                .unwrap_or_else(|_| "?".into());
+            let batt = read_battery_power(2.0);
+            let m12_on = !Path::new(CHAOS_M12_PAUSE_FILE).exists();
+            println!(
+                "=== chaos frame audit ({secs}s, m12={}) | confounders: {} ({:.0}mW) c0_max={} c1_max={} ===",
+                if m12_on { "ON" } else { "OFF" },
+                if batt.discharging { "BATTERY" } else { "USB/CHARGING" },
+                batt.meas_power_mw,
+                c0_max,
+                c1_max,
+            );
+            let mut ticks = 0u64;
+            let mut active_ticks = 0u64;
+            let mut warmup_ticks = 0u64;
+            let mut clean_ticks = 0u64;
+            let mut fps_sum = 0.0f64;
+            let mut p95_sum = 0.0f64;
+            let mut gpu_sum = 0.0f64;
+            let mut jank_sum = 0.0f64;
+            let mut pareto_sum = 0.0f64;
+            let mut pred_mw_sum = 0.0f64;
+            let mut ddr_sum = 0.0f64;
+            let mut ghr_sum = 0.0f64;
+            let mut bn_counts = [0u64; 4];
+            let mut last_tgid = 0u32;
+            let mut last_target = 0u16;
+            for _ in 0..(secs * 5) {
+                if let Some(lut) = read_mpc_lut_pinned() {
+                    let f = FramePackedSummary::from_lut(&lut);
+                    ticks += 1;
+                    if (f.state_flags & M12_S_WARMUP) != 0 {
+                        warmup_ticks += 1;
+                    } else if (f.state_flags & M12_S_ACTIVE) != 0 {
+                        active_ticks += 1;
+                        if f.jank_pm == 0 {
+                            clean_ticks += 1;
+                        }
+                        fps_sum += f.actual_fps_x10 as f64 / 10.0;
+                        p95_sum += f.dt_p95_us as f64 / 1000.0;
+                        gpu_sum += f.gpu_e2e_p95_us as f64 / 1000.0;
+                        jank_sum += f.jank_pm as f64 / 10.0;
+                        pareto_sum += f.pareto_trim_pct as f64;
+                        pred_mw_sum += lut.pred_power_mw as f64;
+                        ddr_sum += lut.soc_ddr_floor_pct as f64;
+                        ghr_sum += lut.gpu_headroom_pct as f64;
+                        bn_counts[f.bottleneck as usize] += 1;
+                        last_tgid = f.dom_tgid;
+                        last_target = f.target_fps;
+                    }
+                }
+                thread::sleep(Duration::from_millis(200));
+            }
+            let hdr1 = read_frame_hdr_pinned().unwrap_or_default();
+            let d_eof_q = hdr1.eof_queued.saturating_sub(hdr0.eof_queued);
+            let d_eof_d = hdr1.eof_done.saturating_sub(hdr0.eof_done);
+            let d_non = hdr1.rej_non_eof.saturating_sub(hdr0.rej_non_eof);
+            let d_mk = hdr1.rej_marker_sync.saturating_sub(hdr0.rej_marker_sync);
+            let d_dup = hdr1.rej_dup_eof.saturating_sub(hdr0.rej_dup_eof);
+            let d_gap = hdr1.rej_gap_pause.saturating_sub(hdr0.rej_gap_pause);
+            let d_und = hdr1.sde_underruns.saturating_sub(hdr0.sde_underruns);
+            println!(
+                "bpf_delta: eof_q={d_eof_q} eof_d={d_eof_d} rej=[non_eof:{d_non} mk_sync:{d_mk} dup:{d_dup} gap_pause:{d_gap}] sde_underrun={d_und}"
+            );
+            if active_ticks == 0 {
+                println!(
+                    "result: NO_CLEAN_ACTIVE_FRAMES (ticks={ticks} warmup={warmup_ticks} — static screen or below 4-frame cadence gate; interference cleanly excluded)"
+                );
+            } else {
+                let n = active_ticks as f64;
+                println!(
+                    "result: ctx={}({}) target={}fps active_ticks={}/{ticks} (warmup_excl={warmup_ticks}) clean={:.1}% avg_fps={:.1} avg_p95={:.2}ms avg_gpu_e2e={:.2}ms avg_jank={:.2}% pareto_avg={:.1}% pred_mw={:.0}mW gpu_hr={:.1}% ddr_floor={:.1}% bn=[none:{} gpu:{} mem:{} cpu:{}]",
+                    last_tgid,
+                    read_comm_for_tgid(last_tgid),
+                    last_target,
+                    active_ticks,
+                    100.0 * clean_ticks as f64 / n,
+                    fps_sum / n,
+                    p95_sum / n,
+                    gpu_sum / n,
+                    jank_sum / n,
+                    pareto_sum / n,
+                    pred_mw_sum / n,
+                    ghr_sum / n,
+                    ddr_sum / n,
+                    bn_counts[0],
+                    bn_counts[1],
+                    bn_counts[2],
+                    bn_counts[3],
+                );
+            }
+            0
+        }
+        other => {
+            eprintln!("chaos frame: unknown subcommand '{other}' (expected status|watch|on|off|audit)");
             1
         }
     }
@@ -825,6 +1040,7 @@ fn usage() {
          \x20 chaos profile <auto|balanced|performance|powersave>\n\
          \x20 chaos tune <key=val> [key2=val2 ...]\n\
          \x20 chaos mpc <status|on|off|reset-rls>\n\
+         \x20 chaos frame <status|watch [secs]|on|off|audit [secs]>\n\
          \x20 chaos bench abba [--secs N]"
     );
 }
@@ -872,6 +1088,7 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         }
         "tune" => cmd_tune(&args[2..]),
         "mpc" => cmd_mpc(&args[2..]),
+        "frame" => cmd_frame(&args[2..]),
         "bench" => {
             if args.get(2).map(|s| s.as_str()) == Some("abba") {
                 cmd_bench_abba(&args[3..])

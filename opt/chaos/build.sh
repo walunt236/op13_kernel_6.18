@@ -55,6 +55,22 @@ fi
 
 "$BPFTOOL" gen skeleton "$OUT/chaos.bpf.o" > "$OUT/chaos.skel.h"
 
+echo "[chaos] building standalone M12 frame_obs BPF object (arm64 CO-RE)..."
+"$CLANG" -g -O2 -Wall -Wextra -Wno-unused-parameter -target bpf -D__TARGET_ARCH_arm64 \
+	-I"$OUT" \
+	-I"$DIR" \
+	-I"$OUT/libbpf-install/usr/include" \
+	-c "$DIR/frame_obs.bpf.c" -o "$OUT/frame_obs.bpf.o"
+
+# Guard: zero BPF-to-BPF subprogs (.text == 0) on frame_obs.bpf.o too (ARM64 PAC redline)
+F_TEXT_SZ=$(/usr/lib/llvm-22/bin/llvm-readelf -S "$OUT/frame_obs.bpf.o" | awk '$2==".text"{print $6}')
+if [ -n "${F_TEXT_SZ:-}" ] && [ "$F_TEXT_SZ" != "00000000" ] && [ "$F_TEXT_SZ" != "0000000000000000" ]; then
+	echo "[chaos] ERROR: frame_obs.bpf.o .text=$F_TEXT_SZ != 0 (ARM64 PAC redline)" >&2
+	exit 1
+fi
+
+"$BPFTOOL" gen skeleton "$OUT/frame_obs.bpf.o" > "$OUT/frame_obs.skel.h"
+
 echo "[chaos] building C libbpf/skel FFI shim..."
 "$CLANG" --target=aarch64-linux-gnu -O2 -Wall -Wextra -Wno-sign-compare \
 	-ffunction-sections -fdata-sections \

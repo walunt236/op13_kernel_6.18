@@ -14,6 +14,7 @@
 #include <scx/common.h>
 #include "chaos.h"
 #include "chaos.skel.h"
+#include "frame_obs.skel.h"
 
 struct chaos_topo_ffi {
 	__u32 c0_mask;
@@ -39,6 +40,8 @@ _Static_assert(sizeof(struct chaos_cpu_snap) == 32, "chaos_cpu_snap ABI");
 _Static_assert(STAT_NR == 56, "STAT_NR ABI");
 _Static_assert(sizeof(struct chaos_stats) == 448, "chaos_stats ABI");
 _Static_assert(sizeof(struct chaos_topo_ffi) == 40, "chaos_topo ABI");
+_Static_assert(sizeof(struct chaos_frame_sample) == 32, "chaos_frame_sample ABI");
+_Static_assert(sizeof(struct chaos_frame_hdr) == 64, "chaos_frame_hdr ABI");
 
 extern int chaos_rust_main(int argc, char **argv);
 
@@ -376,4 +379,84 @@ int chaos_ffi_map_update(int fd, const void *key, const void *val)
 int chaos_ffi_num_possible_cpus(void)
 {
 	return libbpf_num_possible_cpus();
+}
+
+struct chaos_frame_obs_handle {
+	struct frame_obs_bpf *skel;
+	struct bpf_link *links[4];
+};
+
+/* Standalone M12 frame observer attached by `chaos guard` / `chaos verify` (zero scx detach). */
+void *chaos_ffi_frame_open_attach(bool pin_maps, int *attached_out)
+{
+	struct chaos_frame_obs_handle *h;
+	struct bpf_program *progs[4];
+	int attached = 0;
+
+	if (attached_out)
+		*attached_out = 0;
+	h = calloc(1, sizeof(*h));
+	if (!h)
+		return NULL;
+	h->skel = frame_obs_bpf__open_and_load();
+	if (!h->skel) {
+		free(h);
+		return NULL;
+	}
+	progs[0] = h->skel->progs.tp_frame_queued_prog;
+	progs[1] = h->skel->progs.tp_frame_submitted_prog;
+	progs[2] = h->skel->progs.tp_frame_done_prog;
+	progs[3] = h->skel->progs.tp_frame_sde_underrun_prog;
+	for (int i = 0; i < 4; i++) {
+		if (!progs[i])
+			continue;
+		h->links[i] = bpf_program__attach(progs[i]);
+		if (h->links[i])
+			attached++;
+	}
+	if (pin_maps) {
+		unlink(CHAOS_PIN_FRAME_HDR);
+		bpf_map__pin(h->skel->maps.frame_hdr, CHAOS_PIN_FRAME_HDR);
+		unlink(CHAOS_PIN_FRAME_RING);
+		bpf_map__pin(h->skel->maps.frame_ring, CHAOS_PIN_FRAME_RING);
+	}
+	if (attached_out)
+		*attached_out = attached;
+	return h;
+}
+
+void chaos_ffi_frame_detach(void *handle)
+{
+	struct chaos_frame_obs_handle *h = handle;
+
+	if (!h)
+		return;
+	for (int i = 0; i < 4; i++)
+		if (h->links[i])
+			bpf_link__destroy(h->links[i]);
+	if (h->skel)
+		frame_obs_bpf__destroy(h->skel);
+	free(h);
+}
+
+int chaos_ffi_frame_read_hdr(void *handle, struct chaos_frame_hdr *out)
+{
+	struct chaos_frame_obs_handle *h = handle;
+	__u32 zero = 0;
+
+	if (!h || !h->skel || !out)
+		return -1;
+	return bpf_map__lookup_elem(h->skel->maps.frame_hdr, &zero, sizeof(zero),
+				    out, sizeof(*out), 0);
+}
+
+int chaos_ffi_frame_read_slot(void *handle, __u32 idx, struct chaos_frame_sample *out)
+{
+	struct chaos_frame_obs_handle *h = handle;
+	__u32 k = idx & (CHAOS_FRAME_RING_SIZE - 1U);
+
+	if (!h || !h->skel || !out)
+		return -1;
+	return bpf_map__lookup_elem(h->skel->maps.frame_ring, &k, sizeof(k),
+				    out, sizeof(*out), 0);
 }

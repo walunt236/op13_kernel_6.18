@@ -6,13 +6,16 @@ use std::mem::size_of;
 use std::path::Path;
 
 use crate::abi::{
-    chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat, chaos_ffi_map_update,
-    chaos_ffi_obj_get, chaos_ffi_stats_sum_compat, close, ChaosCpuSnap, ChaosGpuState,
-    ChaosMpcLut, ChaosPmuState, ChaosVsyncState, CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP,
-    CHAOS_PIN_GPU, CHAOS_PIN_MPC_LUT, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC,
-    STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
-    STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NR, STAT_TIER0,
+    chaos_ffi_frame_detach, chaos_ffi_frame_open_attach, chaos_ffi_frame_read_hdr,
+    chaos_ffi_frame_read_slot, chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat,
+    chaos_ffi_map_update, chaos_ffi_obj_get, chaos_ffi_stats_sum_compat, close, ChaosCpuSnap,
+    ChaosFrameHdr, ChaosFrameSample, ChaosGpuState, ChaosMpcLut, ChaosPmuState, ChaosVsyncState,
+    CHAOS_FRAME_RING_SIZE, CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP, CHAOS_PIN_FRAME_HDR, CHAOS_PIN_GPU,
+    CHAOS_PIN_MPC_LUT, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC, STAT_C1_PROMOTE,
+    STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500,
+    STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NR, STAT_TIER0,
 };
+use crate::frame::CHAOS_M12_PAUSE_FILE;
 
 #[repr(C)]
 struct Timespec {
@@ -137,6 +140,7 @@ pub struct TickTelemetry {
     pub c1_avg_util: f64,
     pub ipc: f64,
     pub mem_stall_frac: f64,
+    pub avg_l2_mpki: u32,
     pub gpu_freq_mhz: u32,
     pub gpu_busy_pct: u32,
     pub gpu_waiters: u32,
@@ -160,6 +164,10 @@ pub struct TickTelemetry {
     pub therm_updated: bool,
     pub therm: ThermalReading,
     pub power: PowerReading,
+    pub frame_obs_attached: bool,
+    pub m12_enabled: bool,
+    pub d_sde_underruns: u64,
+    pub frame_samples: Vec<ChaosFrameSample>,
 }
 
 struct ThermalPaths {
@@ -416,6 +424,12 @@ pub struct SensorHub {
     fd_vsync: i32,
     fd_snap: i32,
     fd_lut: i32,
+    frame_handle: *mut c_void,
+    frame_attached: bool,
+    frame_last_seq: u64,
+    prev_sde_underruns: u64,
+    comp_tgid_cache: [(u32, bool); 16],
+    comp_cache_head: usize,
     cell_mult: f64,
     thermal: ThermalPaths,
     backlight: BacklightSource,
@@ -441,6 +455,9 @@ impl SensorHub {
         } else {
             1.0
         };
+        let mut frame_tp = 0i32;
+        let frame_handle = unsafe { chaos_ffi_frame_open_attach(true, &mut frame_tp) };
+        let frame_attached = !frame_handle.is_null() && frame_tp >= 2;
         Self {
             fd_stats: bpf_open_pinned(CHAOS_PIN_STATS),
             fd_gpu: bpf_open_pinned(CHAOS_PIN_GPU),
@@ -448,6 +465,12 @@ impl SensorHub {
             fd_vsync: bpf_open_pinned(CHAOS_PIN_VSYNC),
             fd_snap: bpf_open_pinned(CHAOS_PIN_CPU_SNAP),
             fd_lut: bpf_open_pinned(CHAOS_PIN_MPC_LUT),
+            frame_handle,
+            frame_attached,
+            frame_last_seq: 0,
+            prev_sde_underruns: 0,
+            comp_tgid_cache: [(0, false); 16],
+            comp_cache_head: 0,
             cell_mult,
             thermal: ThermalPaths::discover(),
             backlight: BacklightSource::discover(),
@@ -469,6 +492,79 @@ impl SensorHub {
 
     pub fn last_screen_on(&self) -> bool {
         self.cached_screen_on
+    }
+
+    fn tgid_is_compositor_cached(&mut self, tgid: u32) -> bool {
+        if tgid == 0 {
+            return false;
+        }
+        for &(k, v) in &self.comp_tgid_cache {
+            if k == tgid {
+                return v;
+            }
+        }
+        let is_c = fs::read_to_string(format!("/proc/{tgid}/comm"))
+            .map(|c| {
+                let s = c.trim();
+                s.starts_with("surfaceflinger") || s.contains("composer")
+            })
+            .unwrap_or(false);
+        let idx = self.comp_cache_head & 15;
+        self.comp_tgid_cache[idx] = (tgid, is_c);
+        self.comp_cache_head = self.comp_cache_head.wrapping_add(1);
+        is_c
+    }
+
+    fn drain_frame_ring(&mut self, valid_delta: bool) -> (Vec<ChaosFrameSample>, u64) {
+        if !self.frame_attached || self.frame_handle.is_null() {
+            return (Vec::new(), 0);
+        }
+        let mut hdr = ChaosFrameHdr::default();
+        if unsafe { chaos_ffi_frame_read_hdr(self.frame_handle, &mut hdr) } != 0 {
+            return (Vec::new(), 0);
+        }
+        let d_underruns = if valid_delta {
+            hdr.sde_underruns.saturating_sub(self.prev_sde_underruns)
+        } else {
+            0
+        };
+        self.prev_sde_underruns = hdr.sde_underruns;
+
+        if !valid_delta {
+            self.frame_last_seq = hdr.write_idx;
+            return (Vec::new(), 0);
+        }
+        let w = hdr.write_idx;
+        if w <= self.frame_last_seq {
+            return (Vec::new(), d_underruns);
+        }
+        let start = if w - self.frame_last_seq > CHAOS_FRAME_RING_SIZE as u64 {
+            w - CHAOS_FRAME_RING_SIZE as u64
+        } else {
+            self.frame_last_seq
+        };
+        let mut out = Vec::with_capacity((w - start) as usize);
+        let mut advanced = start;
+        for seq in (start + 1)..=w {
+            let mut s = ChaosFrameSample::default();
+            let slot = ((seq - 1) & (CHAOS_FRAME_RING_SIZE as u64 - 1)) as u32;
+            if unsafe { chaos_ffi_frame_read_slot(self.frame_handle, slot, &mut s) } == 0 {
+                if s.seq == seq {
+                    if !s.is_comp() && self.tgid_is_compositor_cached(s.tgid()) {
+                        s.tgid_flags |= 1u32 << 24;
+                    }
+                    out.push(s);
+                    advanced = seq;
+                } else if s.seq > seq {
+                    advanced = w;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.frame_last_seq = advanced;
+        (out, d_underruns)
     }
 
     /// Clear delta baselines (used when resuming from MPC pause so stale windows don't spike duals).
@@ -695,6 +791,8 @@ impl SensorHub {
 
         let gpu_fresh =
             gs.last_busy_ts > 0 && now_ns.saturating_sub(gs.last_busy_ts) < 350_000_000;
+        let (frame_samples, d_sde_underruns) = self.drain_frame_ring(valid_delta);
+        let m12_enabled = !Path::new(CHAOS_M12_PAUSE_FILE).exists();
 
         TickTelemetry {
             now_ns,
@@ -709,6 +807,7 @@ impl SensorHub {
             c1_avg_util,
             ipc,
             mem_stall_frac,
+            avg_l2_mpki: ps.avg_l2_mpki,
             gpu_freq_mhz: if gpu_fresh { gs.freq_mhz } else { 0 },
             gpu_busy_pct: if gpu_fresh { gs.busy_pct } else { 0 },
             gpu_waiters: if gpu_fresh { gs.active_waiters } else { 0 },
@@ -732,12 +831,38 @@ impl SensorHub {
             therm_updated,
             therm,
             power,
+            frame_obs_attached: self.frame_attached,
+            m12_enabled,
+            d_sde_underruns,
+            frame_samples,
         }
     }
 }
 
+pub fn read_frame_hdr_pinned() -> Option<ChaosFrameHdr> {
+    let fd = bpf_open_pinned(CHAOS_PIN_FRAME_HDR);
+    if fd < 0 {
+        return None;
+    }
+    let zero = 0u32;
+    let mut hdr = ChaosFrameHdr::default();
+    let rc = unsafe {
+        chaos_ffi_map_lookup(
+            fd,
+            &zero as *const u32 as *const c_void,
+            &mut hdr as *mut ChaosFrameHdr as *mut c_void,
+        )
+    };
+    unsafe { close(fd) };
+    if rc == 0 { Some(hdr) } else { None }
+}
+
 impl Drop for SensorHub {
     fn drop(&mut self) {
+        if !self.frame_handle.is_null() {
+            unsafe { chaos_ffi_frame_detach(self.frame_handle) };
+            self.frame_handle = std::ptr::null_mut();
+        }
         for fd in [
             self.fd_stats,
             self.fd_gpu,
