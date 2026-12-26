@@ -41,7 +41,7 @@ _Static_assert(STAT_NR == 56, "STAT_NR ABI");
 _Static_assert(sizeof(struct chaos_stats) == 448, "chaos_stats ABI");
 _Static_assert(sizeof(struct chaos_topo_ffi) == 40, "chaos_topo ABI");
 _Static_assert(sizeof(struct chaos_frame_sample) == 32, "chaos_frame_sample ABI");
-_Static_assert(sizeof(struct chaos_frame_hdr) == 64, "chaos_frame_hdr ABI");
+_Static_assert(sizeof(struct chaos_frame_hdr) == 96, "chaos_frame_hdr ABI");
 
 extern int chaos_rust_main(int argc, char **argv);
 
@@ -383,14 +383,14 @@ int chaos_ffi_num_possible_cpus(void)
 
 struct chaos_frame_obs_handle {
 	struct frame_obs_bpf *skel;
-	struct bpf_link *links[4];
+	struct bpf_link *links[5];
 };
 
 /* Standalone M12 frame observer attached by `chaos guard` / `chaos verify` (zero scx detach). */
 void *chaos_ffi_frame_open_attach(bool pin_maps, int *attached_out)
 {
 	struct chaos_frame_obs_handle *h;
-	struct bpf_program *progs[4];
+	struct bpf_program *progs[5];
 	int attached = 0;
 
 	if (attached_out)
@@ -407,7 +407,8 @@ void *chaos_ffi_frame_open_attach(bool pin_maps, int *attached_out)
 	progs[1] = h->skel->progs.tp_frame_submitted_prog;
 	progs[2] = h->skel->progs.tp_frame_done_prog;
 	progs[3] = h->skel->progs.tp_frame_sde_underrun_prog;
-	for (int i = 0; i < 4; i++) {
+	progs[4] = h->skel->progs.tp_frame_sde_calc_crtc_prog;
+	for (int i = 0; i < 5; i++) {
 		if (!progs[i])
 			continue;
 		h->links[i] = bpf_program__attach(progs[i]);
@@ -431,7 +432,7 @@ void chaos_ffi_frame_detach(void *handle)
 
 	if (!h)
 		return;
-	for (int i = 0; i < 4; i++)
+	for (int i = 0; i < 5; i++)
 		if (h->links[i])
 			bpf_link__destroy(h->links[i]);
 	if (h->skel)

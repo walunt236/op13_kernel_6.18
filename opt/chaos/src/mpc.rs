@@ -322,18 +322,19 @@ impl MpcController {
         } else {
             0.0
         };
-        let frame_cpu_err = if fctl.actuate && fctl.bottleneck == Bottleneck::Cpu {
-            (0.06 * fctl.jank_severity).clamp(0.02, 0.18)
-        } else {
-            0.0
-        };
-        let lat_err = (lat_violation + vsync_overload + frame_cpu_err) - LAT_TARGET_RATE;
+        let lat_err = (lat_violation + vsync_overload) - LAT_TARGET_RATE;
         // Fast boost on real stall; crisp 0.06/tick decay when calm (~2-3s recovery, never latches).
         if lat_err > 0.0 {
             self.dual_lat = (self.dual_lat + 1.5 * lat_err).clamp(0.0, 2.0);
         } else {
             self.dual_lat = (self.dual_lat - 0.06).max(0.0);
         }
+        // Orthogonal CPU-only frame boost (never leaks into GPU headroom/spike or DDR floor!).
+        let cpu_frame_boost = if fctl.actuate && fctl.bottleneck == Bottleneck::Cpu {
+            (0.45 * fctl.jank_severity).clamp(0.10, 0.85)
+        } else {
+            0.0
+        };
 
         let soc_over = pred_t_soc - MPC_SOFT_SOC_TEMP_C;
         let skin_over = 2.5 * (tel.therm.skin_c - MPC_SOFT_SKIN_TEMP_C);
@@ -360,11 +361,26 @@ impl MpcController {
         self.last_regime = regime;
 
         // 5. Coupled-rail C0 <-> C1 marginal-energy LUT synthesis across [sib_bucket][mclass].
-        let c1_promo_util = self.solve_c1_promo_matrix(tel);
+        let mut c1_promo_util = self.solve_c1_promo_matrix(tel);
+        if cpu_frame_boost > 0.0 {
+            let promo_drop = (40.0 * cpu_frame_boost).round() as u16;
+            for s in 0..4 {
+                c1_promo_util[s][CHAOS_MCLASS_BALANCED] =
+                    c1_promo_util[s][CHAOS_MCLASS_BALANCED].saturating_sub(promo_drop).max(520);
+                c1_promo_util[s][CHAOS_MCLASS_COMPUTE] =
+                    c1_promo_util[s][CHAOS_MCLASS_COMPUTE].saturating_sub(promo_drop).max(460);
+            }
+        }
 
         // 6. 3-step receding-horizon optimal DVFS headroom & per-mclass frequency ceilings.
         let (mut headroom_pct, c0_perf_cap, c1_perf_cap) = self.solve_dvfs_controls(tel);
-        if fctl.actuate && fctl.pareto_trim > 0.0 {
+        if cpu_frame_boost > 0.0 {
+            let hr_bump = (4.0 * cpu_frame_boost).round() as u16;
+            headroom_pct[CHAOS_MCLASS_BALANCED] =
+                (headroom_pct[CHAOS_MCLASS_BALANCED] + hr_bump).min(122);
+            headroom_pct[CHAOS_MCLASS_COMPUTE] =
+                (headroom_pct[CHAOS_MCLASS_COMPUTE] + hr_bump).min(128);
+        } else if fctl.actuate && fctl.pareto_trim > 0.0 {
             let hr_trim = (2.0 * fctl.pareto_trim).round() as u16;
             headroom_pct[CHAOS_MCLASS_BALANCED] =
                 headroom_pct[CHAOS_MCLASS_BALANCED].saturating_sub(hr_trim).max(101);
@@ -407,7 +423,9 @@ impl MpcController {
         } else {
             0.0
         };
-        if fctl.actuate && fctl.pareto_trim > 0.0 && raw_t0_floor > 0.0 {
+        if cpu_frame_boost > 0.0 && self.dual_therm < 0.6 {
+            raw_t0_floor = (raw_t0_floor.max(180.0) + 90.0 * cpu_frame_boost).min(380.0);
+        } else if fctl.actuate && fctl.pareto_trim > 0.0 && raw_t0_floor > 0.0 {
             let min_f = if regime == REGIME_GAME { 140.0 } else { 0.0 };
             raw_t0_floor = (raw_t0_floor - 45.0 * fctl.pareto_trim).max(min_f);
         }
@@ -1250,9 +1268,11 @@ mod tests {
         assert!(mem_lut.soc_ddr_floor_pct >= 65, "BN_MEM must raise DDR floor: {}", mem_lut.soc_ddr_floor_pct);
         assert_eq!(mpc.dual_lat, 0.0, "BN_MEM must not falsely inflate CPU dual_lat");
 
-        // 2. CPU-bound jank (low mem_stall, low gpu_e2e) -> lifts dual_lat!
+        // 3. CPU-bound jank (low mem_stall, low gpu_e2e) -> lifts CPU headroom/t0_floor
+        //    WITHOUT leaking into GPU headroom or DDR floor!
         t.mem_stall_frac = 0.06;
         t.avg_l2_mpki = 4;
+        let pre_cpu_gpu_hr = mem_lut.gpu_headroom_pct;
         let mut cpu_lut = mem_lut;
         for _ in 0..4 {
             t.now_ns += 100_000_000;
@@ -1265,7 +1285,18 @@ mod tests {
             cpu_lut = mpc.step(&t);
         }
         assert_eq!(FramePackedSummary::from_lut(&cpu_lut).bottleneck, Bottleneck::Cpu);
-        assert!(mpc.dual_lat > 0.05, "BN_CPU must lift CPU dual_lat");
+        assert!(
+            cpu_lut.headroom_pct[CHAOS_MCLASS_BALANCED] > clean_lut.headroom_pct[CHAOS_MCLASS_BALANCED]
+                || cpu_lut.c0_t0_floor > clean_lut.c0_t0_floor,
+            "BN_CPU must lift CPU headroom or T0 floor"
+        );
+        assert_eq!(mpc.dual_lat, 0.0, "BN_CPU must not pollute shared dual_lat into GPU/DDR");
+        assert!(
+            cpu_lut.gpu_headroom_pct <= pre_cpu_gpu_hr,
+            "BN_CPU must NOT raise GPU headroom (pre={} post={})",
+            pre_cpu_gpu_hr,
+            cpu_lut.gpu_headroom_pct
+        );
 
         // 3. M12 pause toggle: preserves telemetry (target_fps=60) while disabling actuation (bn=None, pareto=0).
         t.m12_enabled = false;

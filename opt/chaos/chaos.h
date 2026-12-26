@@ -213,17 +213,17 @@ struct chaos_mpc_lut {
 	__u64 reserved[3];		/* reserved to exact 128B */
 };
 
-/* 32B lockless per-frame EOF sample published by standalone frame_obs.bpf.c. */
+/* 32B lockless per-frame EOF/CRTC sample published by standalone frame_obs.bpf.c. */
 struct chaos_frame_sample {
 	__u64 seq;			/* 1-based monotonic seq (committed last) */
-	__u64 done_ns;			/* CLOCK_MONOTONIC ns on adreno_cmdbatch_done */
+	__u64 done_ns;			/* CLOCK_MONOTONIC ns on retire / CRTC commit */
 	__u32 dt_us;			/* present-to-present interval (us), 0 if first */
-	__u32 gpu_e2e_us;		/* submit-to-done GPU frame latency (us) */
-	__u32 ctx_id;			/* KGSL context ID */
-	__u32 tgid_flags;		/* [0..23]=tgid, [24]=is_comp, [25]=valid_dt */
+	__u32 gpu_e2e_us;		/* submit-to-done GPU frame latency (us, 0 on SDE fallback) */
+	__u32 ctx_id;			/* KGSL context ID or 0xffff0000|crtc */
+	__u32 tgid_flags;		/* [0..23]=tgid, [24]=is_comp, [25]=valid_dt, [26]=is_sde_crtc */
 };
 
-/* 64B header + BPF-side noise rejection counters for frame_obs.bpf.c. */
+/* 96B header + BPF-side noise rejection & Vulkan/SDE state for frame_obs.bpf.c. */
 struct chaos_frame_hdr {
 	__u64 write_idx;		/* total samples allocated in frame_ring */
 	__u64 eof_queued;
@@ -233,6 +233,11 @@ struct chaos_frame_hdr {
 	__u64 rej_dup_eof;
 	__u64 rej_gap_pause;
 	__u64 sde_underruns;
+	__u64 sde_commits;
+	__u64 last_crtc_ns;
+	__u64 last_vk_ts_ns;
+	__u32 last_vk_tgid;
+	__u32 pad0;
 };
 
 /* 32B per-CPU live telemetry snapshot exported by kernel fast path (4ms throttled). */

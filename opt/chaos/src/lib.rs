@@ -38,7 +38,7 @@ use bench::{cmd_bench_abba, set_mpc_paused, CHAOS_MPC_PAUSE_FILE};
 use energy::EnergyModel;
 use frame::{
     FramePackedSummary, CHAOS_M12_PAUSE_FILE, M12_S_ACTIVE, M12_S_COMP, M12_S_ENABLED,
-    M12_S_OBS_OK, M12_S_WARMUP,
+    M12_S_OBS_OK, M12_S_SDE_SRC, M12_S_WARMUP,
 };
 use mpc::{regime_name, MpcController};
 use sensors::{
@@ -266,14 +266,14 @@ fn cmd_verify() -> i32 {
     }
 
     println!(
-        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 lock_tp={lock_tp}/3 frame_tp={frame_tp}/4 eof_q={} eof_d={} underrun={} vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
-        fhdr.eof_queued, fhdr.eof_done, fhdr.sde_underruns,
+        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 lock_tp={lock_tp}/3 frame_tp={frame_tp}/5 eof_q={} eof_d={} sde_c={} underrun={} vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
+        fhdr.eof_queued, fhdr.eof_done, fhdr.sde_commits, fhdr.sde_underruns,
         vs.hz, vs.pulses, ls.kernel_boosts, ls.futex_boosts, ls.futex_handoffs,
         bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits,
         ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct, ps.avg_l2_mpki, ps.l2_bully_hits,
         gs.busy_pct, gs.submit_cnt, gs.busy_samples
     );
-    if kgsl_tp == 6 && binder_tp == 4 && frame_tp >= 3 && pmu_cpus == 8 && ps.samples > 0 { 0 } else { 1 }
+    if kgsl_tp == 6 && binder_tp == 4 && frame_tp >= 4 && pmu_cpus == 8 && ps.samples > 0 { 0 } else { 1 }
 }
 
 fn stop_internal(quiet: bool) -> i32 {
@@ -507,13 +507,20 @@ fn cmd_mpc(args: &[String]) -> i32 {
                 lut.gpu_min_mhz, gpu_max_str, lut.gpu_headroom_pct, lut.llcc_boost,
             );
             let fsum = FramePackedSummary::from_lut(&lut);
+            let src_tag = if (fsum.state_flags & M12_S_SDE_SRC) != 0 {
+                "vk/sde"
+            } else if (fsum.state_flags & M12_S_COMP) != 0 {
+                "comp"
+            } else {
+                "app"
+            };
             println!(
                 "frame: m12={} obs={} active={} warmup={} ctx={}:{} target={}fps actual={:.1}fps p95={:.2}ms gpu_e2e={:.2}ms jank={:.1}% bn={} pareto={}% hy_rej={}",
                 (fsum.state_flags & M12_S_ENABLED) != 0,
                 (fsum.state_flags & M12_S_OBS_OK) != 0,
                 (fsum.state_flags & M12_S_ACTIVE) != 0,
                 (fsum.state_flags & M12_S_WARMUP) != 0,
-                if (fsum.state_flags & M12_S_COMP) != 0 { "comp" } else { "app" },
+                src_tag,
                 fsum.dom_tgid,
                 fsum.target_fps,
                 fsum.actual_fps_x10 as f64 / 10.0,
@@ -582,13 +589,20 @@ fn cmd_frame(args: &[String]) -> i32 {
                 let f = FramePackedSummary::from_lut(&lut);
                 let comm = read_comm_for_tgid(f.dom_tgid);
                 let hdr = read_frame_hdr_pinned().unwrap_or_default();
+                let src_tag = if (f.state_flags & M12_S_SDE_SRC) != 0 {
+                    "vk/sde"
+                } else if (f.state_flags & M12_S_COMP) != 0 {
+                    "comp"
+                } else {
+                    "app"
+                };
                 println!(
-                    "m12={} obs={} active={} warmup={} ctx={}:{}({}) target={}fps actual={:.1}fps p95={:.2}ms gpu_e2e={:.2}ms jank={:.1}% bn={} pareto={}% | pred={}mW gpu=[min:{} max:{} hr:{}%] ddr={}% llcc={} | bpf=[eof_q:{} eof_d:{} non_eof:{} mk_sync:{} dup:{} gap:{} underrun:{}] hy_rej={}",
+                    "m12={} obs={} active={} warmup={} ctx={}:{}({}) target={}fps actual={:.1}fps p95={:.2}ms gpu_e2e={:.2}ms jank={:.1}% bn={} pareto={}% | pred={}mW gpu=[min:{} max:{} hr:{}%] ddr={}% llcc={} | bpf=[eof_q:{} eof_d:{} sde_c:{} non_eof:{} mk_sync:{} dup:{} gap:{} underrun:{}] hy_rej={}",
                     (f.state_flags & M12_S_ENABLED) != 0,
                     (f.state_flags & M12_S_OBS_OK) != 0,
                     (f.state_flags & M12_S_ACTIVE) != 0,
                     (f.state_flags & M12_S_WARMUP) != 0,
-                    if (f.state_flags & M12_S_COMP) != 0 { "comp" } else { "app" },
+                    src_tag,
                     f.dom_tgid,
                     comm,
                     f.target_fps,
@@ -606,6 +620,7 @@ fn cmd_frame(args: &[String]) -> i32 {
                     lut.llcc_boost,
                     hdr.eof_queued,
                     hdr.eof_done,
+                    hdr.sde_commits,
                     hdr.rej_non_eof,
                     hdr.rej_marker_sync,
                     hdr.rej_dup_eof,
@@ -680,13 +695,14 @@ fn cmd_frame(args: &[String]) -> i32 {
             let hdr1 = read_frame_hdr_pinned().unwrap_or_default();
             let d_eof_q = hdr1.eof_queued.saturating_sub(hdr0.eof_queued);
             let d_eof_d = hdr1.eof_done.saturating_sub(hdr0.eof_done);
+            let d_sde_c = hdr1.sde_commits.saturating_sub(hdr0.sde_commits);
             let d_non = hdr1.rej_non_eof.saturating_sub(hdr0.rej_non_eof);
             let d_mk = hdr1.rej_marker_sync.saturating_sub(hdr0.rej_marker_sync);
             let d_dup = hdr1.rej_dup_eof.saturating_sub(hdr0.rej_dup_eof);
             let d_gap = hdr1.rej_gap_pause.saturating_sub(hdr0.rej_gap_pause);
             let d_und = hdr1.sde_underruns.saturating_sub(hdr0.sde_underruns);
             println!(
-                "bpf_delta: eof_q={d_eof_q} eof_d={d_eof_d} rej=[non_eof:{d_non} mk_sync:{d_mk} dup:{d_dup} gap_pause:{d_gap}] sde_underrun={d_und}"
+                "bpf_delta: eof_q={d_eof_q} eof_d={d_eof_d} sde_c={d_sde_c} rej=[non_eof:{d_non} mk_sync:{d_mk} dup:{d_dup} gap_pause:{d_gap}] sde_underrun={d_und}"
             );
             if active_ticks == 0 {
                 println!(

@@ -57,6 +57,11 @@ struct tp_obs_sde_underrun {
 	u32 underrun_cnt;
 };
 
+struct tp_obs_sde_calc_crtc {
+	u64 pad0;
+	u32 crtc;
+};
+
 struct frame_ctx_slot {
 	u32 ctx_id;
 	u32 tgid;
@@ -129,6 +134,11 @@ int tp_frame_queued_prog(struct tp_obs_cmdbatch_queued *ctx)
 	}
 	if (!(flags & KGSL_FLAG_EOF)) {
 		__sync_fetch_and_add(&hdr->rej_non_eof, 1);
+		/* Track active Vulkan/non-EOF app tgid so sde_perf_calc_crtc attributes the game. */
+		if (!comm_is_compositor()) {
+			hdr->last_vk_tgid = (u32)(bpf_get_current_pid_tgid() >> 32);
+			hdr->last_vk_ts_ns = bpf_ktime_get_ns();
+		}
 		return 0;
 	}
 
@@ -277,5 +287,56 @@ int tp_frame_sde_underrun_prog(struct tp_obs_sde_underrun *ctx)
 
 	if (hdr)
 		__sync_fetch_and_add(&hdr->sde_underruns, 1);
+	return 0;
+}
+
+/* Universal hardware display-commit fallback: fires 1:1 on EVERY presented panel frame
+ * (covers UE4/Unity Vulkan games that omit KGSL EOF 0x100 + HW video playback overlays). */
+SEC("tp/sde/sde_perf_calc_crtc")
+int tp_frame_sde_calc_crtc_prog(struct tp_obs_sde_calc_crtc *ctx)
+{
+	u32 zero = 0;
+	struct chaos_frame_hdr *hdr = bpf_map_lookup_elem(&frame_hdr, &zero);
+	u64 now, prev, seq;
+	u32 dt_us, ridx, tgid = 0;
+	struct chaos_frame_sample *s;
+
+	if (!hdr)
+		return 0;
+	now = bpf_ktime_get_ns();
+	prev = hdr->last_crtc_ns;
+	hdr->last_crtc_ns = now;
+	__sync_fetch_and_add(&hdr->sde_commits, 1);
+	if (!prev || now <= prev)
+		return 0;
+
+	{
+		u64 d_us = (now - prev) / 1000ULL;
+		if (d_us < FRAME_DT_MIN_US)
+			return 0;
+		if (d_us > FRAME_DT_MAX_US) {
+			__sync_fetch_and_add(&hdr->rej_gap_pause, 1);
+			return 0;
+		}
+		dt_us = (u32)d_us;
+	}
+	if (hdr->last_vk_tgid && now > hdr->last_vk_ts_ns &&
+	    (now - hdr->last_vk_ts_ns) < 300000000ULL)
+		tgid = hdr->last_vk_tgid;
+
+	seq = __sync_fetch_and_add(&hdr->write_idx, 1) + 1ULL;
+	ridx = (u32)((seq - 1ULL) & (CHAOS_FRAME_RING_SIZE - 1U));
+	s = bpf_map_lookup_elem(&frame_ring, &ridx);
+	if (!s)
+		return 0;
+
+	s->done_ns = now;
+	s->dt_us = dt_us;
+	s->gpu_e2e_us = 0;
+	s->ctx_id = 0xffff0000U | (ctx->crtc & 0xffffU);
+	/* bit 25 = valid_dt, bit 26 = is_sde_crtc universal present source */
+	s->tgid_flags = (tgid & 0x00ffffffU) | (1U << 25) | (1U << 26);
+	asm volatile("" ::: "memory");
+	s->seq = seq;
 	return 0;
 }

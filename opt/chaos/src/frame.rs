@@ -12,10 +12,10 @@ pub const CHAOS_M12_PAUSE_FILE: &str = "/data/adb/chaos/m12.pause";
 const WINDOW_HORIZON_NS: u64 = 650_000_000;
 const DOM_HORIZON_NS: u64 = 400_000_000;
 const EVAL_HORIZON_NS: u64 = 350_000_000;
-const WINDOW_CAP: usize = 96;
+const WINDOW_CAP: usize = 192;
 const WARMUP_NEW_APP_TICKS: u16 = 12; // 1.2s app-switch / shader-compile warmup guard
 const WARMUP_RESUME_TICKS: u16 = 2;   // 0.2s settle when same app resumes after static pause
-const PARETO_CLEAN_STREAK: u16 = 8;   // 800ms sustained zero-jank before power descent
+const PARETO_CLEAN_STREAK: u16 = 5;   // 500ms sustained zero-jank before power descent
 const MIN_EVAL_FRAMES: usize = 4;
 
 #[repr(u8)]
@@ -53,6 +53,7 @@ pub const M12_S_COMP: u16 = 1 << 1;
 pub const M12_S_ENABLED: u16 = 1 << 2;
 pub const M12_S_WARMUP: u16 = 1 << 3;
 pub const M12_S_OBS_OK: u16 = 1 << 4;
+pub const M12_S_SDE_SRC: u16 = 1 << 5;
 
 /// Decoded observability summary packed inside `ChaosMpcLut::reserved[0..2]`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -123,6 +124,7 @@ struct CleanSample {
     gpu_e2e_us: u32,
     tgid: u32,
     is_comp: bool,
+    is_sde: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -165,8 +167,10 @@ pub struct FrameClosedLoop {
     win: VecDeque<CleanSample>,
     dom_tgid: u32,
     dom_is_comp: bool,
+    dom_is_sde: bool,
     last_active_tgid: u32,
     last_active_comp: bool,
+    last_active_sde: bool,
     warmup_ticks: u16,
     target_fps: u16,
     upsnap_streak: u8,
@@ -188,8 +192,10 @@ impl FrameClosedLoop {
             win: VecDeque::with_capacity(WINDOW_CAP),
             dom_tgid: 0,
             dom_is_comp: false,
+            dom_is_sde: false,
             last_active_tgid: 0,
             last_active_comp: false,
+            last_active_sde: false,
             warmup_ticks: 0,
             target_fps: 0,
             upsnap_streak: 0,
@@ -204,6 +210,7 @@ impl FrameClosedLoop {
         self.win.clear();
         self.dom_tgid = 0;
         self.dom_is_comp = false;
+        self.dom_is_sde = false;
         self.warmup_ticks = 0;
         self.target_fps = 0;
         self.upsnap_streak = 0;
@@ -245,9 +252,10 @@ impl FrameClosedLoop {
             self.win.push_back(CleanSample {
                 done_ns: s.done_ns,
                 dt_us: s.dt_us,
-                gpu_e2e_us: s.gpu_e2e_us.clamp(50, 100_000),
+                gpu_e2e_us: if s.is_sde_crtc() { 0 } else { s.gpu_e2e_us.clamp(50, 100_000) },
                 tgid: s.tgid(),
                 is_comp: s.is_comp(),
+                is_sde: s.is_sde_crtc(),
             });
         }
 
@@ -260,12 +268,36 @@ impl FrameClosedLoop {
             }
         }
 
-        // Layer 3: Dominant foreground context selection (isolate app/game from compositor & BG).
+        // Layer 3: Dominant foreground source selection (zero double-counting!):
+        //   Priority 1: App/Game KGSL EOF (OpenGL ES / HWUI -> exact tgid + gpu_e2e)
+        //   Priority 2: SDE CRTC display commit (universal Vulkan 3D games + HW video)
+        //   Priority 3: Compositor KGSL EOF fallback
         let cutoff_dom = inp.now_ns.saturating_sub(DOM_HORIZON_NS);
         let mut ctx_counts: [(u32, bool, u16); 8] = [(0, false, 0); 8];
         let mut ctx_n = 0usize;
+        let mut sde_cnt = 0u16;
+        let mut sde_tgids: [(u32, u16); 4] = [(0, 0); 4];
+        let mut sde_tn = 0usize;
         let mut total_dom_win = 0u16;
         for s in self.win.iter().filter(|x| x.done_ns >= cutoff_dom) {
+            if s.is_sde {
+                sde_cnt = sde_cnt.saturating_add(1);
+                if s.tgid != 0 {
+                    let mut hit = false;
+                    for e in sde_tgids.iter_mut().take(sde_tn) {
+                        if e.0 == s.tgid {
+                            e.1 = e.1.saturating_add(1);
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if !hit && sde_tn < sde_tgids.len() {
+                        sde_tgids[sde_tn] = (s.tgid, 1);
+                        sde_tn += 1;
+                    }
+                }
+                continue;
+            }
             total_dom_win = total_dom_win.saturating_add(1);
             let mut found = false;
             for entry in ctx_counts.iter_mut().take(ctx_n) {
@@ -293,23 +325,33 @@ impl FrameClosedLoop {
             }
         }
 
-        let chosen = if let Some((tgid, cnt)) = best_app {
-            if cnt >= 2 {
-                Some((tgid, false, cnt))
-            } else {
-                best_comp.filter(|&(_, c)| c >= 4).map(|(t, c)| (t, true, c))
+        let mut sde_mode_tgid = 0u32;
+        let mut sde_mode_cnt = 0u16;
+        for &(tgid, cnt) in sde_tgids.iter().take(sde_tn) {
+            if cnt > sde_mode_cnt {
+                sde_mode_cnt = cnt;
+                sde_mode_tgid = tgid;
             }
+        }
+        // Tuple: (tgid, is_comp, is_sde, chosen_cnt)
+        let chosen = if let Some((tgid, cnt)) = best_app.filter(|&(_, c)| c >= 2) {
+            Some((tgid, false, false, cnt))
+        } else if sde_cnt >= 4 {
+            Some((sde_mode_tgid, false, true, sde_cnt))
         } else {
-            best_comp.filter(|&(_, c)| c >= 4).map(|(t, c)| (t, true, c))
+            best_comp
+                .filter(|&(_, c)| c >= 4)
+                .map(|(t, c)| (t, true, false, c))
         };
 
-        let Some((chosen_tgid, chosen_comp, chosen_cnt)) = chosen else {
-            if total_dom_win > 0 {
+        let Some((chosen_tgid, chosen_comp, chosen_sde, chosen_cnt)) = chosen else {
+            if total_dom_win > 0 || sde_cnt > 0 {
                 self.hygiene.rej_low_cadence = self.hygiene.rej_low_cadence.saturating_add(1);
             }
             self.clean_streak = 0;
             self.pareto_trim = 0.0;
             self.dom_tgid = 0;
+            self.dom_is_sde = false;
             self.target_fps = 0;
             self.warmup_ticks = 0;
             let packed = FramePackedSummary {
@@ -321,7 +363,7 @@ impl FrameClosedLoop {
             return FrameControlOut { packed, ..Default::default() };
         };
 
-        if total_dom_win > chosen_cnt {
+        if !chosen_sde && total_dom_win > chosen_cnt {
             self.hygiene.rej_bg_ctx = self
                 .hygiene
                 .rej_bg_ctx
@@ -331,13 +373,19 @@ impl FrameClosedLoop {
         // Layer 4: Context-switch / app-launch warmup guard.
         // Brand-new foreground app -> 1.2s shader-compile warmup; same app resuming after static
         // screen pause -> 0.2s settle so short UI scroll gestures aren't swallowed.
-        if chosen_tgid != self.dom_tgid || chosen_comp != self.dom_is_comp {
-            let same_app_resume =
-                chosen_tgid == self.last_active_tgid && chosen_comp == self.last_active_comp;
+        if chosen_tgid != self.dom_tgid
+            || chosen_comp != self.dom_is_comp
+            || chosen_sde != self.dom_is_sde
+        {
+            let same_app_resume = chosen_tgid == self.last_active_tgid
+                && chosen_comp == self.last_active_comp
+                && chosen_sde == self.last_active_sde;
             self.dom_tgid = chosen_tgid;
             self.dom_is_comp = chosen_comp;
+            self.dom_is_sde = chosen_sde;
             self.last_active_tgid = chosen_tgid;
             self.last_active_comp = chosen_comp;
+            self.last_active_sde = chosen_sde;
             self.warmup_ticks = if same_app_resume {
                 WARMUP_RESUME_TICKS
             } else {
@@ -359,17 +407,18 @@ impl FrameClosedLoop {
             false
         };
 
-        // Layer 5: Minimum cadence gate over trailing 350ms for dominant context.
+        // Layer 5: Minimum cadence gate over trailing 350ms for dominant source.
         let cutoff_eval = inp.now_ns.saturating_sub(EVAL_HORIZON_NS);
         let mut dts = [0u32; WINDOW_CAP];
         let mut gpus = [0u32; WINDOW_CAP];
         let mut n = 0usize;
         for s in self.win.iter() {
-            if s.done_ns >= cutoff_eval
-                && s.tgid == chosen_tgid
-                && s.is_comp == chosen_comp
-                && n < WINDOW_CAP
-            {
+            let match_src = if chosen_sde {
+                s.is_sde
+            } else {
+                !s.is_sde && s.tgid == chosen_tgid && s.is_comp == chosen_comp
+            };
+            if s.done_ns >= cutoff_eval && match_src && n < WINDOW_CAP {
                 dts[n] = s.dt_us;
                 gpus[n] = s.gpu_e2e_us;
                 n += 1;
@@ -381,6 +430,7 @@ impl FrameClosedLoop {
             self.pareto_trim = 0.0;
             let state_flags = base_flags
                 | (if chosen_comp { M12_S_COMP } else { 0 })
+                | (if chosen_sde { M12_S_SDE_SRC } else { 0 })
                 | (if in_warmup { M12_S_WARMUP } else { 0 });
             let packed = FramePackedSummary {
                 target_fps: self.target_fps,
@@ -407,8 +457,10 @@ impl FrameClosedLoop {
         let gpu_e2e_p95_us = gpu_slice[((n * 95) / 100).min(n - 1)];
         let actual_fps = (1_000_000.0 / (dt_p50_us as f64).max(1_000.0)).clamp(1.0, 240.0);
 
-        let max_fps = snap_display_hz(inp.vsync_hz);
-        let snapped = snap_canonical_fps(actual_fps).min(max_fps);
+        // Snap directly from measured median FPS without clamping down on noisy LTPO drm_vblank
+        // (live OnePlus 13 ADFR can momentarily report 104Hz while an app retires 120.4fps).
+        let _ = inp.vsync_hz;
+        let snapped = snap_canonical_fps(actual_fps);
         if self.target_fps == 0 {
             self.target_fps = snapped;
         } else if snapped > self.target_fps {
@@ -465,7 +517,7 @@ impl FrameClosedLoop {
         // mask a live transition to Mem/CPU bottleneck (telemetry still exports P95).
         let gpu_budget_ratio = (gpu_e2e_p75_us as f64) / budget_us;
         let fps_deficit = actual_fps < (self.target_fps.max(30) as f64) * 0.92;
-        let clean_p95_ceil = (budget_us * 1.28).max(budget_us + 2_600.0);
+        let clean_p95_ceil = (budget_us * 1.32).max(budget_us + 2_800.0);
 
         let over_budget = fps_deficit
             || severe_n > 0
@@ -510,7 +562,7 @@ impl FrameClosedLoop {
             {
                 self.clean_streak = self.clean_streak.saturating_add(1).min(100);
                 if self.clean_streak >= PARETO_CLEAN_STREAK {
-                    self.pareto_trim = (self.pareto_trim + 0.05).min(1.0);
+                    self.pareto_trim = (self.pareto_trim + 0.06).min(1.0);
                 }
             } else {
                 self.clean_streak = 0;
@@ -526,6 +578,7 @@ impl FrameClosedLoop {
         let state_flags = base_flags
             | M12_S_ACTIVE
             | (if chosen_comp { M12_S_COMP } else { 0 })
+            | (if chosen_sde { M12_S_SDE_SRC } else { 0 })
             | (if in_warmup { M12_S_WARMUP } else { 0 });
         let packed = FramePackedSummary {
             target_fps: self.target_fps,
@@ -551,13 +604,6 @@ impl FrameClosedLoop {
             packed,
         }
     }
-}
-
-fn snap_display_hz(vsync_hz: u32) -> u16 {
-    if !(24..=144).contains(&vsync_hz) {
-        return 120;
-    }
-    snap_canonical_fps(vsync_hz as f64)
 }
 
 fn snap_canonical_fps(fps: f64) -> u16 {
@@ -765,5 +811,54 @@ mod tests {
         let drop_out = fc.step(&base_inp(now, &drop_batch));
         assert_eq!(drop_out.pareto_trim, 0.0, "real 16.67ms 120Hz VSYNC miss must reset Pareto");
         assert_ne!(drop_out.bottleneck, Bottleneck::None);
+    }
+
+    #[test]
+    fn test_m12_ltpo_vsync_jitter_never_clamps_120fps_to_90() {
+        let mut fc = FrameClosedLoop::new();
+        let mut now = 50_000_000_000u64;
+        let mut out = FrameControlOut::default();
+        for t in 1..=16 {
+            now += 100_000_000;
+            let batch: Vec<_> = (0..12)
+                .map(|k| mk_sample(t * 20 + k, now - (11 - k) * 8_300_000, 8_300, 4_500, 6000, false))
+                .collect();
+            let mut inp = base_inp(now, &batch);
+            inp.vsync_hz = 104; // Noisy LTPO vblank reading while app is actually at 120.5fps!
+            out = fc.step(&inp);
+        }
+        assert_eq!(
+            FramePackedSummary::unpack(out.packed).target_fps,
+            120,
+            "noisy 104Hz LTPO vblank must never clamp 120.5fps app down to 90fps"
+        );
+    }
+
+    #[test]
+    fn test_m12_vulkan_sde_crtc_fallback_and_no_double_count() {
+        let mut fc = FrameClosedLoop::new();
+        let mut now = 60_000_000_000u64;
+
+        // Pure Vulkan UE4 game: ZERO KGSL EOF samples, only SDE CRTC 60fps commits (bit 26 set).
+        let mut out = FrameControlOut::default();
+        for t in 1..=25 {
+            now += 100_000_000;
+            let batch: Vec<_> = (0..6)
+                .map(|k| ChaosFrameSample {
+                    seq: t * 10 + k,
+                    done_ns: now - (5 - k) * 16_667_000,
+                    dt_us: 16_667,
+                    gpu_e2e_us: 0,
+                    ctx_id: 0xffff_00d4,
+                    tgid_flags: 22354u32 | (1u32 << 25) | (1u32 << 26),
+                })
+                .collect();
+            out = fc.step(&base_inp(now, &batch));
+        }
+        let f = FramePackedSummary::unpack(out.packed);
+        assert_ne!(f.state_flags & M12_S_SDE_SRC, 0, "must activate SDE CRTC universal path");
+        assert_eq!(f.target_fps, 60);
+        assert_eq!(f.dom_tgid, 22354);
+        assert!(out.pareto_trim >= 0.30, "Vulkan 60fps via SDE must engage Pareto: {}", out.pareto_trim);
     }
 }

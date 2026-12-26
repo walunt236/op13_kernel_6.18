@@ -349,6 +349,10 @@ impl ChaosFrameSample {
     pub fn valid_dt(&self) -> bool {
         (self.tgid_flags & (1u32 << 25)) != 0
     }
+    #[inline]
+    pub fn is_sde_crtc(&self) -> bool {
+        (self.tgid_flags & (1u32 << 26)) != 0
+    }
 }
 
 #[repr(C)]
@@ -362,6 +366,11 @@ pub struct ChaosFrameHdr {
     pub rej_dup_eof: u64,
     pub rej_gap_pause: u64,
     pub sde_underruns: u64,
+    pub sde_commits: u64,
+    pub last_crtc_ns: u64,
+    pub last_vk_ts_ns: u64,
+    pub last_vk_tgid: u32,
+    pub pad0: u32,
 }
 
 const _: () = assert!(size_of::<ChaosCfg>() == 108);
@@ -375,7 +384,7 @@ const _: () = assert!(size_of::<ChaosGpuState>() == 64);
 const _: () = assert!(size_of::<ChaosStats>() == 448);
 const _: () = assert!(size_of::<ChaosTopo>() == 40);
 const _: () = assert!(size_of::<ChaosFrameSample>() == 32);
-const _: () = assert!(size_of::<ChaosFrameHdr>() == 64);
+const _: () = assert!(size_of::<ChaosFrameHdr>() == 96);
 
 pub const PRESET_AUTO: ChaosCfg = ChaosCfg {
     profile_id: PROFILE_AUTO,
