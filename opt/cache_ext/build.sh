@@ -3,10 +3,11 @@
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-WORK=${WORK:-/home/dev/k618/actions-runner-618/_work/op13_kernel_6.18/op13_kernel_6.18}
+WORK=${WORK:-/home/lily/k618/actions-runner-618/_work/op13_kernel_6.18/op13_kernel_6.18}
+[ -d "$WORK" ] || WORK=/home/dev/k618/actions-runner-618/_work/op13_kernel_6.18/op13_kernel_6.18
 COMMON=${COMMON:-$WORK/src/common}
 BTF_SRC=${BTF_SRC:-$WORK/out/gki/vmlinux.unstripped}
-OUT=${OUT:-/home/dev/k618/cache_ext_build}
+OUT=${OUT:-/home/lily/k618/cache_ext_build}
 CLANG=${CLANG:-/usr/lib/llvm-22/bin/clang}
 BPFTOOL=${BPFTOOL:-/usr/sbin/bpftool}
 
@@ -18,8 +19,12 @@ fi
 mkdir -p "$OUT/libbpf" "$OUT/libbpf-install"
 
 # Reuse libbpf built by chaos if present, else build static arm64 libbpf.
-LIBBPF_A=/home/dev/k618/chaos_build/libbpf/libbpf.a
-LIBBPF_INC=/home/dev/k618/chaos_build/libbpf-install/usr/include
+LIBBPF_A=/home/lily/k618/chaos_build/libbpf/libbpf.a
+LIBBPF_INC=/home/lily/k618/chaos_build/libbpf-install/usr/include
+if [ ! -f "$LIBBPF_A" ]; then
+	LIBBPF_A=/home/dev/k618/chaos_build/libbpf/libbpf.a
+	LIBBPF_INC=/home/dev/k618/chaos_build/libbpf-install/usr/include
+fi
 if [ ! -f "$LIBBPF_A" ] || [ ! -d "$LIBBPF_INC/bpf" ]; then
 	echo "[cache_ext] building arm64 static libbpf + headers..."
 	make -C "$COMMON/tools/lib/bpf" \
@@ -55,7 +60,8 @@ fi
 "$BPFTOOL" gen skeleton "$OUT/cache_ext.bpf.o" > "$OUT/cache_ext.skel.h"
 
 echo "[cache_ext] building static arm64 cache_extd..."
-SYSROOT_LIB=${SYSROOT_LIB:-/home/dev/k618/arm64-sysroot/lib}
+SYSROOT_LIB=${SYSROOT_LIB:-/home/lily/k618/arm64-sysroot/lib}
+[ -d "$SYSROOT_LIB" ] || SYSROOT_LIB=/home/dev/k618/arm64-sysroot/lib
 EXTRA_LFLAGS=()
 [ -d "$SYSROOT_LIB" ] && EXTRA_LFLAGS+=(-L"$SYSROOT_LIB")
 "$CLANG" --target=aarch64-linux-gnu -O2 -Wall -Wextra -Wno-sign-compare \

@@ -441,6 +441,50 @@ FIXES = [
      'pr_err("%s: invalid scenario\\n", __func__);',
      'pr_debug("%s: invalid scenario\\n", __func__);',
      'pr_debug("%s: invalid scenario\\n", __func__);'),
+    # M16: Adreno 830 opt-in fail-safe RPMh ARC GPU voltage-corner undervolt (default 0 = stock)
+    _ins("**/graphics-kernel/adreno_gen8_rpmh.c",
+         '#include "kgsl_device.h"\n', "",
+         "#include <linux/moduleparam.h>\n\n"
+         "/* op13 fork: chaos M16 opt-in Adreno 830 GPU ARC undervolt (opt/vendor_fix.py) */\n"
+         "static int chaos_gpu_uv_step;\n"
+         "module_param_named(gpu_uv_step, chaos_gpu_uv_step, int, 0444);\n"
+         "MODULE_PARM_DESC(gpu_uv_step,\n"
+         "\t\"Opt-in Adreno 830 GX ARC corner step-down: 0=stock (default), 1=safe 1-step (skip peak), 2=full\");\n",
+         "chaos M16 opt-in Adreno 830 GPU ARC undervolt"),
+    _ins("**/graphics-kernel/adreno_gen8_rpmh.c",
+         "\t/* Fill the vlvl tables. GMU power levels are in ascending order */\n"
+         "\tfor (i = 1; i < table->gpu_level_num; i++) {\n"
+         "\t\tvlvl_tbl[i] = pwr->pwrlevels[pwr->num_pwrlevels - i].voltage_level;\n"
+         "\t\tcx_vlvl_tbl[i] = pwr->pwrlevels[pwr->num_pwrlevels - i].cx_level;\n"
+         "\t}\n", "",
+         "\n\t/* op13 fork: chaos M16 apply opt-in GX ARC corner step-down (opt/vendor_fix.py) */\n"
+         "\tif (chaos_gpu_uv_step > 0 && pri_rail && pri_rail->num > 2) {\n"
+         "\t\tint uv = min_t(int, chaos_gpu_uv_step, 2);\n"
+         "\t\tint max_i = (uv == 1) ? (table->gpu_level_num - 1) : table->gpu_level_num;\n"
+         "\t\tu16 min_vlvl = vlvl_tbl[1];\n"
+         "\n"
+         "\t\tfor (i = 2; i < max_i; i++) {\n"
+         "\t\t\tu16 orig = vlvl_tbl[i];\n"
+         "\t\t\tint k, step = (uv >= 2 && orig >= 256) ? 2 : 1;\n"
+         "\n"
+         "\t\t\tfor (k = 0; k < (int)pri_rail->num; k++) {\n"
+         "\t\t\t\tif (pri_rail->val[k] >= orig)\n"
+         "\t\t\t\t\tbreak;\n"
+         "\t\t\t}\n"
+         "\t\t\tif (k < (int)pri_rail->num && k > 1) {\n"
+         "\t\t\t\tint nk = max(1, k - step);\n"
+         "\t\t\t\tu16 nv = max_t(u16, min_vlvl, pri_rail->val[nk]);\n"
+         "\n"
+         "\t\t\t\tif (nv < orig) {\n"
+         "\t\t\t\t\tvlvl_tbl[i] = nv;\n"
+         "\t\t\t\t\tpr_info(\"kgsl: chaos M16 uv_step=%d %uMHz vlvl %u->%u (arc %d->%d)\\n\",\n"
+         "\t\t\t\t\t\tuv, pwr->pwrlevels[pwr->num_pwrlevels - i].gpu_freq / 1000000,\n"
+         "\t\t\t\t\t\torig, vlvl_tbl[i], k, nk);\n"
+         "\t\t\t\t}\n"
+         "\t\t\t}\n"
+         "\t\t}\n"
+         "\t}\n",
+         "chaos M16 apply opt-in GX ARC corner step-down"),
 ]
 
 

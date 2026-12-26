@@ -14,6 +14,19 @@ log() {
 
 [ -x "$MODDIR/runtime.sh" ] && sh "$MODDIR/runtime.sh" &
 
+# Install M14 Hardware VRS Vulkan layer into Android debug layer path (strictly per-app opt-in).
+if [ -f "$MODDIR/bin/libVkLayer_chaos_vrs.so" ]; then
+  mkdir -p /data/local/debug/vulkan && chmod 755 /data/local/debug /data/local/debug/vulkan
+  cp -f "$MODDIR/bin/libVkLayer_chaos_vrs.so" /data/local/debug/vulkan/libVkLayer_chaos_vrs.so
+  chmod 755 /data/local/debug/vulkan/libVkLayer_chaos_vrs.so
+  chcon u:object_r:shell_data_file:s0 /data/local/debug/vulkan/libVkLayer_chaos_vrs.so 2>/dev/null || true
+fi
+
+# Launch M13 Autonomous Memory & Compaction Engine (cache_extd) if kernel supports /proc/cache_ext.
+if [ -r /proc/cache_ext ] && [ -x "$MODDIR/bin/cache_extd" ] && ! pidof cache_extd >/dev/null 2>&1; then
+  nohup "$MODDIR/bin/cache_extd" >> "$STATE_DIR/cache_extd.log" 2>&1 < /dev/null &
+fi
+
 [ -x "$BIN" ] || { log "ERROR: $BIN missing"; exit 1; }
 [ -r /sys/kernel/sched_ext/state ] || { log "ERROR: sched_ext unavailable"; exit 1; }
 

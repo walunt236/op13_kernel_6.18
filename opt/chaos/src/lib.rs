@@ -6,6 +6,8 @@ mod mpc;
 mod sensors;
 mod sysfs;
 mod topo;
+mod vrs;
+mod wakeup;
 
 use std::ffi::{c_void, CStr, CString};
 use std::fs;
@@ -52,6 +54,11 @@ use sysfs::{
     CHAOS_GUARD_STATUS, CHAOS_WALT_BUG_PATH, CONFLICT_KNOBS,
 };
 use topo::detect_soc_topology;
+use vrs::{
+    read_vrs_policy, read_vrs_shm, set_vrs_app_target, vrs_mode_name, write_vrs_policy,
+    VrsController, VrsPolicy, CHAOS_VRS_F_ENABLE, CHAOS_VRS_WHITELIST_PATH,
+};
+use wakeup::{WakeupGovernor, CHAOS_M15_PAUSE_FILE, CHAOS_M15_STATUS_FILE};
 
 fn setup_pmu_events(skel: *mut c_void) -> i32 {
     let pmu_type = read_u64_sysfs("/sys/bus/event_source/devices/armv8_pmuv3/type")
@@ -377,6 +384,8 @@ fn cmd_guard(args: &[String]) -> i32 {
     let mut fast_cycles = 5u32;
     let mut hub = SensorHub::open();
     let mut mpc_ctl = MpcController::new(EnergyModel::load_or_default());
+    let mut vrs_ctl = VrsController::new();
+    let mut wakeup_gov = WakeupGovernor::new();
     let mut tick_idx = 0u64;
 
     write_guard_status(0, &per_knob);
@@ -405,6 +414,27 @@ fn cmd_guard(args: &[String]) -> i32 {
                 let tel = hub.sample();
                 let lut = mpc_ctl.step(&tel);
                 let _ = hub.write_lut(&lut);
+                let fsum = FramePackedSummary::from_lut(&lut);
+                let frame_active = (fsum.state_flags & M12_S_ACTIVE) != 0;
+                let is_game = lut.regime_id == 4;
+                vrs_ctl.step(
+                    tel.now_ns,
+                    is_game,
+                    frame_active,
+                    fsum.bottleneck,
+                    tel.gpu_freq_mhz,
+                    tel.gpu_busy_pct,
+                    tel.therm.skin_c,
+                    fsum.jank_pm as f64 / 10.0,
+                    fsum.pareto_trim_pct as u32,
+                );
+                wakeup_gov.step(
+                    tel.now_ns,
+                    tel.screen_on,
+                    frame_active,
+                    is_game,
+                    tel.c0_busy_cores + tel.c1_busy_cores,
+                );
                 if tick_idx % 100 == 0 {
                     mpc_ctl.maybe_persist_rls();
                 }
@@ -416,7 +446,7 @@ fn cmd_guard(args: &[String]) -> i32 {
                 fast_cycles -= 1;
             }
             tick_idx = tick_idx.wrapping_add(1);
-            let sleep_ms = if hub.last_screen_on() { 100 } else { 300 };
+            let sleep_ms = if hub.last_screen_on() { 100 } else { 500 };
             thread::sleep(Duration::from_millis(sleep_ms));
         } else if fast_cycles > 0 {
             fast_cycles -= 1;
@@ -428,6 +458,7 @@ fn cmd_guard(args: &[String]) -> i32 {
         }
     }
 
+    wakeup_gov.restore_all();
     mpc_ctl.maybe_persist_rls();
     stop_internal(daemonize)
 }
@@ -1043,6 +1074,92 @@ fn cmd_status() -> i32 {
     0
 }
 
+fn cmd_vrs(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "auto" | "1x1" | "2x1" | "2x2" | "off" => {
+            let pol = VrsPolicy::parse(sub);
+            if let Err(e) = write_vrs_policy(pol) {
+                eprintln!("chaos vrs: write policy failed: {e}");
+                return 1;
+            }
+            println!("chaos vrs: policy={}", pol.as_str());
+            0
+        }
+        "app" => {
+            let Some(pkg) = args.get(1) else {
+                eprintln!("usage: chaos vrs app <package.name>");
+                return 1;
+            };
+            set_vrs_app_target(Some(pkg));
+            println!("chaos vrs: enabled VK_LAYER_CHAOS_vrs for {pkg} (strictly opt-in)");
+            0
+        }
+        "clear" => {
+            set_vrs_app_target(None);
+            println!("chaos vrs: cleared Android gpu_debug_app & whitelist");
+            0
+        }
+        "status" => {
+            let pol = read_vrs_policy();
+            let shm = read_vrs_shm().unwrap_or_default();
+            let en = (shm.flags & CHAOS_VRS_F_ENABLE) != 0;
+            let wl = fs::read_to_string(CHAOS_VRS_WHITELIST_PATH)
+                .map(|s| s.lines().collect::<Vec<_>>().join(","))
+                .unwrap_or_else(|_| "none".to_string());
+            let so_ok = Path::new("/data/local/debug/vulkan/libVkLayer_chaos_vrs.so").exists();
+            println!(
+                "vrs: policy={} enabled={} live_mode={} layer_so={} whitelist=[{}] | gpu_busy={}% skin={:.1}C jank={:.1}% pareto={}% | layer=[frames:{} vrs_3d_binds:{} ui_1x1_binds:{}]",
+                pol.as_str(),
+                en,
+                vrs_mode_name(shm.target_mode),
+                so_ok,
+                wl,
+                shm.gpu_busy_pct,
+                shm.skin_c_x10 as f64 / 10.0,
+                shm.jank_pct_x10 as f64 / 10.0,
+                shm.pareto_trim_pct,
+                shm.layer_frames,
+                shm.layer_vrs_binds,
+                shm.layer_ui_1x1,
+            );
+            0
+        }
+        other => {
+            eprintln!("chaos vrs: unknown subcommand '{other}' (expected status|auto|1x1|2x1|2x2|off|app <pkg>|clear)");
+            1
+        }
+    }
+}
+
+fn cmd_wakeup(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "on" => {
+            let _ = fs::remove_file(CHAOS_M15_PAUSE_FILE);
+            println!("chaos wakeup (M15): enabled");
+            0
+        }
+        "off" => {
+            ensure_state_dirs();
+            let _ = fs::write(CHAOS_M15_PAUSE_FILE, "1\n");
+            println!("chaos wakeup (M15): paused (guard will restore 50us slack & lpm prediction)");
+            0
+        }
+        "status" => {
+            let paused = Path::new(CHAOS_M15_PAUSE_FILE).exists();
+            let st = fs::read_to_string(CHAOS_M15_STATUS_FILE)
+                .unwrap_or_else(|_| "no_status_yet\n".to_string());
+            print!("paused={paused} {st}");
+            0
+        }
+        other => {
+            eprintln!("chaos wakeup: unknown subcommand '{other}' (expected status|on|off)");
+            1
+        }
+    }
+}
+
 fn usage() {
     let _ = writeln!(
         io::stderr(),
@@ -1057,6 +1174,8 @@ fn usage() {
          \x20 chaos tune <key=val> [key2=val2 ...]\n\
          \x20 chaos mpc <status|on|off|reset-rls>\n\
          \x20 chaos frame <status|watch [secs]|on|off|audit [secs]>\n\
+         \x20 chaos vrs <status|auto|1x1|2x1|2x2|off|app <pkg>|clear>\n\
+         \x20 chaos wakeup <status|on|off>\n\
          \x20 chaos bench abba [--secs N]"
     );
 }
@@ -1105,6 +1224,8 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         "tune" => cmd_tune(&args[2..]),
         "mpc" => cmd_mpc(&args[2..]),
         "frame" => cmd_frame(&args[2..]),
+        "vrs" => cmd_vrs(&args[2..]),
+        "wakeup" => cmd_wakeup(&args[2..]),
         "bench" => {
             if args.get(2).map(|s| s.as_str()) == Some("abba") {
                 cmd_bench_abba(&args[3..])

@@ -39,6 +39,7 @@
 #define CE_PIN_CFG		"/sys/fs/bpf/cache_ext/cfg"
 #define CE_PIN_FG_UIDS		"/sys/fs/bpf/cache_ext/fg_uids"
 #define CE_PIN_STATS		"/sys/fs/bpf/cache_ext/stats"
+#define CE_M13_STATUS_PATH	"/data/adb/chaos/m13_mm.status"
 
 struct ce_inode_key {
 	CE_U64 ino;
@@ -49,20 +50,25 @@ struct ce_inode_key {
 struct ce_inode_state {
 	CE_U64 last_idx;
 	CE_U64 last_ns;
+	CE_U64 refault_win_ns;
 	CE_U32 seq_run;
 	CE_U16 hits;
 	CE_U16 refaults;
+	CE_U16 protect_credits;
+	CE_U16 pad;
 };
 
 struct ce_cfg {
 	CE_U32 stream_thresh;		/* Sequential pages for fg stream eviction (default 64 = 256KB) */
 	CE_U32 bg_stream_thresh;	/* Sequential pages for bg stream eviction (default 32 = 128KB) */
-	CE_U32 refault_shield;		/* Refaults to trigger protect (default 2) */
+	CE_U32 refault_shield;		/* Active refaults to trigger protect (default 3) */
 	CE_U32 hit_shield;		/* Random hits to trigger protect (default 4) */
 	CE_U32 large_file_pages;	/* Cold bg large file threshold (default 4096 = 16MB) */
 	CE_U32 enable_protect;		/* 1 = enable PROTECT verdicts */
 	CE_U32 enable_evict;		/* 1 = enable EVICT verdicts */
 	CE_U32 enable_reclaim;		/* 1 = enable dynamic anon/file reclaim steering */
+	CE_U32 refault_max_pages;	/* Max file size eligible for refault shield (default 16384 = 64MB) */
+	CE_U32 min_protect_prio;	/* Min vmscan sc_priority for refault/hot shield (default 9) */
 };
 
 struct ce_stats {
@@ -82,6 +88,7 @@ struct ce_stats {
 	CE_U64 reclaim_file;
 	CE_U64 reclaim_anon;
 	CE_U64 reclaim_default;
+	CE_U64 evict_refault_budget_skip;
 };
 
 #endif /* _CACHE_EXT_SHARED_H */

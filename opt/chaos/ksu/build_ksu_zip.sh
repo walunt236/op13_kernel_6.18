@@ -22,6 +22,8 @@ mkdir -p "$STAGE/bin" "$STAGE/system_ext/etc/permissions"
 cp "$DIR/module.prop" "$DIR/customize.sh" "$DIR/service.sh" "$DIR/action.sh" "$DIR/uninstall.sh" "$STAGE/"
 cp "$BIN" "$STAGE/bin/chaos"
 cp "$XRAY_BIN" "$STAGE/bin/chaos-xray"
+[ -x /tmp/cache_ext_build/cache_extd ] && cp /tmp/cache_ext_build/cache_extd "$STAGE/bin/cache_extd"
+[ -f /tmp/chaos_vrs_build/libVkLayer_chaos_vrs.so ] && cp /tmp/chaos_vrs_build/libVkLayer_chaos_vrs.so "$STAGE/bin/libVkLayer_chaos_vrs.so"
 
 cp "$RT_DIR/system.prop" "$RT_DIR/post-fs-data.sh" "$RT_DIR/reopt_apps.sh" "$STAGE/"
 cp "$RT_DIR/service.sh" "$STAGE/runtime.sh"

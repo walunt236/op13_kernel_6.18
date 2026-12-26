@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * cache_extd: Userspace loader & Android top-app UID tracker for cache_ext.
+ * cache_extd (M13): Autonomous Memory & Compaction Engine for SM8750.
  *
- * Attaches op13_smart_cache BPF struct_ops policy to MGLRU, syncs foreground
- * top-app UIDs into fg_uids every 250ms, and detaches cleanly on exit.
+ * 1. Attaches op13_smart_cache BPF struct_ops policy to MGLRU and syncs
+ *    foreground top-app UIDs at adaptive cadence (1s screen-on / 4s screen-off).
+ * 2. Closed-loop fragmentation & compaction guard: reads /proc/pagetypeinfo
+ *    (Movable order-4 64KB blocks), /proc/vmstat (compact_fail, kcompactd scan,
+ *    allocstall_normal), and 64kB mTHP fallback ratio; demotes hugepages-64kB
+ *    to madvise + throttles compaction_proactiveness=0 under fragmentation to
+ *    eliminate kcompactd scan storms while preserving 16kB CONTPTE mTHP.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -14,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <bpf/bpf.h>
@@ -21,12 +27,66 @@
 #include "cache_ext_shared.h"
 #include "cache_ext.skel.h"
 
+#define PATH_MTHP64_EN		"/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled"
+#define PATH_MTHP64_ALLOC	"/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_alloc"
+#define PATH_MTHP64_FALLBACK	"/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_fallback"
+#define PATH_COMPACT_PROACT	"/proc/sys/vm/compaction_proactiveness"
+#define PATH_WM_BOOST		"/proc/sys/vm/watermark_boost_factor"
+#define PATH_BACKLIGHT		"/sys/class/backlight/panel0-backlight/brightness"
+
 static volatile sig_atomic_t g_stop;
 
 static void on_sig(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+}
+
+static uint64_t mono_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+static void read_small_file(const char *path, char *out, size_t sz)
+{
+	FILE *f = fopen(path, "r");
+
+	out[0] = '\0';
+	if (!f)
+		return;
+	if (fgets(out, (int)sz, f)) {
+		size_t n = strlen(out);
+		while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
+			out[--n] = '\0';
+	}
+	fclose(f);
+}
+
+static uint64_t read_u64_file(const char *path)
+{
+	char buf[64];
+
+	read_small_file(path, buf, sizeof(buf));
+	return buf[0] ? strtoull(buf, NULL, 10) : 0;
+}
+
+static void write_str_file(const char *path, const char *val)
+{
+	FILE *f = fopen(path, "w");
+
+	if (!f)
+		return;
+	fputs(val, f);
+	fputc('\n', f);
+	fclose(f);
+}
+
+static bool screen_is_on(void)
+{
+	return read_u64_file(PATH_BACKLIGHT) > 0;
 }
 
 static int read_pid_uid(int pid, uint32_t *uid_out)
@@ -90,7 +150,6 @@ static void sync_top_app_uids(int map_fd, uint32_t *prev_uids, int *prev_cnt)
 	}
 	fclose(f);
 
-	/* Delete UIDs that left top-app. */
 	for (int i = 0; i < *prev_cnt; i++) {
 		bool keep = false;
 		for (int j = 0; j < cur_cnt; j++) {
@@ -103,7 +162,6 @@ static void sync_top_app_uids(int map_fd, uint32_t *prev_uids, int *prev_cnt)
 			bpf_map_delete_elem(map_fd, &prev_uids[i]);
 	}
 
-	/* Insert/refresh current top-app UIDs. */
 	uint32_t val = 1;
 	for (int j = 0; j < cur_cnt; j++)
 		bpf_map_update_elem(map_fd, &cur_uids[j], &val, BPF_ANY);
@@ -112,19 +170,153 @@ static void sync_top_app_uids(int map_fd, uint32_t *prev_uids, int *prev_cnt)
 	*prev_cnt = cur_cnt;
 }
 
-static void read_small_file(const char *path, char *out, size_t sz)
-{
-	FILE *f = fopen(path, "r");
+/* M13 closed-loop fragmentation & compaction governor state. */
+struct m13_mm_gov {
+	bool inited;
+	bool stressed;
+	uint64_t last_eval_ms;
+	uint64_t stress_until_ms;
+	uint64_t prev_compact_fail;
+	uint64_t prev_compact_scan;
+	uint64_t prev_allocstall;
+	uint64_t prev_64k_alloc;
+	uint64_t prev_64k_fb;
+	uint64_t demotions;
+	uint64_t promotions;
+};
 
-	out[0] = '\0';
+static void read_movable_orders(uint32_t *order2_out, uint32_t *order4_out)
+{
+	FILE *f = fopen("/proc/pagetypeinfo", "r");
+	char line[256];
+
+	*order2_out = 0;
+	*order4_out = 0;
 	if (!f)
 		return;
-	if (fgets(out, (int)sz, f)) {
-		size_t n = strlen(out);
-		while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r'))
-			out[--n] = '\0';
+	while (fgets(line, sizeof(line), f)) {
+		char *p = strstr(line, "type      Movable");
+
+		if (!p)
+			p = strstr(line, "type Movable");
+		if (p) {
+			unsigned int o0 = 0, o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+
+			p = strstr(p, "Movable");
+			if (p && sscanf(p + 7, "%u %u %u %u %u",
+					&o0, &o1, &o2, &o3, &o4) == 5) {
+				*order2_out = o2;
+				*order4_out = o4;
+				break;
+			}
+		}
 	}
 	fclose(f);
+}
+
+static void read_vmstat_mm(uint64_t *cfail, uint64_t *cscan, uint64_t *astall)
+{
+	FILE *f = fopen("/proc/vmstat", "r");
+	char line[128];
+
+	*cfail = 0;
+	*cscan = 0;
+	*astall = 0;
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "compact_fail ", 13) == 0)
+			*cfail = strtoull(line + 13, NULL, 10);
+		else if (strncmp(line, "compact_daemon_free_scanned ", 28) == 0)
+			*cscan = strtoull(line + 28, NULL, 10);
+		else if (strncmp(line, "allocstall_normal ", 18) == 0)
+			*astall = strtoull(line + 18, NULL, 10);
+	}
+	fclose(f);
+}
+
+static void m13_apply_mm_mode(bool stressed)
+{
+	if (stressed) {
+		write_str_file(PATH_MTHP64_EN, "madvise");
+		write_str_file(PATH_COMPACT_PROACT, "0");
+		write_str_file(PATH_WM_BOOST, "0");
+	} else {
+		write_str_file(PATH_MTHP64_EN, "always");
+		write_str_file(PATH_COMPACT_PROACT, "5");
+		write_str_file(PATH_WM_BOOST, "0");
+	}
+}
+
+static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
+{
+	uint64_t now = mono_ms();
+
+	if (!force_now && g->inited && now - g->last_eval_ms < 2000ULL)
+		return;
+
+	uint32_t mov_o2 = 0, mov_o4 = 0;
+	uint64_t cfail = 0, cscan = 0, astall = 0;
+	uint64_t a64 = read_u64_file(PATH_MTHP64_ALLOC);
+	uint64_t f64 = read_u64_file(PATH_MTHP64_FALLBACK);
+
+	read_movable_orders(&mov_o2, &mov_o4);
+	read_vmstat_mm(&cfail, &cscan, &astall);
+
+	uint64_t d_cfail = g->inited && cfail >= g->prev_compact_fail ? (cfail - g->prev_compact_fail) : 0;
+	uint64_t d_cscan = g->inited && cscan >= g->prev_compact_scan ? (cscan - g->prev_compact_scan) : 0;
+	uint64_t d_astall = g->inited && astall >= g->prev_allocstall ? (astall - g->prev_allocstall) : 0;
+	uint64_t d_a64 = g->inited && a64 >= g->prev_64k_alloc ? (a64 - g->prev_64k_alloc) : 0;
+	uint64_t d_f64 = g->inited && f64 >= g->prev_64k_fb ? (f64 - g->prev_64k_fb) : 0;
+	uint64_t d_64tot = d_a64 + d_f64;
+
+	bool fb_high = d_64tot >= 16 && (d_f64 * 100ULL >= d_64tot * 8ULL);
+	bool fb_low = d_64tot == 0 || (d_f64 * 100ULL < d_64tot * 4ULL);
+	bool bad = (mov_o4 < 32) || (d_cfail > 0) || (d_cscan > 16384ULL) ||
+		   (d_astall > 0) || fb_high;
+
+	if (!g->inited) {
+		g->stressed = (mov_o4 < 256);
+		g->stress_until_ms = g->stressed ? (now + 60000ULL) : 0;
+		m13_apply_mm_mode(g->stressed);
+		g->inited = true;
+	} else if (bad) {
+		if (!g->stressed) {
+			g->stressed = true;
+			g->demotions++;
+			m13_apply_mm_mode(true);
+		}
+		g->stress_until_ms = now + 60000ULL;
+	} else if (g->stressed && now >= g->stress_until_ms && mov_o4 >= 256 && fb_low) {
+		g->stressed = false;
+		g->promotions++;
+		m13_apply_mm_mode(false);
+	}
+
+	g->last_eval_ms = now;
+	g->prev_compact_fail = cfail;
+	g->prev_compact_scan = cscan;
+	g->prev_allocstall = astall;
+	g->prev_64k_alloc = a64;
+	g->prev_64k_fb = f64;
+
+	mkdir("/data/adb/chaos", 0755);
+	FILE *sf = fopen(CE_M13_STATUS_PATH ".tmp", "w");
+	if (sf) {
+		fprintf(sf,
+			"state=%s mov_o2=%u mov_o4=%u 64k=%s proact=%u d_cfail=%llu d_cscan=%llu d_astall=%llu demote=%llu promote=%llu\n",
+			g->stressed ? "STRESSED" : "HEALTHY",
+			mov_o2, mov_o4,
+			g->stressed ? "madvise" : "always",
+			g->stressed ? 0U : 5U,
+			(unsigned long long)d_cfail,
+			(unsigned long long)d_cscan,
+			(unsigned long long)d_astall,
+			(unsigned long long)g->demotions,
+			(unsigned long long)g->promotions);
+		fclose(sf);
+		rename(CE_M13_STATUS_PATH ".tmp", CE_M13_STATUS_PATH);
+	}
 }
 
 static void print_status(void)
@@ -141,18 +333,22 @@ static void print_status(void)
 		printf("/proc/cache_ext unavailable (%s)\n", strerror(errno));
 	}
 
-	char corder[32], en64[64], alloc64[32], fb64[32];
+	char m13[256];
+	read_small_file(CE_M13_STATUS_PATH, m13, sizeof(m13));
+	if (m13[0])
+		printf("=== M13 Memory Autonomy ===\n%s\n", m13);
+
+	char corder[32], en64[64], alloc64[32], fb64[32], proact[32];
 	read_small_file("/proc/sys/vm/compact_target_order", corder, sizeof(corder));
-	read_small_file("/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled",
-			en64, sizeof(en64));
-	read_small_file("/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_alloc",
-			alloc64, sizeof(alloc64));
-	read_small_file("/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_fallback",
-			fb64, sizeof(fb64));
+	read_small_file(PATH_COMPACT_PROACT, proact, sizeof(proact));
+	read_small_file(PATH_MTHP64_EN, en64, sizeof(en64));
+	read_small_file(PATH_MTHP64_ALLOC, alloc64, sizeof(alloc64));
+	read_small_file(PATH_MTHP64_FALLBACK, fb64, sizeof(fb64));
 	if (corder[0] || en64[0]) {
 		printf("=== CONTPTE 64KB mTHP ===\n"
-		       "compact_target_order=%s hugepages-64kB=%s alloc=%s fallback=%s\n",
-		       corder[0] ? corder : "?", en64[0] ? en64 : "?",
+		       "compact_target_order=%s proact=%s hugepages-64kB=%s alloc=%s fallback=%s\n",
+		       corder[0] ? corder : "?", proact[0] ? proact : "?",
+		       en64[0] ? en64 : "?",
 		       alloc64[0] ? alloc64 : "0", fb64[0] ? fb64 : "0");
 	}
 
@@ -187,15 +383,17 @@ static void print_status(void)
 			sum.reclaim_file += percpu[i].reclaim_file;
 			sum.reclaim_anon += percpu[i].reclaim_anon;
 			sum.reclaim_default += percpu[i].reclaim_default;
+			sum.evict_refault_budget_skip += percpu[i].evict_refault_budget_skip;
 		}
 		printf("=== BPF policy breakdown ===\n"
-		       "evict_total=%llu default=%llu\n"
+		       "evict_total=%llu default=%llu refault_budget_skip=%llu\n"
 		       "protect: t0=%llu coldstart=%llu refault=%llu fg=%llu exec=%llu hot=%llu\n"
 		       "evict:   stream=%llu cold_large=%llu\n"
 		       "added:   total=%llu refault=%llu\n"
 		       "reclaim: total=%llu file=%llu anon=%llu default=%llu\n",
 		       (unsigned long long)sum.evict_total,
 		       (unsigned long long)sum.evict_default,
+		       (unsigned long long)sum.evict_refault_budget_skip,
 		       (unsigned long long)sum.evict_protect_t0,
 		       (unsigned long long)sum.evict_protect_coldstart,
 		       (unsigned long long)sum.evict_protect_refault,
@@ -249,12 +447,14 @@ int main(int argc, char **argv)
 	struct ce_cfg cfg = {
 		.stream_thresh = 64,
 		.bg_stream_thresh = 32,
-		.refault_shield = 2,
+		.refault_shield = 3,
 		.hit_shield = 4,
 		.large_file_pages = 4096,
 		.enable_protect = 1,
 		.enable_evict = 1,
 		.enable_reclaim = 1,
+		.refault_max_pages = 16384,
+		.min_protect_prio = 9,
 	};
 	uint32_t zero = 0;
 	if (bpf_map__update_elem(skel->maps.cfg_map, &zero, sizeof(zero),
@@ -278,24 +478,29 @@ int main(int argc, char **argv)
 	bpf_map__pin(skel->maps.fg_uids, CE_PIN_FG_UIDS);
 	bpf_map__pin(skel->maps.stats_map, CE_PIN_STATS);
 
-	fprintf(stderr, "cache_extd: attached op13_smart_cache (pid=%d)\n", getpid());
+	fprintf(stderr, "cache_extd (M13): attached op13_smart_cache (pid=%d)\n", getpid());
 
 	uint32_t prev_uids[CE_FG_UID_MAX] = { 0 };
 	int prev_cnt = 0;
 	int fg_fd = bpf_map__fd(skel->maps.fg_uids);
+	struct m13_mm_gov mm_gov = { 0 };
 
 	while (!g_stop) {
+		bool scr_on = screen_is_on();
+
 		sync_top_app_uids(fg_fd, prev_uids, &prev_cnt);
+		m13_step_mm_gov(&mm_gov, once);
 		if (once) {
 			print_status();
 			break;
 		}
-		usleep(250000);
+		/* Adaptive cadence: 1s screen-on / 4s screen-off (4x-16x fewer wakeups). */
+		usleep(scr_on ? 1000000U : 4000000U);
 	}
 
 	cleanup_pins();
 	bpf_link__destroy(link);
 	cache_ext_bpf__destroy(skel);
-	fprintf(stderr, "cache_extd: detached cleanly\n");
+	fprintf(stderr, "cache_extd (M13): detached cleanly\n");
 	return 0;
 }

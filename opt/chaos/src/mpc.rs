@@ -485,6 +485,11 @@ impl MpcController {
             || self.dual_lat >= 0.25
             || (fctl.actuate && fctl.bottleneck == Bottleneck::Gpu);
         let pace_min_freq = if fctl.actuate
+            && fctl.pareto_trim >= 0.40
+            && fctl.gpu_budget_ratio <= 0.65
+        {
+            607
+        } else if fctl.actuate
             && fctl.pareto_trim >= 0.25
             && fctl.gpu_budget_ratio <= 0.72
         {
@@ -547,9 +552,12 @@ impl MpcController {
             0u16
         };
         // Thermal cap always takes precedence (even parity -> never bypassed by 5ms spike escape).
-        // Soft pace targets ~76% busy (10pp below the 86% abort threshold -> zero self-reset ping-pong).
+        // Soft pace targets ~76% busy (10pp below the 86% abort threshold -> zero self-reset ping-pong),
+        // snapped cleanly onto SM8750 Bin-2 RPMh voltage-cliff edges (525/660/832/967 MHz) for max V^2 savings.
         let pace_gpu_max = if therm_gpu_max == 0 && self.gpu_pace_streak >= 5 {
-            ((self.gpu_work_ewma_mhz / 0.76).clamp(620.0, 950.0).round() as u16) | 1u16
+            let min_pace = if fctl.actuate && fctl.pareto_trim >= 0.40 { 525.0 } else { 620.0 };
+            let raw_pace = (self.gpu_work_ewma_mhz / 0.76).clamp(min_pace, 967.0);
+            (snap_gpu_bin2_cliff(raw_pace) as u16) | 1u16
         } else {
             0u16
         };
@@ -570,8 +578,9 @@ impl MpcController {
         };
 
         // Smooth slew-rate damping (w_S control effort regularizer) against previous LUT to eliminate oscillation.
+        let lease_ns = if tel.screen_on { MPC_LEASE_NS } else { 2_000_000_000 };
         let mut lut = ChaosMpcLut {
-            lease_expire_ns: tel.now_ns.saturating_add(MPC_LEASE_NS),
+            lease_expire_ns: tel.now_ns.saturating_add(lease_ns),
             seq: self.solve_seq,
             flags: CHAOS_MPC_F_ACTIVE
                 | if self.dual_therm >= 0.35 { CHAOS_MPC_F_THERM_GUARD } else { 0 }
@@ -766,6 +775,26 @@ impl MpcController {
         };
 
         (headroom, c0_cap, c1_cap)
+    }
+}
+
+/// Snap Adreno 830 soft Race-to-Pace ceilings cleanly onto SM8750 Bin-2 RPMh voltage-cliff edges:
+///   525MHz (vlvl 80)  vs 607MHz (vlvl 128)  [+48 cliff]
+///   660MHz (vlvl 144) vs 734MHz (vlvl 192)  [+48 cliff]
+///   832MHz (vlvl 224) vs 900MHz (vlvl 256)  [+32 cliff]
+///   967MHz (vlvl 320) vs 1050MHz (vlvl 416) [+96 double-corner cliff]
+fn snap_gpu_bin2_cliff(mhz: f64) -> u32 {
+    let v = mhz.round().clamp(525.0, 967.0) as u32;
+    if v <= 560 {
+        525
+    } else if (661..=695).contains(&v) {
+        660
+    } else if (833..=865).contains(&v) {
+        832
+    } else if v >= 967 {
+        967
+    } else {
+        v
     }
 }
 
@@ -1312,5 +1341,14 @@ mod tests {
         assert_eq!(psum.target_fps, 60);
         assert_eq!(psum.bottleneck, Bottleneck::None);
         assert_eq!(psum.pareto_trim_pct, 0);
+    }
+
+    #[test]
+    fn test_m16_bin2_gpu_voltage_cliff_snapping() {
+        assert_eq!(snap_gpu_bin2_cliff(548.0), 525);
+        assert_eq!(snap_gpu_bin2_cliff(685.0), 660);
+        assert_eq!(snap_gpu_bin2_cliff(855.0), 832);
+        assert_eq!(snap_gpu_bin2_cliff(990.0), 967);
+        assert_eq!(snap_gpu_bin2_cliff(734.0), 734);
     }
 }
