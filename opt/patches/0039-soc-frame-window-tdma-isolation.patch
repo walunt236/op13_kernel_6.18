@@ -84,16 +84,18 @@ diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
 diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
 --- a/kernel/sched/ext.c
 +++ b/kernel/sched/ext.c
-@@ -58,7 +58,7 @@
+@@ -58,8 +58,9 @@
  #include <linux/seq_file.h>
  
  struct chaos_soc_ctrl chaos_soc_ctrl = {
 -	.enable_mask = CHAOS_SOC_EN_ADIOS | CHAOS_SOC_EN_KGSL | CHAOS_SOC_EN_DCVS,
 +	.enable_mask = CHAOS_SOC_EN_ALL,
  };
++static DEFINE_RAW_SPINLOCK(chaos_frame_gate_lock);
  EXPORT_SYMBOL_GPL(chaos_soc_ctrl);
  
-@@ -106,16 +106,81 @@
+ void (*chaos_dcvs_kick_fn)(u32 ddr_boost_pct);
+@@ -106,16 +107,81 @@
  }
  EXPORT_SYMBOL_GPL(chaos_soc_task_is_t0);
  
@@ -177,7 +179,7 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  	return 0;
  }
  
-@@ -132,7 +177,7 @@
+@@ -132,7 +198,7 @@
  
  	if (ret)
  		return ret;
@@ -186,33 +188,42 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  	return count;
  }
  
-@@ -7124,6 +7169,31 @@
+@@ -7108,7 +7174,8 @@
+ 	u32 en = READ_ONCE(chaos_soc_ctrl.enable_mask);
+ 	u64 now = ktime_get_ns();
+ 
+-	if ((flags & CHAOS_SOC_EN_ADIOS) && (en & CHAOS_SOC_EN_ADIOS) && t0_tgid) {
++	if ((flags & CHAOS_SOC_EN_ADIOS) &&
++	    (en & (CHAOS_SOC_EN_ADIOS | CHAOS_SOC_EN_IOPOLL)) && t0_tgid) {
+ 		u32 slot = t0_tgid & (CHAOS_SOC_T0_SLOTS - 1);
+ 		WRITE_ONCE(chaos_soc_ctrl.t0_tgids[slot], t0_tgid);
+ 		WRITE_ONCE(chaos_soc_ctrl.t0_until_ns[slot], now + 80000000ULL);
+@@ -7129,6 +7196,30 @@
  			irq_work_queue(&chaos_dcvs_irq_work);
  		}
  	}
-+	if ((flags & CHAOS_SOC_EN_ADIOS) &&
-+	    (en & (CHAOS_SOC_EN_ADIOS | CHAOS_SOC_EN_IOPOLL)) && t0_tgid) {
-+		u32 slot = t0_tgid & (CHAOS_SOC_T0_SLOTS - 1);
-+		WRITE_ONCE(chaos_soc_ctrl.t0_tgids[slot], t0_tgid);
-+		WRITE_ONCE(chaos_soc_ctrl.t0_until_ns[slot], now + 80000000ULL);
-+	}
 +	if ((flags & CHAOS_SOC_EN_FRAME_GATE) && (en & CHAOS_SOC_EN_FRAME_GATE)) {
-+		u64 cool = READ_ONCE(chaos_soc_ctrl.frame_gate_cool_until_ns);
++		unsigned long fg_flags;
 +
-+		/* Duty-cycle guard: max 160ms continuous gating, then 40ms open maintenance slot. */
-+		if (!cool || now >= cool) {
-+			u64 ep = READ_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns);
++		/* Atomic duty-cycle guard: max 160ms continuous gating, then 40ms open slot. */
++		if (raw_spin_trylock_irqsave(&chaos_frame_gate_lock, fg_flags)) {
++			u64 cool = READ_ONCE(chaos_soc_ctrl.frame_gate_cool_until_ns);
 +
-+			if (!ep || now <= ep || (now - ep) > 200000000ULL) {
-+				WRITE_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns, now);
-+				WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
-+			} else if ((now - ep) >= 160000000ULL) {
-+				WRITE_ONCE(chaos_soc_ctrl.frame_gate_cool_until_ns, now + 40000000ULL);
-+				WRITE_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns, 0ULL);
-+				WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, 0ULL);
-+			} else {
-+				WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
++			if (!cool || now >= cool) {
++				u64 ep = READ_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns);
++
++				if (!ep || now <= ep || (now - ep) > 200000000ULL) {
++					WRITE_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns, now);
++					WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
++				} else if ((now - ep) >= 160000000ULL) {
++					WRITE_ONCE(chaos_soc_ctrl.frame_gate_cool_until_ns, now + 40000000ULL);
++					WRITE_ONCE(chaos_soc_ctrl.frame_gate_epoch_ns, 0ULL);
++					WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, 0ULL);
++				} else {
++					WRITE_ONCE(chaos_soc_ctrl.frame_gate_until_ns, now + 12000000ULL);
++				}
 +			}
++			raw_spin_unlock_irqrestore(&chaos_frame_gate_lock, fg_flags);
 +		}
 +	}
  }

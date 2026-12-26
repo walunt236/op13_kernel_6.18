@@ -2,7 +2,6 @@ From: whats_up <123578293+walunt236@users.noreply.github.com>
 Subject: [PATCH] sched_ext/arm64-bpf: O(1) direct DSQ lookup and JIT inline hot helpers/kfuncs
 
 diff --git a/arch/arm64/net/bpf_jit_comp.c b/arch/arm64/net/bpf_jit_comp.c
-index cc06315..5758705 100644
 --- a/arch/arm64/net/bpf_jit_comp.c
 +++ b/arch/arm64/net/bpf_jit_comp.c
 @@ -12,6 +12,9 @@
@@ -15,11 +14,7 @@ index cc06315..5758705 100644
  #include <linux/memory.h>
  #include <linux/printk.h>
  #include <linux/scs.h>
-@@ -1609,10 +1612,26 @@ emit_cond_jmp:
- 			break;
- 		}
- 
- 		ret = bpf_jit_get_func_addr(ctx->prog, insn, extra_pass,
+@@ -1613,6 +1616,22 @@
  					    &func_addr, &func_addr_fixed);
  		if (ret < 0)
  			return ret;
@@ -43,20 +38,23 @@ index cc06315..5758705 100644
  		/*
  		 * Call to arch_bpf_timed_may_goto() is emitted by the
 diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
-index 450e9bc..9428457 100644
 --- a/kernel/sched/ext.c
 +++ b/kernel/sched/ext.c
-@@ -213,6 +213,9 @@ static struct scx_dispatch_q *find_global_dsq(struct scx_sched *sch,
+@@ -223,6 +223,13 @@
  
  struct scx_dispatch_q *find_user_dsq(struct scx_sched *sch, u64 dsq_id)
  {
-+	if (likely(dsq_id < SCX_FAST_DSQ_MAX))
-+		return rcu_dereference_check(sch->fast_dsqs[dsq_id],
++	if (likely(dsq_id < SCX_FAST_DSQ_MAX)) {
++		struct scx_dispatch_q *dsq = rcu_dereference_check(sch->fast_dsqs[dsq_id],
 +			rcu_read_lock_held() || rcu_read_lock_sched_held());
++
++		if (likely(dsq))
++			return dsq;
++	}
  	return rhashtable_lookup_fast(&sch->dsq_hash, &dsq_id, dsq_hash_params);
  }
  EXPORT_SYMBOL_GPL(find_user_dsq);
-@@ -3594,6 +3597,9 @@ static void destroy_dsq(struct scx_sched *sch, u64 dsq_id)
+@@ -3604,6 +3611,9 @@
  	if (rhashtable_remove_fast(&sch->dsq_hash, &dsq->hash_node,
  				   dsq_hash_params))
  		goto out_unlock_dsq;
@@ -66,7 +64,7 @@ index 450e9bc..9428457 100644
  
  	/*
  	 * Mark dead by invalidating ->id to prevent dispatch_enqueue() from
-@@ -6301,11 +6306,14 @@ __bpf_kfunc s32 scx_bpf_create_dsq(u64 dsq_id, s32 node)
+@@ -6311,11 +6321,14 @@
  	rcu_read_lock();
  
  	sch = rcu_dereference(scx_root);
@@ -84,10 +82,9 @@ index 450e9bc..9428457 100644
  	rcu_read_unlock();
  	if (ret)
 diff --git a/kernel/sched/ext_internal.h b/kernel/sched/ext_internal.h
-index 07561e3..0bc7566 100644
 --- a/kernel/sched/ext_internal.h
 +++ b/kernel/sched/ext_internal.h
-@@ -892,6 +892,8 @@ struct scx_sched {
+@@ -892,6 +892,8 @@
  	 * dispatched to %SCX_DSQ_GLOBAL and all CPUs consume from it. If
  	 * per-node split isn't sufficient, it can be further split.
  	 */

@@ -2305,7 +2305,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  	u64 hash = 0;
  	void *src;
  
-@@ -264,7 +266,7 @@
+@@ -264,41 +266,61 @@
  	src = zs_obj_read_begin(memcomp_pools[0], old_handle,
  				this_cpu_ptr(&memcomp_read_bufs)->buf);
  	ret = memcomp_decompress_payload(src, old_bytes, rc->plain_buf,
@@ -2314,7 +2314,14 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  	zs_obj_read_end(memcomp_pools[0], old_handle, src);
  	local_unlock(&memcomp_read_bufs.lock);
  	mutex_unlock(lock);
-@@ -276,29 +278,47 @@
+ 	if (ret)
+ 		return MC16_RECOMP_ABORTED;
+ 
+-	if (mc16_dedup_active()) {
++	bool dedup_on = mc16_dedup_active();
++
++	if (dedup_on) {
+ 		hash = mc16_dedup_hash(rc->plain_buf);
  		if (memcomp_recomp_dedup(ref, rc, old_handle, old_bytes, hash,
  					 &outcome))
  			return outcome;
@@ -2363,7 +2370,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 +
 +	/* Legacy LZ4HC path when recomp_enable=1; otherwise dedup-index existing block. */
 +	if (!READ_ONCE(rc->enabled)) {
-+		if (mc16_dedup_active()) {
++		if (dedup_on && mc16_dedup_active()) {
 +			mutex_lock(lock);
 +			if (mc16_view_locked(ref, &view) &&
 +			    mc16_flags_valid(*view.flags) &&
@@ -2383,7 +2390,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  	}
  
  	level = READ_ONCE(rc->level);
-@@ -312,7 +332,8 @@
+@@ -312,7 +334,8 @@
  						   (const char *)rc->plain_buf,
  						   (char *)rc->hc_buf, PAGE_SIZE,
  						   PAGE_SIZE);
@@ -2393,7 +2400,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  	} else {
  		new_len = LZ4_compress_HC(rc->plain_buf, rc->hc_buf, PAGE_SIZE,
  					  PAGE_SIZE, level, rc->hc_wrkmem);
-@@ -320,19 +341,22 @@
+@@ -320,19 +343,22 @@
  	if (new_len <= 0 || new_len + MC16_RECOMP_CLASS_SLACK > old_bytes)
  		goto skip;
  
@@ -2418,7 +2425,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  
  	mutex_lock(lock);
  	if (!mc16_view_locked(ref, &view) || !mc16_flags_valid(*view.flags) ||
-@@ -340,18 +364,15 @@
+@@ -340,18 +366,15 @@
  	    *view.word != old_handle || (u32)*view.length + 1 != old_bytes ||
  	    (*view.flags & MC16_F_REFRESH_PENDING)) {
  		mutex_unlock(lock);
@@ -2432,7 +2439,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 -					   (use_dict ? MC16_F_DICT : 0));
 -	if (entry && !dedup)
 -		mc16_dedup_free(entry);
-+	dedup = mc16_dedup_active() &&
++	dedup = dedup_on && mc16_dedup_active() &&
 +		mc16_dedup_insert_slot(hash, new_handle, new_len,
 +				       MC16_F_RECOMPRESSED | codec_flags);
  	mc16_recomp_commit_locked(ref, &view, new_handle, new_len, delta,
@@ -2441,7 +2448,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  	mutex_unlock(lock);
  	freed = true;
  	if (old_dedup)
-@@ -361,11 +382,15 @@
+@@ -361,11 +384,15 @@
  	if (freed) {
  		memcomp_compressed_bytes_sub(delta);
  		atomic64_add(delta, &rc->saved_bytes);
@@ -2458,7 +2465,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  		atomic64_inc(&rc->dict_recompressed);
  	return MC16_RECOMP_DONE;
  
-@@ -405,6 +430,12 @@
+@@ -405,6 +432,12 @@
  		goto out;
  
  	while (budget && done < MC16_RECOMP_DONE_BUDGET) {
@@ -2471,7 +2478,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  		nr = memcomp_recomp_select(refs, &budget);
  		if (!nr)
  			break;
-@@ -412,6 +443,13 @@
+@@ -412,6 +445,13 @@
  		for (i = 0; i < nr && done < MC16_RECOMP_DONE_BUDGET; i++) {
  			enum mc16_recomp_outcome outcome;
  
@@ -2485,7 +2492,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  			outcome = memcomp_recomp_slot(&refs[i]);
  			atomic64_inc(&rc->scanned);
  			if (outcome == MC16_RECOMP_DONE) {
-@@ -456,6 +494,23 @@
+@@ -456,6 +496,23 @@
  	rc->hc_buf = kvmalloc(MEMCOMP_MAX_COMPRESSED_SIZE, GFP_KERNEL);
  	if (!rc->hc_buf)
  		goto fail;
@@ -2509,7 +2516,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  	INIT_DELAYED_WORK(&rc->work, memcomp_recomp_workfn);
  	/* Pairs with the workfn's active() check before it touches any of it. */
  	smp_store_release(&rc->ready, true);
-@@ -555,6 +610,9 @@
+@@ -555,6 +612,9 @@
  static ssize_t recomp_stat_show(struct kobject *kobj,
  				struct kobj_attribute *attr, char *buf)
  {
@@ -2519,7 +2526,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  	return sysfs_emit(buf,
  			  "scanned %llu\n"
  			  "recompressed %llu\n"
-@@ -572,12 +630,167 @@
+@@ -572,12 +632,177 @@
  			  (u64)atomic64_read(&memcomp_recomp.skipped),
  			  (u64)atomic64_read(&memcomp_recomp.aborted),
  			  (u64)atomic64_read(&memcomp_recomp.saved_bytes),
@@ -2538,8 +2545,10 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 +
 +	rust_memcomp_get_knobs(&k);
 +	return sysfs_emit(buf, "%u\n", k.zstd_enable);
- }
- 
++}
++
++static DEFINE_MUTEX(mc16_rust_knobs_lock);
++
 +static ssize_t zstd_enable_store(struct kobject *kobj,
 +				 struct kobj_attribute *attr,
 +				 const char *buf, size_t count)
@@ -2550,9 +2559,11 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 +
 +	if (ret)
 +		return ret;
++	mutex_lock(&mc16_rust_knobs_lock);
 +	rust_memcomp_get_knobs(&k);
 +	k.zstd_enable = en ? 1U : 0U;
 +	rust_memcomp_set_knobs(&k);
++	mutex_unlock(&mc16_rust_knobs_lock);
 +	if (en)
 +		memcomp_recomp_kick();
 +	return count;
@@ -2565,8 +2576,8 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 +
 +	rust_memcomp_get_knobs(&k);
 +	return sysfs_emit(buf, "%u\n", k.zstd_level);
-+}
-+
+ }
+ 
 +static ssize_t zstd_level_store(struct kobject *kobj,
 +				struct kobj_attribute *attr,
 +				const char *buf, size_t count)
@@ -2579,9 +2590,11 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 +		return ret;
 +	if (lv < 1 || lv > 9)
 +		return -EINVAL;
++	mutex_lock(&mc16_rust_knobs_lock);
 +	rust_memcomp_get_knobs(&k);
 +	k.zstd_level = lv;
 +	rust_memcomp_set_knobs(&k);
++	mutex_unlock(&mc16_rust_knobs_lock);
 +	return count;
 +}
 +
@@ -2604,9 +2617,11 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 +
 +	if (ret)
 +		return ret;
++	mutex_lock(&mc16_rust_knobs_lock);
 +	rust_memcomp_get_knobs(&k);
 +	k.rust_lz4_enable = en ? 1U : 0U;
 +	rust_memcomp_set_knobs(&k);
++	mutex_unlock(&mc16_rust_knobs_lock);
 +	return count;
 +}
 +
@@ -2629,9 +2644,11 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
 +
 +	if (ret)
 +		return ret;
++	mutex_lock(&mc16_rust_knobs_lock);
 +	rust_memcomp_get_knobs(&k);
 +	k.entropy_skip_enable = en ? 1U : 0U;
 +	rust_memcomp_set_knobs(&k);
++	mutex_unlock(&mc16_rust_knobs_lock);
 +	return count;
 +}
 +
@@ -2691,7 +2708,7 @@ diff --git a/mm/memcomp/recomp.h b/mm/memcomp/recomp.h
  static struct kobj_attribute recomp_enable_attr = __ATTR_RW(recomp_enable);
  static struct kobj_attribute recomp_level_attr = __ATTR_RW(recomp_level);
  static ssize_t dedup_enable_show(struct kobject *kobj,
-@@ -612,7 +825,8 @@
+@@ -612,7 +837,8 @@
  	&recomp_level_attr.attr,					\
  	&recomp_dict_enable_attr.attr,				\
  	&dedup_enable_attr.attr,				\

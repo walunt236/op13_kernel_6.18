@@ -9,7 +9,6 @@ folio (yielding via cond_resched() on preemption, restricted to
 non-verity, non-compressed, inlinecrypt/plain files).
 
 diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
-index 8636a55de..c0340b839 100644
 --- a/fs/f2fs/data.c
 +++ b/fs/f2fs/data.c
 @@ -21,6 +21,7 @@
@@ -20,32 +19,42 @@ index 8636a55de..c0340b839 100644
  
  #include "f2fs.h"
  #include "node.h"
-@@ -2968,6 +2968,39 @@ static int f2fs_read_data_large_folio(struct inode *inode,
+@@ -2975,6 +2976,49 @@
   * This function was originally taken from fs/mpage.c, and customized for f2fs.
   * Major change was from block_size == page_size in f2fs by default.
   */
 +static void f2fs_submit_read_bio_polled(struct f2fs_sb_info *sbi,
 +					struct bio *bio, struct folio *folio)
 +{
-+	unsigned int spins = 0;
++	unsigned int spins = 0, wait_cookie = 0;
 +
 +	/*
 +	 * SAFETY: HCTX_TYPE_POLL queues (UFS 4.0 MCQ poll_queues) raise no IRQ,
-+	 * so we hold a bio reference (raising __bi_cnt to 2) and poll until
-+	 * f2fs_read_end_io() drops its ref (__bi_cnt -> 1) after folio_end_read().
-+	 * Tracking __bi_cnt instead of folio_test_locked(folio) prevents spinning
-+	 * on an unrelated concurrent locker after our bio already finished, and
-+	 * exiting immediately if dm/blk clears REQ_POLLED or bi_cookie avoids
-+	 * 100% CPU busy-spin on IRQ/requeue fallback (caller sleeps in folio_wait_locked).
++	 * so we hold a bio reference (raising __bi_cnt to 2), flush any active
++	 * blk plug immediately, and poll until f2fs_read_end_io() drops its ref
++	 * (__bi_cnt -> 1) or dm/blk clears REQ_POLLED for IRQ fallback.
++	 * Never break on bi_cookie == BLK_QC_T_NONE while REQ_POLLED is still
++	 * set (e.g. DM suspend queue_io or async kblockd dispatch), or the
++	 * deferred REQ_POLLED bio would be orphaned without a poller.
 +	 */
 +	bio->bi_opf |= REQ_POLLED;
 +	bio_get(bio);
 +	f2fs_submit_read_bio(sbi, bio, DATA);
++	blk_flush_plug(current->plug, false);
 +
 +	while (atomic_read_acquire(&bio->__bi_cnt) > 1) {
-+		if (READ_ONCE(bio->bi_cookie) == BLK_QC_T_NONE ||
-+		    !(READ_ONCE(bio->bi_opf) & REQ_POLLED))
++		if (!(READ_ONCE(bio->bi_opf) & REQ_POLLED))
 +			break;
++		if (READ_ONCE(bio->bi_cookie) == BLK_QC_T_NONE) {
++			if (++wait_cookie > 64)
++				schedule_timeout_uninterruptible(1);
++			else {
++				cond_resched();
++				cpu_relax();
++			}
++			continue;
++		}
++		wait_cookie = 0;
 +		bio_poll(bio, NULL, BLK_POLL_ONESHOT);
 +		spins++;
 +		if (atomic_read_acquire(&bio->__bi_cnt) <= 1)
@@ -60,7 +69,7 @@ index 8636a55de..c0340b839 100644
  static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
  		struct readahead_control *rac, struct folio *folio)
  {
-@@ -3092,6 +3120,15 @@ static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
+@@ -3099,6 +3143,15 @@
  		}
  #endif
  	}

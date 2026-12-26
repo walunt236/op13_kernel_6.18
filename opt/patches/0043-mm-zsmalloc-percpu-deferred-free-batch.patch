@@ -62,7 +62,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
  };
  
  static inline void zpdesc_set_first(struct zpdesc *zpdesc)
-@@ -1553,7 +1572,7 @@
+@@ -1550,7 +1569,7 @@
  }
  #endif
  
@@ -71,7 +71,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
  {
  	struct zspage *zspage;
  	unsigned long obj;
-@@ -1561,9 +1580,6 @@
+@@ -1558,9 +1577,6 @@
  	int fullness;
  	struct zspage *zspage_to_free = NULL;
  
@@ -81,7 +81,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
  	obj_class_get_and_lock(pool, handle, &obj, &zspage, &class);
  
  	class_stat_sub(class, ZS_OBJS_INUSE, 1);
-@@ -1588,6 +1604,220 @@
+@@ -1585,6 +1601,224 @@
  	}
  	cache_free_handle(pool, handle);
  }
@@ -190,9 +190,12 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
 +	return nr;
 +}
 +
-+static void zs_defer_drain_df(struct zs_pool *pool, struct zs_defer_free *df)
++static void zs_defer_drain_df(struct zs_pool *pool, struct zs_defer_free *df,
++			      unsigned int max_chunks)
 +{
-+	while (zs_defer_drain_chunk(pool, df))
++	unsigned int n = 0;
++
++	while (n++ < max_chunks && zs_defer_drain_chunk(pool, df))
 +		cond_resched();
 +}
 +
@@ -204,7 +207,8 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
 +		return;
 +
 +	for_each_possible_cpu(cpu)
-+		zs_defer_drain_df(pool, per_cpu_ptr(pool->defer_free, cpu));
++		zs_defer_drain_df(pool, per_cpu_ptr(pool->defer_free, cpu),
++				  ZS_DEFER_MAX / ZS_DEFER_CHUNK);
 +}
 +
 +static void zs_defer_workfn(struct work_struct *work)
@@ -255,7 +259,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
 +		struct zs_defer_free *df = per_cpu_ptr(pool->defer_free, cpu);
 +
 +		cancel_delayed_work_sync(&df->dwork);
-+		zs_defer_drain_df(pool, df);
++		zs_defer_drain_df(pool, df, UINT_MAX);
 +	}
 +	free_percpu(pool->defer_free);
 +	pool->defer_free = NULL;
@@ -302,7 +306,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
  EXPORT_SYMBOL_GPL(zs_free);
  
  static void zs_object_copy(struct size_class *class, unsigned long dst,
-@@ -2124,6 +2354,8 @@
+@@ -2121,6 +2355,8 @@
  	if (atomic_xchg(&pool->compaction_in_progress, 1))
  		return 0;
  
@@ -311,7 +315,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
  	for (i = ZS_SIZE_CLASSES - 1; i >= 0; i--) {
  		class = pool->size_class[i];
  		if (class->index != i)
-@@ -2257,6 +2489,8 @@
+@@ -2254,6 +2490,8 @@
  	if (create_cache(pool))
  		goto err;
  
@@ -320,7 +324,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
  	/*
  	 * Iterate reversely, because, size of size_class that we want to use
  	 * for merging should be larger or equal to current size.
-@@ -2355,6 +2589,7 @@
+@@ -2352,6 +2590,7 @@
  	int i;
  
  	zs_unregister_shrinker(pool);
@@ -328,7 +332,7 @@ diff --git a/mm/zsmalloc.c b/mm/zsmalloc.c
  	zs_flush_migration(pool);
  	zs_pool_stat_destroy(pool);
  
-@@ -2393,16 +2628,25 @@
+@@ -2390,16 +2629,25 @@
  	if (rc)
  		return rc;
  #endif

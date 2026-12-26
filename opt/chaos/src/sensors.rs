@@ -484,9 +484,8 @@ impl SensorHub {
                     ) == 0
                 };
                 if ok {
-                    let stale_idle =
-                        sn.is_busy == 0 && now_ns.saturating_sub(sn.update_ns) > 50_000_000;
-                    cpu_util[cpu] = if stale_idle { 0 } else { sn.util_ewma };
+                    let stale_snap = now_ns.saturating_sub(sn.update_ns) > 50_000_000;
+                    cpu_util[cpu] = if stale_snap { 0 } else { sn.util_ewma };
                     let bf = cpu_busy_frac[cpu];
                     if sn.ipc_x100 > 0 && bf > 0.02 {
                         ipc_sum += (sn.ipc_x100 as f64 / 100.0) * bf;
@@ -606,6 +605,9 @@ impl SensorHub {
         self.sample_seq = self.sample_seq.wrapping_add(1);
         self.initialized = true;
 
+        let gpu_fresh =
+            gs.last_busy_ts > 0 && now_ns.saturating_sub(gs.last_busy_ts) < 350_000_000;
+
         TickTelemetry {
             now_ns,
             dt_s,
@@ -619,9 +621,9 @@ impl SensorHub {
             c1_avg_util,
             ipc,
             mem_stall_frac,
-            gpu_freq_mhz: gs.freq_mhz,
-            gpu_busy_pct: gs.busy_pct,
-            gpu_waiters: gs.active_waiters,
+            gpu_freq_mhz: if gpu_fresh { gs.freq_mhz } else { 0 },
+            gpu_busy_pct: if gpu_fresh { gs.busy_pct } else { 0 },
+            gpu_waiters: if gpu_fresh { gs.active_waiters } else { 0 },
             vsync_hz: vs.hz,
             d_vsync_pulses,
             d_vsync_rescues,

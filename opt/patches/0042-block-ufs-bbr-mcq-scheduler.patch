@@ -14,7 +14,7 @@ diff --git a/block/ufs_bbr.c b/block/ufs_bbr.c
 new file mode 100644
 --- /dev/null
 +++ b/block/ufs_bbr.c
-@@ -0,0 +1,693 @@
+@@ -0,0 +1,690 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ufs_bbr - UFS 4.0 MCQ physical-aware block I/O scheduler (M4).
@@ -393,14 +393,14 @@ new file mode 100644
 +		if (tdma_busy && (wr_inflight >= 1 || rd_active > 0)) {
 +			ub->stat_tdma_paced++;
 +			ub_arm_slc_timer_locked(ub);
-+			goto out;
++			goto fallback_read;
 +		}
 +
 +		/* BBR congestion window: cap concurrent writes when reads are active or RTT inflated. */
 +		if (ub->bbr_enable && wr_inflight >= ub->write_cwnd &&
 +		    (rd_active > 0 || wr_inflight >= ub->max_write_depth)) {
 +			ub->stat_bbr_throttled++;
-+			goto out;
++			goto fallback_read;
 +		}
 +
 +		/* SLC token bucket: pace sustained BG write floods while reads are active. */
@@ -409,7 +409,7 @@ new file mode 100644
 +		    (rd_active > 0 || wr_inflight >= ub->min_write_depth)) {
 +			ub->stat_slc_throttled++;
 +			ub_arm_slc_timer_locked(ub);
-+			goto out;
++			goto fallback_read;
 +		}
 +
 +		rq = ub_pop_lane_locked(ub, UB_LANE_BG_WRITE, now);
@@ -418,6 +418,7 @@ new file mode 100644
 +		goto out;
 +	}
 +
++fallback_read:
 +	/* Fallback: if reads were held by burst limit and writes were throttled, dispatch read now. */
 +	if (ub->queued[UB_LANE_T0_READ])
 +		rq = ub_pop_lane_locked(ub, UB_LANE_T0_READ, now);
@@ -453,9 +454,10 @@ new file mode 100644
 +		if (rtt >= 10000ULL && rtt <= 200ULL * NSEC_PER_MSEC) {
 +			/* Windowed min read RTT (resets every 10s so aging drift never sticks). */
 +			if (!ub->min_rd_rtt_ns || rtt < ub->min_rd_rtt_ns ||
-+			    (now - ub->min_rd_rtt_ts) >= UB_RTT_WIN_NS) {
++			    (now > ub->min_rd_rtt_ts &&
++			     (now - ub->min_rd_rtt_ts) >= UB_RTT_WIN_NS)) {
 +				ub->min_rd_rtt_ns = rtt;
-+				ub->min_rd_rtt_ts = now;
++				ub->min_rd_rtt_ts = max(ub->min_rd_rtt_ts, now);
 +			}
 +			ub->ewma_rd_rtt_ns = ub->ewma_rd_rtt_ns
 +				? ((ub->ewma_rd_rtt_ns * 7ULL + rtt) >> 3)
@@ -486,14 +488,14 @@ new file mode 100644
 +	}
 +}
 +
-+static void ufs_bbr_completed_request(struct request *rq, u64 now)
++static void ub_complete_and_kick(struct request *rq, u64 now, bool record_rtt)
 +{
 +	struct ufs_bbr_data *ub = rq->q->elevator->elevator_data;
 +	unsigned long flags;
 +	bool need_kick;
 +
 +	spin_lock_irqsave(&ub->lock, flags);
-+	ub_account_complete_locked(ub, rq, now ? now : ktime_get_ns(), true);
++	ub_account_complete_locked(ub, rq, now, record_rtt);
 +	need_kick = ub->dispatch_throttled && ub->nr_queued > 0;
 +	if (need_kick)
 +		ub->dispatch_throttled = false;
@@ -503,26 +505,21 @@ new file mode 100644
 +		blk_mq_run_hw_queues(ub->q, true);
 +}
 +
++static void ufs_bbr_completed_request(struct request *rq, u64 now)
++{
++	ub_complete_and_kick(rq, now ? now : ktime_get_ns(), true);
++}
++
 +static void ufs_bbr_requeue_request(struct request *rq)
 +{
-+	struct ufs_bbr_data *ub = rq->q->elevator->elevator_data;
-+	unsigned long flags;
-+
-+	spin_lock_irqsave(&ub->lock, flags);
-+	ub_account_complete_locked(ub, rq, 0, false);
-+	spin_unlock_irqrestore(&ub->lock, flags);
++	ub_complete_and_kick(rq, 0, false);
 +}
 +
 +static void ufs_bbr_finish_request(struct request *rq)
 +{
-+	struct ufs_bbr_data *ub = rq->q->elevator->elevator_data;
-+	unsigned long flags;
-+
 +	if (!ub_rq_inflight(rq))
 +		return;
-+	spin_lock_irqsave(&ub->lock, flags);
-+	ub_account_complete_locked(ub, rq, 0, false);
-+	spin_unlock_irqrestore(&ub->lock, flags);
++	ub_complete_and_kick(rq, 0, false);
 +}
 +
 +static int ufs_bbr_init_sched(struct request_queue *q,
@@ -708,30 +705,3 @@ new file mode 100644
 +MODULE_AUTHOR("op13_kernel_6.18");
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("UFS 4.0 MCQ physical-aware BBR+SLC block I/O scheduler");
-diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
---- a/block/Kconfig.iosched
-+++ b/block/Kconfig.iosched
-@@ -63,4 +63,13 @@
- 	Enable some debugging help. Currently it exports additional stat
- 	files in a cgroup which can be useful for debugging.
- 
-+
-+config MQ_IOSCHED_UFS_BBR
-+	tristate "UFS 4.0 MCQ physical-aware BBR+SLC I/O scheduler"
-+	default y
-+	help
-+	  4-lane UFS 4.0 MCQ scheduler with T0 interactive read preemption,
-+	  SLC write-cache token bucket, BBR-style read-RTT congestion window,
-+	  and TDMA frame-window async write pacing.
-+
- endmenu
-diff --git a/block/Makefile b/block/Makefile
---- a/block/Makefile
-+++ b/block/Makefile
-@@ -25,5 +25,6 @@
- bfq-y				:= bfq-iosched.o bfq-wf2q.o bfq-cgroup.o
- obj-$(CONFIG_IOSCHED_BFQ)	+= bfq.o
-+obj-$(CONFIG_MQ_IOSCHED_UFS_BBR)	+= ufs_bbr.o
- 
- obj-$(CONFIG_BLK_DEV_INTEGRITY) += bio-integrity.o blk-integrity.o t10-pi.o \
- 				   bio-integrity-auto.o

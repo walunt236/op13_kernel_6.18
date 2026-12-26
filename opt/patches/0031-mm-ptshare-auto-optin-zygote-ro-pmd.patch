@@ -2,10 +2,9 @@ From: whats_up <123578293+walunt236@users.noreply.github.com>
 Subject: [PATCH] mm/ptshare: auto opt-in Zygote RO >=2MB file mappings with PMD prefix split
 
 diff --git a/include/linux/ptshare.h b/include/linux/ptshare.h
-index b7cce45..58cc15e 100644
 --- a/include/linux/ptshare.h
 +++ b/include/linux/ptshare.h
-@@ -37,6 +37,18 @@ int __ptshare_unshare_vma_on_gup(struct vm_area_struct *vma, unsigned long addr,
+@@ -37,6 +37,18 @@
  int __ptshare_unshare_vma_remote(struct mm_struct *mm, unsigned long addr);
  unsigned long __ptshare_get_unmapped_area(unsigned long addr, unsigned long len,
  					  unsigned long flags, vm_flags_t vm_flags);
@@ -24,7 +23,7 @@ index b7cce45..58cc15e 100644
  int __ptshare_validate_mmap(struct file *file, unsigned long addr,
  			    unsigned long len, vm_flags_t *vm_flags);
  vm_fault_t ptshare_handle_mm_fault(struct vm_fault *vmf);
-@@ -852,6 +864,23 @@ static inline int ptshare_install_vma(struct mm_struct *mm,
+@@ -852,6 +864,23 @@
  	return 0;
  }
  
@@ -49,10 +48,9 @@ index b7cce45..58cc15e 100644
  {
  }
 diff --git a/mm/mmap.c b/mm/mmap.c
-index 7353256..a0ead02 100644
 --- a/mm/mmap.c
 +++ b/mm/mmap.c
-@@ -347,6 +347,8 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+@@ -347,6 +347,8 @@
  	struct mm_struct *mm = current->mm;
  	int pkey = 0;
  	int ret;
@@ -61,7 +59,7 @@ index 7353256..a0ead02 100644
  
  	*populate = 0;
  
-@@ -409,10 +411,27 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+@@ -409,10 +411,27 @@
  	vm_flags |= calc_vm_prot_bits(prot, pkey) | calc_vm_flag_bits(file, flags) |
  			mm->def_flags | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC;
  
@@ -90,7 +88,7 @@ index 7353256..a0ead02 100644
  	if (IS_ERR_VALUE(addr))
  		return addr;
  
-@@ -566,9 +585,45 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+@@ -566,9 +585,50 @@
  
  	pgoff = __bpf_pgoff_fixup(file, pgoff);
  
@@ -104,12 +102,15 @@ index 7353256..a0ead02 100644
 +			addr = mmap_region(file, addr, auto_pmd_len, pfx_flags, pgoff, uf);
 +			if (IS_ERR_VALUE(addr))
 +				return addr;
++			bool pfx_installed = false;
++
 +			if (ptshare_install_vma(mm, addr, auto_pmd_len, pfx_flags)) {
 +				struct vm_area_struct *vma = vma_lookup(mm, addr);
 +				if (vma && vma->vm_file)
 +					uprobe_mmap(vma);
 +			} else {
-+				ptshare_auto_account();
++				struct vm_area_struct *vma = vma_lookup(mm, addr);
++				pfx_installed = vma && vma_is_ptshare_client(vma);
 +			}
 +			tail_addr = mmap_region(file, addr + auto_pmd_len, len - auto_pmd_len,
 +						vm_flags, pgoff + (auto_pmd_len >> PAGE_SHIFT), uf);
@@ -117,6 +118,8 @@ index 7353256..a0ead02 100644
 +				do_munmap(mm, addr, auto_pmd_len, uf);
 +				return tail_addr;
 +			}
++			if (pfx_installed)
++				ptshare_auto_account();
 +			if ((vm_flags & VM_LOCKED) ||
 +			    (flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE)
 +				*populate = len;
@@ -138,16 +141,18 @@ index 7353256..a0ead02 100644
  
  	addr = mmap_region(file, addr, len, vm_flags, pgoff, uf);
  	if (IS_ERR_VALUE(addr))
-@@ -580,6 +635,8 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+@@ -580,6 +640,10 @@
  		/* uprobe_mmap() skipped this VMA while VM_PT_SHARED was set. */
  		if (vma && vma->vm_file)
  			uprobe_mmap(vma);
 +	} else if (auto_ptshare && (vm_flags & VM_PT_SHARED)) {
-+		ptshare_auto_account();
++		struct vm_area_struct *vma = vma_lookup(mm, addr);
++		if (vma && vma_is_ptshare_client(vma))
++			ptshare_auto_account();
  	}
  	if ((vm_flags & VM_LOCKED) ||
  	    (flags & (MAP_POPULATE | MAP_NONBLOCK)) == MAP_POPULATE)
-@@ -1558,6 +1615,22 @@ static const struct ctl_table mmap_table[] = {
+@@ -1558,6 +1622,22 @@
  				.proc_handler   = proc_dointvec_minmax,
  				.extra1         = SYSCTL_ZERO,
  		},
@@ -171,7 +176,6 @@ index 7353256..a0ead02 100644
  		defined(CONFIG_ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT)
  		{
 diff --git a/mm/ptshare.c b/mm/ptshare.c
-index 4db5152..2e7b8e9 100644
 --- a/mm/ptshare.c
 +++ b/mm/ptshare.c
 @@ -42,6 +42,26 @@
@@ -201,7 +205,7 @@ index 4db5152..2e7b8e9 100644
  /* No task owns a shadow MM, so don't leave it pointing at its creator. */
  static void ptshare_clear_mm_owner(struct mm_struct *mm)
  {
-@@ -751,6 +771,81 @@ ptshare_get_unmapped_shadow_area(struct mm_struct *ptshare_mm,
+@@ -751,6 +771,79 @@
  	return addr;
  }
  
@@ -215,13 +219,11 @@ index 4db5152..2e7b8e9 100644
 +
 +	if (!mode || !file || len < PMD_SIZE || __PAGE_SIZE != PAGE_SIZE)
 +		return false;
-+	if (flags & (MAP_ANONYMOUS | MAP_SHARED | MAP_LOCKED | MAP_HUGETLB))
++	if (flags & (MAP_ANONYMOUS | MAP_SHARED | MAP_LOCKED | MAP_HUGETLB | MAP_FIXED))
 +		return false;
 +	if ((prot & PROT_WRITE) ||
 +	    (vm_flags & (VM_WRITE | VM_PT_SHARED | VM_SPECIAL |
 +			 VM_GROWSDOWN | VM_GROWSUP)))
-+		return false;
-+	if ((flags & MAP_FIXED) && !IS_ALIGNED(addr, PMD_SIZE))
 +		return false;
 +	if (!ptshare_file_supported(file) || mm_has_notifiers(mm))
 +		return false;

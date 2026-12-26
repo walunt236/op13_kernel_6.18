@@ -61,6 +61,9 @@ pub struct MpcController {
     pub last_regime: u16,
     prev_t_c0: f64,
     prev_t_c1: f64,
+    therm_dt_s: f64,
+    last_d_tc0: f64,
+    last_d_tc1: f64,
     prev_lut: ChaosMpcLut,
     saved_rls_updates: u64,
     // 1Hz fuel-gauge synchronized RLS accumulator (prevents 10Hz-vs-1Hz lag corruption).
@@ -84,6 +87,9 @@ impl MpcController {
             last_regime: REGIME_IDLE,
             prev_t_c0: 38.0,
             prev_t_c1: 38.0,
+            therm_dt_s: 0.0,
+            last_d_tc0: 0.0,
+            last_d_tc1: 0.0,
             prev_lut: ChaosMpcLut::default(),
             saved_rls_updates,
             rls_phi_sum: [0.0; crate::energy::RLS_DIM],
@@ -100,6 +106,12 @@ impl MpcController {
         self.rls_c01_min = f64::MAX;
         self.rls_c01_max = 0.0;
         self.rls_prev_meas_mw = 0.0;
+    }
+
+    pub fn reset_rls_live(&mut self) {
+        self.em.reset_rls();
+        self.reset_rls_window();
+        self.saved_rls_updates = 0;
     }
 
     pub fn maybe_persist_rls(&mut self) {
@@ -179,11 +191,23 @@ impl MpcController {
         };
 
         // 2. 3-step thermal horizon prediction (H=3 -> 300ms lookahead).
+        // Sensors decimate thermal sysfs reads to ~300ms; accumulate dt across held ticks
+        // so dT/dt reflects real slope rather than a 3x sawtooth spike every 3rd tick.
         let dt = tel.dt_s.clamp(0.05, 1.0);
-        let d_tc0 = ((tel.therm.c0_max_c - self.prev_t_c0) / dt).clamp(-6.0, 12.0);
-        let d_tc1 = ((tel.therm.c1_max_c - self.prev_t_c1) / dt).clamp(-6.0, 12.0);
-        self.prev_t_c0 = tel.therm.c0_max_c;
-        self.prev_t_c1 = tel.therm.c1_max_c;
+        self.therm_dt_s = (self.therm_dt_s + dt).clamp(0.05, 2.0);
+        let therm_changed = (tel.therm.c0_max_c - self.prev_t_c0).abs() > 1e-4
+            || (tel.therm.c1_max_c - self.prev_t_c1).abs() > 1e-4;
+        if therm_changed || self.therm_dt_s >= 0.28 {
+            self.last_d_tc0 =
+                ((tel.therm.c0_max_c - self.prev_t_c0) / self.therm_dt_s).clamp(-6.0, 12.0);
+            self.last_d_tc1 =
+                ((tel.therm.c1_max_c - self.prev_t_c1) / self.therm_dt_s).clamp(-6.0, 12.0);
+            self.prev_t_c0 = tel.therm.c0_max_c;
+            self.prev_t_c1 = tel.therm.c1_max_c;
+            self.therm_dt_s = 0.0;
+        }
+        let d_tc0 = self.last_d_tc0;
+        let d_tc1 = self.last_d_tc1;
 
         // First-order thermal dynamics rollout over H=3 steps (0.3s) + power-to-heat drive.
         let p_kw = (pred_mw / 1000.0).clamp(0.2, 8.0);
@@ -270,7 +294,7 @@ impl MpcController {
         };
 
         let raw_c1_min = if regime == REGIME_GAME && self.dual_therm < 0.5 {
-            (220.0 + 40.0 * self.dual_lat).clamp(0.0, 320.0)
+            (280.0 + 40.0 * self.dual_lat).clamp(260.0, 360.0)
         } else {
             0.0
         };
@@ -472,9 +496,9 @@ impl MpcController {
                 }
                 CHAOS_MCLASS_BALANCED | CHAOS_MCLASS_COMPUTE => {
                     if self.dual_therm >= 0.40 {
-                        // Predictive smooth thermal derating before hardware hard throttle hits.
-                        let cap = 1024.0 - 110.0 * (self.dual_therm - 0.35);
-                        cap.round().clamp(640.0, 960.0) as u16
+                        // Predictive smooth thermal derating in system-capacity units (0..836).
+                        let cap = 836.0 - 90.0 * (self.dual_therm - 0.35);
+                        cap.round().clamp(520.0, 790.0) as u16
                     } else {
                         0 // uncapped
                     }

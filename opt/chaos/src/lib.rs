@@ -378,6 +378,10 @@ fn cmd_guard(args: &[String]) -> i32 {
         }
 
         if enable_mpc && hub.has_mpc_map() {
+            if Path::new("/data/adb/chaos/rls.reset").exists() {
+                let _ = fs::remove_file("/data/adb/chaos/rls.reset");
+                mpc_ctl.reset_rls_live();
+            }
             if !Path::new(CHAOS_MPC_PAUSE_FILE).exists() {
                 let tel = hub.sample();
                 let lut = mpc_ctl.step(&tel);
@@ -424,6 +428,7 @@ fn cmd_mpc(args: &[String]) -> i32 {
         "reset-rls" => {
             let mut em = EnergyModel::load_or_default();
             em.reset_rls();
+            let _ = fs::write("/data/adb/chaos/rls.reset", "1\n");
             println!("chaos mpc: RLS energy model state reset to SM8750 prior");
             0
         }

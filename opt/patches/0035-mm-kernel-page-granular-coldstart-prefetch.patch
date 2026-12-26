@@ -41,10 +41,9 @@ index 176c85e..f4d64b6 100644
  			   shmem.o util.o mmzone.o vmstat.o backing-dev.o \
 diff --git a/mm/coldstart_prefetch.c b/mm/coldstart_prefetch.c
 new file mode 100644
-index 0000000..a50f681
 --- /dev/null
 +++ b/mm/coldstart_prefetch.c
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,348 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Page-granular cold-start fault recorder and async 64KB ContPTE prefetch engine. */
 +#include <linux/atomic.h>
@@ -112,6 +111,34 @@ index 0000000..a50f681
 +}
 +static DECLARE_DELAYED_WORK(cs_disarm_work, cs_disarm_work_fn);
 +
++static bool cs_try_merge_locked(dev_t dev, unsigned long ino, pgoff_t aligned)
++{
++	u32 i;
++
++	for (i = 0; i < cs_rec_count; i++) {
++		struct cs_extent *e = &cs_extents[i];
++		pgoff_t end = e->start + e->nr_pages;
++
++		if (e->dev != dev || e->ino != ino)
++			continue;
++		if (aligned >= e->start && aligned < end)
++			return true;
++		if (aligned == end && e->nr_pages + CS_CONTPTE_PAGES <= CS_MAX_EXTENT_PAGES) {
++			e->nr_pages += CS_CONTPTE_PAGES;
++			atomic64_inc(&cs_stat_recorded);
++			return true;
++		}
++		if (aligned + CS_CONTPTE_PAGES == e->start &&
++		    e->nr_pages + CS_CONTPTE_PAGES <= CS_MAX_EXTENT_PAGES) {
++			e->start = aligned;
++			e->nr_pages += CS_CONTPTE_PAGES;
++			atomic64_inc(&cs_stat_recorded);
++			return true;
++		}
++	}
++	return false;
++}
++
 +void __coldstart_record_fault(struct file *file, pgoff_t index)
 +{
 +	struct inode *inode;
@@ -121,7 +148,6 @@ index 0000000..a50f681
 +	unsigned long ino;
 +	char tmp[CS_PATH_MAX];
 +	char *pstr = NULL;
-+	u32 i;
 +
 +	if (!file || READ_ONCE(cs_rec_tgid) != current->tgid)
 +		return;
@@ -137,36 +163,8 @@ index 0000000..a50f681
 +	aligned = index & ~(CS_CONTPTE_PAGES - 1);
 +
 +	spin_lock_irqsave(&cs_rec_lock, flags);
-+	if (cs_rec_tgid != current->tgid) {
-+		spin_unlock_irqrestore(&cs_rec_lock, flags);
-+		return;
-+	}
-+	for (i = 0; i < cs_rec_count; i++) {
-+		struct cs_extent *e = &cs_extents[i];
-+		pgoff_t end = e->start + e->nr_pages;
-+
-+		if (e->dev != dev || e->ino != ino)
-+			continue;
-+		if (aligned >= e->start && aligned < end) {
-+			spin_unlock_irqrestore(&cs_rec_lock, flags);
-+			return;
-+		}
-+		if (aligned == end && e->nr_pages + CS_CONTPTE_PAGES <= CS_MAX_EXTENT_PAGES) {
-+			e->nr_pages += CS_CONTPTE_PAGES;
-+			atomic64_inc(&cs_stat_recorded);
-+			spin_unlock_irqrestore(&cs_rec_lock, flags);
-+			return;
-+		}
-+		if (aligned + CS_CONTPTE_PAGES == e->start &&
-+		    e->nr_pages + CS_CONTPTE_PAGES <= CS_MAX_EXTENT_PAGES) {
-+			e->start = aligned;
-+			e->nr_pages += CS_CONTPTE_PAGES;
-+			atomic64_inc(&cs_stat_recorded);
-+			spin_unlock_irqrestore(&cs_rec_lock, flags);
-+			return;
-+		}
-+	}
-+	if (cs_rec_count >= CS_MAX_EXTENTS) {
++	if (cs_rec_tgid != current->tgid || cs_try_merge_locked(dev, ino, aligned) ||
++	    cs_rec_count >= CS_MAX_EXTENTS) {
 +		spin_unlock_irqrestore(&cs_rec_lock, flags);
 +		return;
 +	}
@@ -177,7 +175,9 @@ index 0000000..a50f681
 +		return;
 +
 +	spin_lock_irqsave(&cs_rec_lock, flags);
-+	if (cs_rec_tgid == current->tgid && cs_rec_count < CS_MAX_EXTENTS) {
++	if (cs_rec_tgid == current->tgid &&
++	    !cs_try_merge_locked(dev, ino, aligned) &&
++	    cs_rec_count < CS_MAX_EXTENTS) {
 +		struct cs_extent *e = &cs_extents[cs_rec_count++];
 +
 +		e->dev = dev;
@@ -233,8 +233,15 @@ index 0000000..a50f681
 +		}
 +		chunk = min_t(unsigned long, end - cur, CS_MAX_EXTENT_PAGES);
 +		{
-+			DEFINE_READAHEAD(ractl, filp, &filp->f_ra, mapping, cur);
-+			force_page_cache_ra(&ractl, chunk);
++			struct file_ra_state ra = {
++				.start = cur,
++				.size = chunk,
++				.async_size = 0,
++				.ra_pages = chunk,
++				.order = 4,
++			};
++			DEFINE_READAHEAD(ractl, filp, &ra, mapping, cur);
++			page_cache_ra_order(&ractl, &ra);
 +		}
 +		atomic64_add(chunk, &cs_stat_prefetched);
 +		cur += chunk;
