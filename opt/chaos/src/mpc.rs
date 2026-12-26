@@ -73,6 +73,11 @@ pub struct MpcController {
     rls_c01_min: f64,
     rls_c01_max: f64,
     rls_prev_meas_mw: f64,
+    // Display/suspend sampling hygiene (prevents screen-off & OLED step bias in RLS).
+    prev_screen_on: bool,
+    prev_brightness_norm: f64,
+    bl_settle_ticks: u32,
+    display_seeded: bool,
 }
 
 impl MpcController {
@@ -99,6 +104,10 @@ impl MpcController {
             rls_c01_min: f64::MAX,
             rls_c01_max: 0.0,
             rls_prev_meas_mw: 0.0,
+            prev_screen_on: true,
+            prev_brightness_norm: 0.5,
+            bl_settle_ticks: 0,
+            display_seeded: false,
         }
     }
 
@@ -130,7 +139,29 @@ impl MpcController {
     pub fn step(&mut self, tel: &TickTelemetry) -> ChaosMpcLut {
         self.solve_seq = self.solve_seq.wrapping_add(1);
 
-        // 1. Physical energy prediction + bounded online RLS calibration (battery discharge only).
+        // 0. Suspend-resume & display/backlight transient hygiene.
+        if tel.resumed_from_suspend {
+            self.reset_rls_window();
+            self.therm_seeded = false;
+            self.bl_settle_ticks = 20; // 2.0s settle after S3 suspend wakeup
+        }
+        if !self.display_seeded {
+            self.prev_screen_on = tel.screen_on;
+            self.prev_brightness_norm = tel.brightness_norm;
+            self.display_seeded = true;
+        } else if tel.screen_on != self.prev_screen_on
+            || (tel.brightness_norm - self.prev_brightness_norm).abs() > 0.08
+        {
+            self.reset_rls_window();
+            self.bl_settle_ticks = 20; // 2.0s settle while 1Hz fuel gauge adapts to OLED step
+            self.prev_screen_on = tel.screen_on;
+            self.prev_brightness_norm = tel.brightness_norm;
+        } else if self.bl_settle_ticks > 0 {
+            self.bl_settle_ticks -= 1;
+        }
+
+        // 1. Physical energy prediction + bounded online RLS calibration
+        //    (strictly frozen on USB/charging, screen-off standby, suspend wakeup, or OLED step).
         let phi = self.em.build_features(
             &tel.c0_tis_delta,
             &tel.c1_tis_delta,
@@ -145,7 +176,12 @@ impl MpcController {
             tel.mem_stall_frac,
         );
         let pred_mw = self.em.predict_mw(&phi);
-        if tel.power.discharging && tel.power.meas_power_mw > 150.0 {
+        let rls_allowed = tel.power.discharging
+            && tel.power.meas_power_mw > 150.0
+            && tel.screen_on
+            && !tel.resumed_from_suspend
+            && self.bl_settle_ticks == 0;
+        if rls_allowed {
             let c01 = phi[0] + phi[1];
             for i in 0..crate::energy::RLS_DIM {
                 self.rls_phi_sum[i] += phi[i];
@@ -619,6 +655,9 @@ mod tests {
             c1_avg_util: 80.0,
             ipc: 1.4,
             mem_stall_frac: 0.06,
+            screen_on: true,
+            brightness_norm: 0.45,
+            resumed_from_suspend: false,
             therm: ThermalReading {
                 c0_max_c: 42.0,
                 c1_max_c: 42.0,
@@ -829,5 +868,82 @@ mod tests {
         let mlut = mpc2.step(&mw);
         assert_eq!(mlut.regime_id, REGIME_MEMWALL);
         assert_eq!(mlut.llcc_boost, 2);
+    }
+
+    #[test]
+    fn test_suspend_resume_resets_rls_window_and_thermal_slope() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Accumulate 6 ticks of discharging battery samples before S3 suspend.
+        let mut t = base_tel();
+        t.power.discharging = true;
+        t.power.meas_power_mw = 1800.0;
+        t.therm.c0_max_c = 40.0;
+        t.therm.c1_max_c = 40.0;
+        t.therm_updated = true;
+        for i in 0..6 {
+            t.now_ns = 10_000_000_000 + i * 100_000_000;
+            mpc.step(&t);
+        }
+        assert_eq!(mpc.rls_phi_n, 6);
+
+        // Wake up from S3 suspend with a sudden +15C die jump: must drop partial RLS window and emit 0 slope!
+        t.now_ns += 100_000_000;
+        t.resumed_from_suspend = true;
+        t.therm.c0_max_c = 55.0;
+        t.therm.c1_max_c = 55.0;
+        mpc.step(&t);
+        assert_eq!(mpc.rls_phi_n, 0);
+        assert_eq!(mpc.last_d_tc0, 0.0);
+        assert_eq!(mpc.em.rls_updates, 0);
+    }
+
+    #[test]
+    fn test_screen_off_and_backlight_step_freeze_rls() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // 15 ticks while screen is off (discharging background wakeup) -> RLS must stay 100% frozen!
+        let mut off = base_tel();
+        off.screen_on = false;
+        off.brightness_norm = 0.0;
+        off.power.discharging = true;
+        off.power.meas_power_mw = 320.0;
+        for i in 0..15 {
+            off.now_ns = 10_000_000_000 + i * 100_000_000;
+            mpc.step(&off);
+        }
+        assert_eq!(mpc.em.rls_updates, 0);
+
+        // Screen turns on -> 20-tick (2s) settle guard must skip transient before resuming RLS.
+        let mut on = base_tel();
+        on.screen_on = true;
+        on.brightness_norm = 0.30;
+        on.power.discharging = true;
+        on.power.meas_power_mw = 1500.0;
+        for i in 0..20 {
+            on.now_ns = 20_000_000_000 + i * 100_000_000;
+            mpc.step(&on);
+        }
+        assert_eq!(mpc.em.rls_updates, 0);
+
+        // Steady screen-on ticks after settle -> RLS resumes normally.
+        for i in 20..35 {
+            on.now_ns = 20_000_000_000 + i * 100_000_000;
+            mpc.step(&on);
+        }
+        assert!(mpc.em.rls_updates >= 1);
+        let before_step = mpc.em.rls_updates;
+
+        // Sudden OLED brightness jump (0.30 -> 0.90) -> drops window and freezes for 2s.
+        on.brightness_norm = 0.90;
+        for i in 35..50 {
+            on.now_ns = 20_000_000_000 + i * 100_000_000;
+            mpc.step(&on);
+        }
+        assert_eq!(mpc.em.rls_updates, before_step);
     }
 }

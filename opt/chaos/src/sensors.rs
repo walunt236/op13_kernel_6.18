@@ -21,6 +21,7 @@ struct Timespec {
 }
 
 const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_BOOTTIME: i32 = 7;
 
 extern "C" {
     fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
@@ -35,6 +36,18 @@ pub fn monotonic_ns() -> u64 {
             .saturating_add(ts.tv_nsec.max(0) as u64)
     } else {
         0
+    }
+}
+
+/// CLOCK_BOOTTIME nanoseconds (advances during S3 suspend) for suspend-gap detection.
+pub fn boottime_ns() -> u64 {
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec.max(0) as u64)
+    } else {
+        monotonic_ns()
     }
 }
 
@@ -141,6 +154,9 @@ pub struct TickTelemetry {
     pub d_dvfs_set: u64,
     pub d_mpc_hit: u64,
     pub d_mpc_fb: u64,
+    pub screen_on: bool,
+    pub brightness_norm: f64,
+    pub resumed_from_suspend: bool,
     pub therm_updated: bool,
     pub therm: ThermalReading,
     pub power: PowerReading,
@@ -334,6 +350,64 @@ pub fn read_battery_power(cell_mult: f64) -> PowerReading {
     }
 }
 
+struct BacklightSource {
+    brightness_path: Option<String>,
+    max_brightness: f64,
+}
+
+impl BacklightSource {
+    fn discover() -> Self {
+        let preferred = Path::new("/sys/class/backlight/panel0-backlight");
+        if preferred.join("brightness").exists() {
+            let max_b = fs::read_to_string(preferred.join("max_brightness"))
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|&v| v > 0.0)
+                .unwrap_or(4094.0);
+            return Self {
+                brightness_path: Some(preferred.join("brightness").to_string_lossy().into_owned()),
+                max_brightness: max_b,
+            };
+        }
+        if let Ok(entries) = fs::read_dir("/sys/class/backlight") {
+            for e in entries.flatten() {
+                let bp = e.path().join("brightness");
+                if bp.exists() {
+                    let max_b = fs::read_to_string(e.path().join("max_brightness"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .filter(|&v| v > 0.0)
+                        .unwrap_or(4095.0);
+                    return Self {
+                        brightness_path: Some(bp.to_string_lossy().into_owned()),
+                        max_brightness: max_b,
+                    };
+                }
+            }
+        }
+        Self {
+            brightness_path: None,
+            max_brightness: 4095.0,
+        }
+    }
+
+    /// Returns `(screen_on, brightness_norm 0..1)`. Defaults to `(true, 0.5)` if sysfs unavailable.
+    fn read(&self) -> (bool, f64) {
+        let Some(ref path) = self.brightness_path else {
+            return (true, 0.5);
+        };
+        let Ok(txt) = fs::read_to_string(path) else {
+            return (true, 0.5);
+        };
+        let Ok(v) = txt.trim().parse::<f64>() else {
+            return (true, 0.5);
+        };
+        let on = v > 0.0;
+        let norm = (v / self.max_brightness).clamp(0.0, 1.0);
+        (on, norm)
+    }
+}
+
 /// Persistent low-overhead telemetry hub owned by `chaos guard`.
 pub struct SensorHub {
     fd_stats: i32,
@@ -344,7 +418,9 @@ pub struct SensorHub {
     fd_lut: i32,
     cell_mult: f64,
     thermal: ThermalPaths,
+    backlight: BacklightSource,
     prev_ns: u64,
+    prev_boot_ns: u64,
     prev_c0_tis: Vec<(u32, u64)>,
     prev_c1_tis: Vec<(u32, u64)>,
     prev_proc_stat: [(u64, u64); CHAOS_NR_CPUS],
@@ -352,6 +428,8 @@ pub struct SensorHub {
     prev_vsync_pulses: u64,
     prev_vsync_rescues: u64,
     cached_therm: ThermalReading,
+    cached_screen_on: bool,
+    cached_brightness_norm: f64,
     sample_seq: u64,
     initialized: bool,
 }
@@ -372,7 +450,9 @@ impl SensorHub {
             fd_lut: bpf_open_pinned(CHAOS_PIN_MPC_LUT),
             cell_mult,
             thermal: ThermalPaths::discover(),
+            backlight: BacklightSource::discover(),
             prev_ns: 0,
+            prev_boot_ns: 0,
             prev_c0_tis: Vec::new(),
             prev_c1_tis: Vec::new(),
             prev_proc_stat: [(0, 0); CHAOS_NR_CPUS],
@@ -380,9 +460,15 @@ impl SensorHub {
             prev_vsync_pulses: 0,
             prev_vsync_rescues: 0,
             cached_therm: ThermalReading::default(),
+            cached_screen_on: true,
+            cached_brightness_norm: 0.5,
             sample_seq: 0,
             initialized: false,
         }
+    }
+
+    pub fn last_screen_on(&self) -> bool {
+        self.cached_screen_on
     }
 
     /// Clear delta baselines (used when resuming from MPC pause so stale windows don't spike duals).
@@ -410,21 +496,31 @@ impl SensorHub {
 
     pub fn sample(&mut self) -> TickTelemetry {
         let now_ns = monotonic_ns();
+        let boot_ns = boottime_ns();
         let dt_ns = if self.initialized && now_ns > self.prev_ns {
             now_ns - self.prev_ns
         } else {
             100_000_000
         };
+        let boot_dt_ns = if self.initialized && boot_ns > self.prev_boot_ns {
+            boot_ns - self.prev_boot_ns
+        } else {
+            dt_ns
+        };
+        // Detect S3 suspend gap: CLOCK_BOOTTIME advances during suspend while CLOCK_MONOTONIC pauses.
+        let resumed_from_suspend =
+            self.initialized && boot_dt_ns > dt_ns.saturating_add(1_500_000_000);
+        let valid_delta = self.initialized && !resumed_from_suspend;
         let dt_s = (dt_ns as f64 * 1e-9).clamp(0.02, 5.0);
 
         let cur_c0_tis = read_time_in_state(0);
         let cur_c1_tis = read_time_in_state(6);
-        let c0_tis_delta = if self.initialized {
+        let c0_tis_delta = if valid_delta {
             diff_time_in_state(&self.prev_c0_tis, &cur_c0_tis)
         } else {
             Vec::new()
         };
-        let c1_tis_delta = if self.initialized {
+        let c1_tis_delta = if valid_delta {
             diff_time_in_state(&self.prev_c1_tis, &cur_c1_tis)
         } else {
             Vec::new()
@@ -440,7 +536,7 @@ impl SensorHub {
         let mut ipc_w = 0.0f64;
 
         for cpu in 0..CHAOS_NR_CPUS {
-            if self.initialized {
+            if valid_delta {
                 let db = cur_proc_stat[cpu].0.saturating_sub(self.prev_proc_stat[cpu].0);
                 let dt = cur_proc_stat[cpu].1.saturating_sub(self.prev_proc_stat[cpu].1);
                 if dt > 0 {
@@ -525,12 +621,12 @@ impl SensorHub {
                 );
             }
         }
-        let d_vsync_pulses = if self.initialized {
+        let d_vsync_pulses = if valid_delta {
             vs.pulses.saturating_sub(self.prev_vsync_pulses)
         } else {
             0
         };
-        let d_vsync_rescues = if self.initialized {
+        let d_vsync_rescues = if valid_delta {
             vs.rescues.saturating_sub(self.prev_vsync_rescues)
         } else {
             0
@@ -549,7 +645,7 @@ impl SensorHub {
             }
         }
         let ds = |idx: usize| -> u64 {
-            if self.initialized {
+            if valid_delta {
                 cur_stats[idx].saturating_sub(self.prev_stats[idx])
             } else {
                 0
@@ -568,15 +664,32 @@ impl SensorHub {
         let d_mpc_fb = ds(STAT_MPC_FALLBACK);
         self.prev_stats = cur_stats;
 
-        // Decimate sysfs thermal zone reads to 300ms (silicon thermal time constant > 500ms).
-        let therm_updated = !self.initialized || self.sample_seq % 3 == 0;
+        // Decimate sysfs thermal zone reads to 300ms (always refresh after suspend resume).
+        let therm_updated = !self.initialized || resumed_from_suspend || self.sample_seq % 3 == 0;
         if therm_updated {
             self.cached_therm = self.thermal.read();
         }
+        // Read backlight every tick while screen-off (instant wakeup detection), every 300ms when on.
+        if !self.initialized || resumed_from_suspend || !self.cached_screen_on || self.sample_seq % 3 == 0 {
+            let (on, norm) = self.backlight.read();
+            self.cached_screen_on = on;
+            self.cached_brightness_norm = norm;
+        }
         let therm = self.cached_therm.clone();
-        let power = read_battery_power(self.cell_mult);
+        let screen_on = self.cached_screen_on;
+        let brightness_norm = self.cached_brightness_norm;
+        let power = if screen_on {
+            read_battery_power(self.cell_mult)
+        } else {
+            PowerReading {
+                discharging: false,
+                meas_power_mw: 0.0,
+                cell_mult: self.cell_mult,
+            }
+        };
 
         self.prev_ns = now_ns;
+        self.prev_boot_ns = boot_ns;
         self.sample_seq = self.sample_seq.wrapping_add(1);
         self.initialized = true;
 
@@ -613,6 +726,9 @@ impl SensorHub {
             d_dvfs_set,
             d_mpc_hit,
             d_mpc_fb,
+            screen_on,
+            brightness_norm,
+            resumed_from_suspend,
             therm_updated,
             therm,
             power,

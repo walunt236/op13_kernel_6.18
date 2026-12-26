@@ -400,7 +400,8 @@ fn cmd_guard(args: &[String]) -> i32 {
                 fast_cycles -= 1;
             }
             tick_idx = tick_idx.wrapping_add(1);
-            thread::sleep(Duration::from_millis(100));
+            let sleep_ms = if hub.last_screen_on() { 100 } else { 300 };
+            thread::sleep(Duration::from_millis(sleep_ms));
         } else if fast_cycles > 0 {
             fast_cycles -= 1;
             tick_idx = tick_idx.wrapping_add(1);
