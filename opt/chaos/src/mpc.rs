@@ -340,7 +340,40 @@ impl MpcController {
 
         let demote_off = (180.0 + 25.0 * self.dual_therm - 20.0 * self.dual_lat).clamp(140.0, 230.0);
 
-        // Smooth slew-rate damping (w_S penalty) against previous LUT to eliminate oscillation.
+        // 8. Joint CPU + GPU (M7) + LLCC_CPUSS SCID 32 (M6) controls inside exact 128B LUT.
+        let raw_gpu_hr = if regime == REGIME_GAME {
+            (122.0 + 8.0 * self.dual_lat - 6.0 * self.dual_therm).clamp(105.0, 140.0)
+        } else if regime == REGIME_IDLE || regime == REGIME_THERMAL {
+            106.0
+        } else {
+            (115.0 + 6.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(105.0, 130.0)
+        };
+        let raw_gpu_min: f64 = if regime == REGIME_GAME && self.dual_therm < 0.45 {
+            if self.dual_lat > 0.35 { 520.0 } else { 420.0 }
+        } else {
+            0.0
+        };
+        let raw_gpu_max = if self.dual_therm >= 0.45 || tel.therm.gpu_c >= 76.0 {
+            let therm_drive = self.dual_therm.max((tel.therm.gpu_c - 72.0).max(0.0) * 0.25);
+            (1100.0 - 180.0 * (therm_drive - 0.35).max(0.0)).clamp(420.0, 950.0)
+        } else {
+            0.0
+        };
+        let raw_llcc: u16 = if regime == REGIME_MEMWALL
+            || tel.mem_stall_frac >= 0.25
+            || (regime == REGIME_GAME && self.dual_lat > 0.25)
+        {
+            2
+        } else if regime == REGIME_GAME
+            || ((regime == REGIME_MIXED || regime == REGIME_COMPUTE)
+                && (tel.c0_busy_cores + tel.c1_busy_cores) >= 1.5)
+        {
+            1
+        } else {
+            0
+        };
+
+        // Smooth slew-rate damping (w_S control effort regularizer) against previous LUT to eliminate oscillation.
         let mut lut = ChaosMpcLut {
             lease_expire_ns: tel.now_ns.saturating_add(MPC_LEASE_NS),
             seq: self.solve_seq,
@@ -363,11 +396,18 @@ impl MpcController {
             meas_power_mw: self.last_meas_mw.round().clamp(0.0, u32::MAX as f64) as u32,
             dual_lat_x1000: (self.dual_lat * 1000.0).round() as u32,
             dual_therm_x1000: (self.dual_therm * 1000.0).round() as u32,
-            reserved: [0; 4],
+            gpu_min_mhz: raw_gpu_min.round() as u16,
+            gpu_max_mhz: raw_gpu_max.round() as u16,
+            gpu_headroom_pct: raw_gpu_hr.round() as u16,
+            llcc_boost: raw_llcc,
+            reserved: [0; 3],
         };
 
         if self.solve_seq > 1 {
             lut = smooth_lut(&self.prev_lut, &lut);
+        }
+        if lut.gpu_max_mhz > 0 && lut.gpu_min_mhz > lut.gpu_max_mhz {
+            lut.gpu_min_mhz = lut.gpu_max_mhz;
         }
         self.prev_lut = lut;
         lut
@@ -556,6 +596,9 @@ fn smooth_lut(prev: &ChaosMpcLut, next: &ChaosMpcLut) -> ChaosMpcLut {
     out.c0_t0_floor = blend(prev.c0_t0_floor, next.c0_t0_floor, 40);
     out.dvfs_deadband = blend(prev.dvfs_deadband, next.dvfs_deadband, 6);
     out.pack_util_thresh = blend(prev.pack_util_thresh, next.pack_util_thresh, 20);
+    out.gpu_min_mhz = blend(prev.gpu_min_mhz, next.gpu_min_mhz, 60);
+    out.gpu_max_mhz = blend(prev.gpu_max_mhz, next.gpu_max_mhz, 70);
+    out.gpu_headroom_pct = blend(prev.gpu_headroom_pct, next.gpu_headroom_pct, 4);
     out
 }
 
@@ -744,5 +787,47 @@ mod tests {
             "expected 1.0 C/s slope across jittered held ticks, got {}",
             mpc.last_d_tc0
         );
+    }
+
+    #[test]
+    fn test_mpc_m6_m7_joint_gpu_and_llcc_controls() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Cool gaming tick -> GPU min floor + higher headroom + LLCC boost, uncapped GPU max.
+        let mut game = base_tel();
+        game.gpu_busy_pct = 75;
+        game.gpu_freq_mhz = 700;
+        let glut = mpc.step(&game);
+        assert_eq!(glut.regime_id, REGIME_GAME);
+        assert!(glut.gpu_min_mhz >= 420);
+        assert_eq!(glut.gpu_max_mhz, 0);
+        assert!(glut.gpu_headroom_pct >= 120);
+        assert!(glut.llcc_boost >= 1);
+
+        // Hot GPU tick -> predictive thermal cap activates cleanly.
+        let mut hot_gpu = game.clone();
+        hot_gpu.therm.gpu_c = 82.0;
+        hot_gpu.therm.c0_max_c = 80.0;
+        hot_gpu.therm.c1_max_c = 82.0;
+        hot_gpu.therm.skin_c = 44.0;
+        let mut tlut = glut;
+        for i in 1..=12 {
+            hot_gpu.now_ns += 100_000_000 * i;
+            tlut = mpc.step(&hot_gpu);
+        }
+        assert!(tlut.gpu_max_mhz >= 420 && tlut.gpu_max_mhz <= 950);
+
+        // Memwall tick -> aggressive LLCC SCID 32 boost level 2.
+        let mut em2 = EnergyModel::load_or_default();
+        em2.reset_rls();
+        let mut mpc2 = MpcController::new(em2);
+        let mut mw = base_tel();
+        mw.mem_stall_frac = 0.36;
+        mw.ipc = 0.90;
+        let mlut = mpc2.step(&mw);
+        assert_eq!(mlut.regime_id, REGIME_MEMWALL);
+        assert_eq!(mlut.llcc_boost, 2);
     }
 }

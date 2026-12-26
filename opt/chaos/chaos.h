@@ -29,6 +29,7 @@
 #define CHAOS_PIN_PMU_CYC	"/sys/fs/bpf/chaos/pmu_cyc"
 #define CHAOS_PIN_PMU_INST	"/sys/fs/bpf/chaos/pmu_inst"
 #define CHAOS_PIN_PMU_STALL	"/sys/fs/bpf/chaos/pmu_stall"
+#define CHAOS_PIN_PMU_L2R	"/sys/fs/bpf/chaos/pmu_l2r"
 #define CHAOS_PIN_TP_PMU	"/sys/fs/bpf/chaos/tp_pmu_sw"
 #define CHAOS_PIN_BINDER	"/sys/fs/bpf/chaos/binder"
 #define CHAOS_PIN_TP_BTRANS	"/sys/fs/bpf/chaos/tp_b_trans"
@@ -170,6 +171,8 @@ enum chaos_stat_idx {
 	STAT_LOCK_FUTEX_HANDOFF,
 	STAT_MPC_LUT_HIT,
 	STAT_MPC_FALLBACK,
+	STAT_L2_BULLY_ISOL,
+	STAT_BINDER_HANDOFF,
 	STAT_NR,
 };
 
@@ -193,7 +196,11 @@ struct chaos_mpc_lut {
 	__u32 meas_power_mw;		/* live 2S battery power (mW, 0 if USB/charging) */
 	__u32 dual_lat_x1000;		/* Lagrangian deadline dual * 1000 */
 	__u32 dual_therm_x1000;		/* Lagrangian thermal dual * 1000 */
-	__u64 reserved[4];		/* reserved to exact 128B */
+	__u16 gpu_min_mhz;		/* M7: MPC Adreno 830 min floor (MHz, 0=auto) */
+	__u16 gpu_max_mhz;		/* M7: MPC Adreno 830 thermal cap (MHz, 0=uncapped) */
+	__u16 gpu_headroom_pct;		/* M7: MPC GPU headroom % (100..145, 0=default) */
+	__u16 llcc_boost;		/* M6: LLCC_CPUSS SCID 32 boost level (0..2) */
+	__u64 reserved[3];		/* reserved to exact 128B */
 };
 
 /* 32B per-CPU live telemetry snapshot exported by kernel fast path (4ms throttled). */
@@ -235,6 +242,9 @@ struct chaos_pmu_state {
 	__u32 last_mem_pct;
 	__u32 avg_ipc_x100;
 	__u32 avg_mem_pct;
+	__u64 l2_bully_hits;
+	__u32 last_l2_mpki;
+	__u32 avg_l2_mpki;
 };
 
 struct chaos_binder_state {

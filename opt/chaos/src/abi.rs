@@ -51,6 +51,7 @@ pub const ALL_PIN_FILES: &[&str] = &[
     "/sys/fs/bpf/chaos/pmu_cyc",
     "/sys/fs/bpf/chaos/pmu_inst",
     "/sys/fs/bpf/chaos/pmu_stall",
+    "/sys/fs/bpf/chaos/pmu_l2r",
     CHAOS_PIN_BINDER,
     "/sys/fs/bpf/chaos/tp_b_trans",
     "/sys/fs/bpf/chaos/tp_b_sel",
@@ -73,7 +74,7 @@ pub const PROFILE_POWERSAVE: u32 = 2;
 pub const PROFILE_CUSTOM: u32 = 3;
 pub const PROFILE_AUTO: u32 = 4;
 
-pub const STAT_NR: usize = 54;
+pub const STAT_NR: usize = 56;
 pub const STAT_TIER0: usize = 2;
 pub const STAT_TIER1: usize = 3;
 pub const STAT_TIER2: usize = 4;
@@ -91,6 +92,8 @@ pub const STAT_LAT_GE8M: usize = 34;
 pub const STAT_PMU_MEMWALL_SAVE: usize = 44;
 pub const STAT_MPC_LUT_HIT: usize = 52;
 pub const STAT_MPC_FALLBACK: usize = 53;
+pub const STAT_L2_BULLY_ISOL: usize = 54;
+pub const STAT_BINDER_HANDOFF: usize = 55;
 
 pub const STAT_NAMES: [&str; STAT_NR] = [
     "local_fast",
@@ -147,6 +150,8 @@ pub const STAT_NAMES: [&str; STAT_NR] = [
     "lock_futex_handoff",
     "mpc_lut_hit",
     "mpc_fallback",
+    "l2_bully_isol",
+    "binder_handoff",
 ];
 
 #[repr(C)]
@@ -213,6 +218,9 @@ pub struct ChaosPmuState {
     pub last_mem_pct: u32,
     pub avg_ipc_x100: u32,
     pub avg_mem_pct: u32,
+    pub l2_bully_hits: u64,
+    pub last_l2_mpki: u32,
+    pub avg_l2_mpki: u32,
 }
 
 #[repr(C)]
@@ -262,7 +270,11 @@ pub struct ChaosMpcLut {
     pub meas_power_mw: u32,
     pub dual_lat_x1000: u32,
     pub dual_therm_x1000: u32,
-    pub reserved: [u64; 4],
+    pub gpu_min_mhz: u16,
+    pub gpu_max_mhz: u16,
+    pub gpu_headroom_pct: u16,
+    pub llcc_boost: u16,
+    pub reserved: [u64; 3],
 }
 
 #[repr(C)]
@@ -307,14 +319,14 @@ pub struct ChaosTopo {
 }
 
 const _: () = assert!(size_of::<ChaosCfg>() == 108);
-const _: () = assert!(size_of::<ChaosPmuState>() == 40);
+const _: () = assert!(size_of::<ChaosPmuState>() == 56);
 const _: () = assert!(size_of::<ChaosBinderState>() == 40);
 const _: () = assert!(size_of::<ChaosVsyncState>() == 40);
 const _: () = assert!(size_of::<ChaosLockState>() == 40);
 const _: () = assert!(size_of::<ChaosMpcLut>() == 128);
 const _: () = assert!(size_of::<ChaosCpuSnap>() == 32);
 const _: () = assert!(size_of::<ChaosGpuState>() == 64);
-const _: () = assert!(size_of::<ChaosStats>() == 432);
+const _: () = assert!(size_of::<ChaosStats>() == 448);
 const _: () = assert!(size_of::<ChaosTopo>() == 40);
 
 pub const PRESET_AUTO: ChaosCfg = ChaosCfg {
@@ -572,7 +584,7 @@ extern "C" {
     pub fn chaos_ffi_pin_core_maps(skel: *mut c_void);
     pub fn chaos_ffi_attach_gpu(skel: *mut c_void, links: *mut *mut c_void, pin: bool) -> i32;
     pub fn chaos_ffi_attach_binder(skel: *mut c_void, links: *mut *mut c_void, pin: bool) -> i32;
-    pub fn chaos_ffi_update_pmu_cpu(skel: *mut c_void, cpu: u32, fd_c: i32, fd_i: i32, fd_s: i32) -> i32;
+    pub fn chaos_ffi_update_pmu_cpu(skel: *mut c_void, cpu: u32, fd_c: i32, fd_i: i32, fd_s: i32, fd_l2: i32) -> i32;
     pub fn chaos_ffi_attach_pmu(skel: *mut c_void, pin: bool) -> *mut c_void;
     pub fn chaos_ffi_attach_vsync(skel: *mut c_void, pin: bool) -> *mut c_void;
     pub fn chaos_ffi_attach_lock(skel: *mut c_void, links: *mut *mut c_void, pin: bool) -> i32;
@@ -586,6 +598,8 @@ extern "C" {
     );
     pub fn chaos_ffi_obj_get(path: *const u8) -> i32;
     pub fn chaos_ffi_map_lookup(fd: i32, key: *const c_void, val: *mut c_void) -> i32;
+    pub fn chaos_ffi_map_lookup_compat(fd: i32, key: *const c_void, val: *mut c_void, val_sz: u32) -> i32;
+    pub fn chaos_ffi_stats_sum_compat(fd: i32, sums: *mut u64, nr_stats: u32) -> i32;
     pub fn chaos_ffi_map_update(fd: i32, key: *const c_void, val: *const c_void) -> i32;
     pub fn chaos_ffi_num_possible_cpus() -> i32;
 }
@@ -609,7 +623,7 @@ pub unsafe fn chaos_ffi_attach_gpu(_: *mut c_void, _: *mut *mut c_void, _: bool)
 #[cfg(test)]
 pub unsafe fn chaos_ffi_attach_binder(_: *mut c_void, _: *mut *mut c_void, _: bool) -> i32 { 0 }
 #[cfg(test)]
-pub unsafe fn chaos_ffi_update_pmu_cpu(_: *mut c_void, _: u32, _: i32, _: i32, _: i32) -> i32 { -1 }
+pub unsafe fn chaos_ffi_update_pmu_cpu(_: *mut c_void, _: u32, _: i32, _: i32, _: i32, _: i32) -> i32 { -1 }
 #[cfg(test)]
 pub unsafe fn chaos_ffi_attach_pmu(_: *mut c_void, _: bool) -> *mut c_void { std::ptr::null_mut() }
 #[cfg(test)]
@@ -622,6 +636,10 @@ pub unsafe fn chaos_ffi_read_states(_: *mut c_void, _: *mut ChaosGpuState, _: *m
 pub unsafe fn chaos_ffi_obj_get(_: *const u8) -> i32 { -1 }
 #[cfg(test)]
 pub unsafe fn chaos_ffi_map_lookup(_: i32, _: *const c_void, _: *mut c_void) -> i32 { -1 }
+#[cfg(test)]
+pub unsafe fn chaos_ffi_map_lookup_compat(_: i32, _: *const c_void, _: *mut c_void, _: u32) -> i32 { -1 }
+#[cfg(test)]
+pub unsafe fn chaos_ffi_stats_sum_compat(_: i32, _: *mut u64, _: u32) -> i32 { -1 }
 #[cfg(test)]
 pub unsafe fn chaos_ffi_map_update(_: i32, _: *const c_void, _: *const c_void) -> i32 { -1 }
 #[cfg(test)]

@@ -1,0 +1,250 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] sched_ext/locking: Proxy-Lite direct CPU handoff to lock owner
+
+When a chaos Tier-0 interactive thread blocks on a contended kernel mutex or
+writer-owned rwsem, record the lock owner's PID in a per-CPU handoff hint
+right before schedule_preempt_disabled(). Inside sched_ext balance_one()
+(IRQs disabled, rq locked, local DSQ empty, prev blocking), immediately pull
+the runnable owner from its fast user DSQ onto the donated CPU without waiting
+for BPF dispatch rounds or cross-CPU IPIs.
+
+Zero task_struct ABI change, RCU-sched safe (no rcu_read_unlock inside rq lock),
+and strictly gated by CHAOS_SOC_EN_HANDOFF.
+
+diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
+--- a/include/linux/chaos_soc.h
++++ b/include/linux/chaos_soc.h
+@@ -66,6 +66,7 @@
+ bool chaos_soc_task_is_t0(const struct task_struct *p);
+ bool chaos_soc_tdma_yield(enum chaos_tdma_kind kind);
+ bool chaos_soc_iopoll_allowed(const struct task_struct *p);
++void scx_set_lock_handoff(struct task_struct *owner);
+ static inline void chaos_soc_iopoll_record(unsigned int spins)
+ {
+ 	atomic64_inc(&chaos_soc_ctrl.iopoll_hits);
+@@ -85,6 +86,7 @@
+ {
+ 	return false;
+ }
++static inline void scx_set_lock_handoff(struct task_struct *owner) {}
+ static inline void chaos_soc_iopoll_record(unsigned int spins) {}
+ #endif
+ 
+diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
+--- a/kernel/locking/mutex.c
++++ b/kernel/locking/mutex.c
+@@ -29,6 +29,7 @@
+ #include <linux/debug_locks.h>
+ #include <linux/osq_lock.h>
+ #include <linux/hung_task.h>
++#include <linux/chaos_soc.h>
+ 
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/lock.h>
+@@ -699,6 +700,10 @@
+ 
+ 		raw_spin_unlock_irqrestore_wake(&lock->wait_lock, flags, &wake_q);
+ 
++		rcu_read_lock();
++		scx_set_lock_handoff(__mutex_owner(lock));
++		rcu_read_unlock();
++
+ 		schedule_preempt_disabled();
+ 
+ 		first = __mutex_waiter_is_first(lock, &waiter);
+diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
+--- a/kernel/locking/rwsem.c
++++ b/kernel/locking/rwsem.c
+@@ -27,6 +27,7 @@
+ #include <linux/rwsem.h>
+ #include <linux/atomic.h>
+ #include <linux/hung_task.h>
++#include <linux/chaos_soc.h>
+ #include <trace/events/lock.h>
+ 
+ #ifndef CONFIG_PREEMPT_RT
+@@ -1235,6 +1236,16 @@
+ 			raw_spin_unlock_irq(&current->blocked_lock);
+ 			blocked_on_set = true;
+ 		}
++		if (blocked_on_set) {
++			unsigned long __oflags;
++			struct task_struct *__owner;
++
++			rcu_read_lock();
++			__owner = rwsem_owner_flags(sem, &__oflags);
++			if (__owner && !(__oflags & RWSEM_READER_OWNED))
++				scx_set_lock_handoff(__owner);
++			rcu_read_unlock();
++		}
+ 		schedule_preempt_disabled();
+ 		lockevent_inc(rwsem_sleep_reader);
+ 		set_current_state(state);
+@@ -1357,6 +1368,16 @@
+ 			blocked_on_set = true;
+ 			raw_spin_unlock_irq(&current->blocked_lock);
+ 		}
++		if (blocked_on_set) {
++			unsigned long __oflags;
++			struct task_struct *__owner;
++
++			rcu_read_lock();
++			__owner = rwsem_owner_flags(sem, &__oflags);
++			if (__owner && !(__oflags & RWSEM_READER_OWNED))
++				scx_set_lock_handoff(__owner);
++			rcu_read_unlock();
++		}
+ 		schedule_preempt_disabled();
+ 		lockevent_inc(rwsem_sleep_writer);
+ 		set_current_state(state);
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -57,6 +57,7 @@
+ #include <linux/chaos_soc.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/pid_namespace.h>
+ 
+ struct chaos_soc_ctrl chaos_soc_ctrl = {
+ 	.enable_mask = CHAOS_SOC_EN_ALL,
+@@ -184,6 +185,30 @@
+ }
+ EXPORT_SYMBOL_GPL(chaos_soc_iopoll_allowed);
+ 
++struct scx_handoff_hint {
++	pid_t pid;
++	u64 ts_ns;
++};
++
++static DEFINE_PER_CPU(struct scx_handoff_hint, scx_handoff_hints);
++
++void scx_set_lock_handoff(struct task_struct *owner)
++{
++	pid_t pid;
++
++	if (!static_branch_unlikely(&__scx_enabled) || !owner || owner == current)
++		return;
++	if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_HANDOFF))
++		return;
++	if (!chaos_soc_task_is_t0(current))
++		return;
++	pid = READ_ONCE(owner->pid);
++	if (pid <= 0)
++		return;
++	this_cpu_write(scx_handoff_hints.pid, pid);
++	this_cpu_write(scx_handoff_hints.ts_ns, ktime_get_ns());
++}
++
+ static int chaos_soc_proc_show(struct seq_file *m, void *v)
+ {
+ 	u64 now = ktime_get_ns();
+@@ -2383,6 +2408,94 @@
+ 	rq->scx.flags &= ~SCX_RQ_BAL_CB_PENDING;
+ }
+ 
++/*
++ * Proxy-Lite direct CPU handoff: when a T0 waiter sleeps on a mutex/rwsem,
++ * donate this CPU directly to the runnable lock holder if it is queued in a
++ * fast user DSQ. Runs with rq->__lock held and IRQs disabled (RCU-sched safe).
++ */
++static bool scx_try_direct_handoff(struct scx_sched *sch, struct rq *rq,
++				   struct task_struct *prev)
++{
++	pid_t pid = this_cpu_read(scx_handoff_hints.pid);
++	u64 ts, now;
++	struct pid *p_pid;
++	struct hlist_node *first;
++	struct task_struct *p;
++	struct scx_dispatch_q *p_dsq, *dsq = NULL;
++	bool handed = false, disallow = false;
++	int i;
++
++	if (likely(!pid))
++		return false;
++	this_cpu_write(scx_handoff_hints.pid, 0);
++
++	if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_HANDOFF))
++		return false;
++	ts = this_cpu_read(scx_handoff_hints.ts_ns);
++	now = ktime_get_ns();
++	if (!ts || now < ts || (now - ts) > 250000ULL)
++		return false;
++
++	/* SAFETY: IRQs/preemption disabled -> consolidated RCU-sched protects pid & task. */
++	p_pid = find_pid_ns(pid, &init_pid_ns);
++	if (!p_pid)
++		return false;
++	first = rcu_dereference_sched(hlist_first_rcu(&p_pid->tasks[PIDTYPE_PID]));
++	if (!first)
++		return false;
++	p = hlist_entry(first, struct task_struct, pid_links[PIDTYPE_PID]);
++	if (!p || p == prev || p->sched_class != &ext_sched_class ||
++	    READ_ONCE(p->__state) != TASK_RUNNING)
++		return false;
++
++	p_dsq = READ_ONCE(p->scx.dsq);
++	if (!p_dsq)
++		return false;
++	for (i = 0; i < SCX_FAST_DSQ_MAX; i++) {
++		struct scx_dispatch_q *cand = rcu_dereference_sched(sch->fast_dsqs[i]);
++
++		if (cand == p_dsq) {
++			dsq = cand;
++			break;
++		}
++	}
++	if (!dsq)
++		return false;
++
++	raw_spin_lock(&dsq->lock);
++	if (dsq->id != SCX_DSQ_INVALID &&
++	    p->scx.dsq == dsq &&
++	    p->scx.holding_cpu < 0 &&
++	    p->sched_class == &ext_sched_class &&
++	    (p->scx.flags & SCX_TASK_QUEUED) &&
++	    READ_ONCE(p->__state) == TASK_RUNNING &&
++	    !list_empty(&p->scx.dsq_list.node)) {
++		struct rq *task_rq = task_rq(p);
++
++		trace_android_vh_scx_task_can_run_on(&disallow, p, rq);
++		if (!disallow) {
++			if (rq == task_rq) {
++				task_unlink_from_dsq(p, dsq);
++				move_local_task_to_local_dsq(p, 0, dsq, rq);
++				raw_spin_unlock(&dsq->lock);
++				handed = true;
++			} else if (task_can_run_on_remote_rq(sch, p, rq, false)) {
++				handed = consume_remote_task(rq, p, dsq, task_rq);
++			} else {
++				raw_spin_unlock(&dsq->lock);
++			}
++		} else {
++			raw_spin_unlock(&dsq->lock);
++		}
++	} else {
++		raw_spin_unlock(&dsq->lock);
++	}
++
++	if (handed)
++		atomic64_inc(&chaos_soc_ctrl.handoff_hits);
++	return handed;
++}
++
+ static int balance_one(struct rq *rq, struct task_struct *prev)
+ {
+ 	struct scx_sched *sch = scx_root;
+@@ -2454,6 +2563,13 @@
+ 	    scx_rq_bypassing(rq) || !(rq->scx.flags & SCX_RQ_ONLINE) || !allowed)
+ 		goto no_tasks;
+ 
++	if (!prev_on_rq && scx_try_direct_handoff(sch, rq, prev))
++		goto has_tasks;
++	if (rq->scx.local_dsq.nr)
++		goto has_tasks;
++	if (unlikely(scx_rq_bypassing(rq) || !(rq->scx.flags & SCX_RQ_ONLINE)))
++		goto no_tasks;
++
+ 	dspc->rq = rq;
+ 
+ 	/*

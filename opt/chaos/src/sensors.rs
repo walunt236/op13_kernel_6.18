@@ -2,15 +2,16 @@
 
 use std::ffi::{c_void, CString};
 use std::fs;
+use std::mem::size_of;
 use std::path::Path;
 
 use crate::abi::{
-    chaos_ffi_map_lookup, chaos_ffi_map_update, chaos_ffi_num_possible_cpus, chaos_ffi_obj_get,
-    close, ChaosCpuSnap, ChaosGpuState, ChaosMpcLut, ChaosPmuState, ChaosStats, ChaosVsyncState,
-    CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP, CHAOS_PIN_GPU, CHAOS_PIN_MPC_LUT, CHAOS_PIN_PMU,
-    CHAOS_PIN_STATS, CHAOS_PIN_VSYNC, STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M,
-    STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M,
-    STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NR, STAT_TIER0,
+    chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat, chaos_ffi_map_update,
+    chaos_ffi_obj_get, chaos_ffi_stats_sum_compat, close, ChaosCpuSnap, ChaosGpuState,
+    ChaosMpcLut, ChaosPmuState, ChaosVsyncState, CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP,
+    CHAOS_PIN_GPU, CHAOS_PIN_MPC_LUT, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC,
+    STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
+    STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NR, STAT_TIER0,
 };
 
 #[repr(C)]
@@ -84,28 +85,10 @@ pub fn read_stats_totals_pinned() -> Option<[u64; STAT_NR]> {
     if fd < 0 {
         return None;
     }
-    let ncpus = match unsafe { chaos_ffi_num_possible_cpus() } {
-        n if n > 0 && n <= 64 => n as usize,
-        _ => CHAOS_NR_CPUS,
-    };
-    let zero = 0u32;
-    let mut percpu = vec![ChaosStats::default(); ncpus];
-    let rc = unsafe {
-        chaos_ffi_map_lookup(
-            fd,
-            &zero as *const u32 as *const c_void,
-            percpu.as_mut_ptr() as *mut c_void,
-        )
-    };
-    unsafe { close(fd) };
-    if rc != 0 {
-        return None;
-    }
     let mut sums = [0u64; STAT_NR];
-    for i in 0..STAT_NR {
-        sums[i] = percpu.iter().map(|c| c.cnt[i]).sum();
-    }
-    Some(sums)
+    let rc = unsafe { chaos_ffi_stats_sum_compat(fd, sums.as_mut_ptr(), STAT_NR as u32) };
+    unsafe { close(fd) };
+    if rc == 0 { Some(sums) } else { None }
 }
 
 #[allow(dead_code)]
@@ -359,7 +342,6 @@ pub struct SensorHub {
     fd_vsync: i32,
     fd_snap: i32,
     fd_lut: i32,
-    ncpus: usize,
     cell_mult: f64,
     thermal: ThermalPaths,
     prev_ns: u64,
@@ -376,10 +358,6 @@ pub struct SensorHub {
 
 impl SensorHub {
     pub fn open() -> Self {
-        let ncpus = match unsafe { chaos_ffi_num_possible_cpus() } {
-            n if n > 0 && n <= 64 => n as usize,
-            _ => CHAOS_NR_CPUS,
-        };
         let cell_mult = if Path::new("/sys/class/oplus_chg/battery/battery_log_content").exists() {
             2.0
         } else {
@@ -392,7 +370,6 @@ impl SensorHub {
             fd_vsync: bpf_open_pinned(CHAOS_PIN_VSYNC),
             fd_snap: bpf_open_pinned(CHAOS_PIN_CPU_SNAP),
             fd_lut: bpf_open_pinned(CHAOS_PIN_MPC_LUT),
-            ncpus,
             cell_mult,
             thermal: ThermalPaths::discover(),
             prev_ns: 0,
@@ -506,10 +483,11 @@ impl SensorHub {
         let mut ps = ChaosPmuState::default();
         if self.fd_pmu >= 0 {
             unsafe {
-                chaos_ffi_map_lookup(
+                chaos_ffi_map_lookup_compat(
                     self.fd_pmu,
                     &zero as *const u32 as *const c_void,
                     &mut ps as *mut ChaosPmuState as *mut c_void,
+                    size_of::<ChaosPmuState>() as u32,
                 );
             }
         }
@@ -562,17 +540,12 @@ impl SensorHub {
 
         let mut cur_stats = [0u64; STAT_NR];
         if self.fd_stats >= 0 {
-            let mut percpu = vec![ChaosStats::default(); self.ncpus];
-            if unsafe {
-                chaos_ffi_map_lookup(
+            unsafe {
+                let _ = chaos_ffi_stats_sum_compat(
                     self.fd_stats,
-                    &zero as *const u32 as *const c_void,
-                    percpu.as_mut_ptr() as *mut c_void,
-                ) == 0
-            } {
-                for i in 0..STAT_NR {
-                    cur_stats[i] = percpu.iter().map(|c| c.cnt[i]).sum();
-                }
+                    cur_stats.as_mut_ptr(),
+                    STAT_NR as u32,
+                );
             }
         }
         let ds = |idx: usize| -> u64 {

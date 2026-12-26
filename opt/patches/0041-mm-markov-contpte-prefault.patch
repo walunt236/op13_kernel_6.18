@@ -46,7 +46,7 @@ diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
 new file mode 100644
 --- /dev/null
 +++ b/mm/markov_prefault.c
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,601 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Real-time 1st/2nd-order Markov page-transition graph & async 64KB CONTPTE
@@ -85,7 +85,7 @@ new file mode 100644
 +#define MK_SETS_PER_SHARD	32U
 +#define MK_WAYS			4U		/* 32*32*4 = 4096 states (~256 KiB) */
 +#define MK_EDGES		4U
-+#define MK_HIST_SLOTS		128U		/* Per-tgid recent fault tracker */
++#define MK_HIST_SLOTS		256U		/* Per-(tgid,dev,ino) recent fault tracker */
 +#define MK_SPEC_RING		64U		/* Recent speculative prefetches for hit verification */
 +#define MK_MAX_INFLIGHT		16
 +#define MK_STALE_NS		(500ULL * NSEC_PER_MSEC)
@@ -133,6 +133,7 @@ new file mode 100644
 +	struct file *file;
 +	pgoff_t dst_pgoff;
 +	u32 dst_cluster;
++	bool is_t0;
 +};
 +
 +static struct mk_shard *mk_shards;
@@ -142,9 +143,9 @@ new file mode 100644
 +static atomic_t mk_inflight = ATOMIC_INIT(0);
 +static struct workqueue_struct *mk_wq;
 +
-+static unsigned int mk_min_hits = 3;
-+static unsigned int mk_min_conf_pct = 55;
-+static unsigned int mk_damped_conf_pct = 75;
++static unsigned int mk_min_hits = 2;
++static unsigned int mk_min_conf_pct = 50;
++static unsigned int mk_damped_conf_pct = 70;
 +
 +static atomic64_t mk_stat_faults = ATOMIC64_INIT(0);
 +static atomic64_t mk_stat_nonseq = ATOMIC64_INIT(0);
@@ -331,7 +332,7 @@ new file mode 100644
 +	loff_t isize;
 +	pgoff_t max_idx;
 +
-+	if (chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD)) {
++	if (!job->is_t0 && chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD)) {
 +		atomic64_inc(&mk_stat_tdma_yields);
 +		goto out;
 +	}
@@ -399,9 +400,9 @@ new file mode 100644
 +	struct address_space *mapping;
 +	dev_t dev;
 +	unsigned long ino;
-+	u32 cur_cl, prev_cl, prev2_cl, dst_cl = 0;
++	u32 cur_cl, prev_cl, prev2_cl, dst_cl = 0, hidx;
 +	u64 now;
-+	bool valid_prev = false, valid_prev2 = false;
++	bool valid_prev = false, valid_prev2 = false, is_t0;
 +	struct mk_tgid_hist *h;
 +
 +	if (unlikely(!mk_shards || !mk_wq || !file))
@@ -425,13 +426,10 @@ new file mode 100644
 +
 +	/* Verify useful hits on cached minor faults too (O(64) L1-hot scan). */
 +	mk_spec_check_hit(dev, ino, cur_cl, now);
-+	if (!major)
-+		return;
 +
-+	atomic64_inc(&mk_stat_faults);
-+
-+	/* Lockless per-tgid bucket update (benign race across threads of same tgid). */
-+	h = &mk_hist[(u32)current->tgid & (MK_HIST_SLOTS - 1)];
++	/* Per-(tgid, dev, ino) lockless tracker prevents multi-file clobbering. */
++	hidx = (u32)hash_64(((u64)current->tgid << 32) ^ ((u64)dev << 16) ^ (u64)ino, 8);
++	h = &mk_hist[hidx & (MK_HIST_SLOTS - 1)];
 +	if (READ_ONCE(h->tgid) == current->tgid &&
 +	    READ_ONCE(h->dev) == dev &&
 +	    READ_ONCE(h->ino) == ino &&
@@ -439,7 +437,10 @@ new file mode 100644
 +	    (now - READ_ONCE(h->last_ns)) <= MK_STALE_NS) {
 +		prev_cl = READ_ONCE(h->prev_cluster);
 +		prev2_cl = READ_ONCE(h->prev2_cluster);
-+		if (prev_cl != cur_cl) {
++		if (prev_cl == cur_cl) {
++			if (!major)
++				return;
++		} else {
 +			valid_prev = true;
 +			valid_prev2 = (prev2_cl != U32_MAX && prev2_cl != prev_cl);
 +		}
@@ -448,16 +449,23 @@ new file mode 100644
 +		prev2_cl = U32_MAX;
 +	}
 +
++	if (major)
++		atomic64_inc(&mk_stat_faults);
++
 +	WRITE_ONCE(h->tgid, current->tgid);
 +	WRITE_ONCE(h->dev, dev);
 +	WRITE_ONCE(h->ino, ino);
-+	WRITE_ONCE(h->prev2_cluster, prev_cl);
-+	WRITE_ONCE(h->prev_cluster, cur_cl);
-+	WRITE_ONCE(h->last_ns, now);
++	if (!valid_prev && prev_cl == cur_cl) {
++		WRITE_ONCE(h->last_ns, now);
++	} else {
++		WRITE_ONCE(h->prev2_cluster, prev_cl);
++		WRITE_ONCE(h->prev_cluster, cur_cl);
++		WRITE_ONCE(h->last_ns, now);
++	}
 +
 +	/*
 +	 * Ignore sequential +1 64KB advances (Linux linear readahead handles them).
-+	 * Learn non-sequential jumps into both 1st-order and 2nd-order graphs.
++	 * Learn non-sequential jumps on both major and minor cluster transitions.
 +	 */
 +	if (valid_prev && cur_cl != prev_cl + 1U) {
 +		u64 k1 = mk_hash_key(dev, ino, prev_cl, 0);
@@ -470,6 +478,8 @@ new file mode 100644
 +
 +			mk_graph_learn(k2, cur_cl);
 +		}
++	} else if (!major) {
++		return;
 +	}
 +
 +	/* Predict next non-sequential 64KB cluster (2nd-order preferred over 1st-order). */
@@ -499,8 +509,9 @@ new file mode 100644
 +			return;
 +	}
 +
-+	/* TDMA frame-window protection: never fight active 120Hz render frames. */
-+	if (chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD)) {
++	/* TDMA frame-window protection: exempt T0 app launches, gate background prefaults. */
++	is_t0 = chaos_soc_task_is_t0(current);
++	if (!is_t0 && chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD)) {
 +		atomic64_inc(&mk_stat_tdma_yields);
 +		return;
 +	}
@@ -530,6 +541,7 @@ new file mode 100644
 +		job->file = get_file(file);
 +		job->dst_pgoff = dst_pgoff;
 +		job->dst_cluster = dst_cl;
++		job->is_t0 = is_t0;
 +		queue_work(mk_wq, &job->work);
 +	}
 +}

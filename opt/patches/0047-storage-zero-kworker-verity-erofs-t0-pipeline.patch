@@ -1,0 +1,146 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] dm-verity/erofs: Zero-kworker inline verification + T0 EROFS iopoll pipeline
+
+Eliminates the double kworker bounce (kverityd + z_erofs workqueue) on cold
+system/vendor/product/odm EROFS app/library reads on SM8750:
+- dm-verity: raises DM_VERITY_USE_BH_DEFAULT_BYTES to 64 KiB (ContPTE/pcluster)
+  and auto-enables inline/BH verification (v->use_bh_wq = true) on SHA-256
+  non-FEC targets before dm_bufio_client_create() (refcount-balanced with
+  verity_dtr()). Clears REQ_POLLED on the lower clone bio whenever falling back
+  to verify_wq so dm_poll_dm_io() never re-polls a completed lower bio.
+- EROFS zdata: forces synchronous foreground decompression for chaos T0 threads
+  under EROFS_SYNC_DECOMPRESS_AUTO (rabytes <= 12KB), and submits single-bio
+  T0 demand reads with REQ_POLLED | REQ_NOMERGE + bio_poll() so dm-verity
+  SHA-256 verification and EROFS decompression run inline on the faulting core.
+
+diff --git a/drivers/md/dm-verity-target.c b/drivers/md/dm-verity-target.c
+--- a/drivers/md/dm-verity-target.c
++++ b/drivers/md/dm-verity-target.c
+@@ -29,7 +29,7 @@
+ #define DM_VERITY_ENV_VAR_NAME		"DM_VERITY_ERR_BLOCK_NR"
+ 
+ #define DM_VERITY_DEFAULT_PREFETCH_SIZE	262144
+-#define DM_VERITY_USE_BH_DEFAULT_BYTES	8192
++#define DM_VERITY_USE_BH_DEFAULT_BYTES	65536
+ 
+ #define DM_VERITY_MAX_CORRUPTED_ERRS	100
+ 
+@@ -658,6 +658,10 @@
+ 	err = verity_verify_io(io);
+ 	if (err == -EAGAIN || err == -ENOMEM) {
+ 		/* fallback to retrying in a kworker */
++		struct bio *bio = dm_bio_from_per_bio_data(io, io->v->ti->per_io_data_size);
++
++		if (bio->bi_opf & REQ_POLLED)
++			bio_clear_polled(bio);
+ 		INIT_WORK(&io->work, verity_work);
+ 		queue_work(io->v->verify_wq, &io->work);
+ 		return;
+@@ -699,6 +703,8 @@
+ 			verity_bh_work(&io->work);
+ 		}
+ 	} else {
++		if (bio->bi_opf & REQ_POLLED)
++			bio_clear_polled(bio);
+ 		INIT_WORK(&io->work, verity_work);
+ 		queue_work(io->v->verify_wq, &io->work);
+ 	}
+@@ -1617,6 +1623,12 @@
+ 		goto bad;
+ 	}
+ 
++	/* Auto-enable inline/BH verification for SHA-256 non-FEC read-only partitions. */
++	if (!v->use_bh_wq && !verity_fec_is_enabled(v) && v->digest_size == 32) {
++		v->use_bh_wq = true;
++		static_branch_inc(&use_bh_wq_enabled);
++	}
++
+ 	v->bufio = dm_bufio_client_create(v->hash_dev->bdev,
+ 		1 << v->hash_dev_block_bits, 1, sizeof(struct buffer_aux),
+ 		dm_bufio_alloc_callback, NULL,
+diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
+--- a/fs/erofs/zdata.c
++++ b/fs/erofs/zdata.c
+@@ -8,6 +8,7 @@
+ #include "compress.h"
+ #include <linux/psi.h>
+ #include <linux/cpuhotplug.h>
++#include <linux/chaos_soc.h>
+ #include <trace/events/erofs.h>
+ #include <trace/hooks/fs.h>
+ 
+@@ -1637,6 +1638,45 @@
+ 		bio_put(bio);
+ }
+ 
++static void z_erofs_submit_bio_polled(struct bio *bio)
++{
++	unsigned int spins = 0, wait_cookie = 0;
++
++	/*
++	 * SAFETY: REQ_NOMERGE prevents plug/sched merges from stranding
++	 * bi_cookie at BLK_QC_T_NONE; bio_get() pins __bi_cnt at 2 until
++	 * z_erofs_endio() drops its ref (__bi_cnt -> 1) or DM clears REQ_POLLED.
++	 */
++	bio->bi_opf |= REQ_POLLED | REQ_NOMERGE;
++	bio_get(bio);
++	submit_bio(bio);
++	blk_flush_plug(current->plug, false);
++
++	while (atomic_read_acquire(&bio->__bi_cnt) > 1) {
++		if (!(READ_ONCE(bio->bi_opf) & REQ_POLLED))
++			break;
++		if (READ_ONCE(bio->bi_cookie) == BLK_QC_T_NONE) {
++			if (++wait_cookie > 64)
++				schedule_timeout_uninterruptible(1);
++			else {
++				cond_resched();
++				cpu_relax();
++			}
++			continue;
++		}
++		wait_cookie = 0;
++		bio_poll(bio, NULL, BLK_POLL_ONESHOT);
++		spins++;
++		if (atomic_read_acquire(&bio->__bi_cnt) <= 1)
++			break;
++		cond_resched();
++		cpu_relax();
++	}
++	atomic64_inc(&chaos_soc_ctrl.erofs_iopoll_hits);
++	chaos_soc_iopoll_record(spins);
++	bio_put(bio);
++}
++
+ static void z_erofs_submit_queue(struct z_erofs_frontend *f,
+ 				 struct z_erofs_decompressqueue *fgq,
+ 				 bool *force_fg, bool readahead)
+@@ -1758,7 +1797,15 @@
+ 			erofs_fscache_submit_bio(bio);
+ 		else {
+ 			trace_android_vh_erofs_iostat_submit(sb, bio);
+-			submit_bio(bio);
++			if (*force_fg && !readahead && nr_bios == 1 &&
++			    bio->bi_bdev &&
++			    (bdev_get_queue(bio->bi_bdev)->limits.features &
++			     BLK_FEAT_POLL) &&
++			    chaos_soc_iopoll_allowed(current)) {
++				z_erofs_submit_bio_polled(bio);
++			} else {
++				submit_bio(bio);
++			}
+ 		}
+ 	}
+ 	if (memstall)
+@@ -1785,7 +1832,10 @@
+ 
+ 	force_fg = (syncmode == EROFS_SYNC_DECOMPRESS_AUTO && !rabytes) ||
+ 		(syncmode == EROFS_SYNC_DECOMPRESS_FORCE_ON &&
+-			(rabytes <= Z_EROFS_MAX_SYNC_DECOMPRESS_BYTES));
++			(rabytes <= Z_EROFS_MAX_SYNC_DECOMPRESS_BYTES)) ||
++		(syncmode == EROFS_SYNC_DECOMPRESS_AUTO &&
++			rabytes <= Z_EROFS_MAX_SYNC_DECOMPRESS_BYTES &&
++			chaos_soc_task_is_t0(current));
+ 
+ 	if (f->head == Z_EROFS_PCLUSTER_TAIL)
+ 		return 0;

@@ -110,6 +110,64 @@ _PAS_TAIL = "\t\tret = of_address_to_resource(node, 0, &r);\n"
 _PAS_FOR = "\tfor (offset = 0; offset < adsp->region_assign_count; ++offset) {\n"
 _GDSC = "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n"
 
+LLCC_MARK = "/* op13 fork: chaos-soc llcc_heuristics SCID boost (opt/soc_fix.py) */"
+LLCC_BODY = f"""
+{LLCC_MARK}
+static struct scid_heuristics_params chaos_llcc_def;
+static bool chaos_llcc_ready;
+static u32 chaos_llcc_boosted;
+static u64 chaos_llcc_last_ns;
+static DEFINE_MUTEX(chaos_llcc_lock);
+
+static void chaos_llcc_decay_fn(struct work_struct *work)
+{{
+\tmutex_lock(&chaos_llcc_lock);
+\tif (chaos_llcc_ready && chaos_llcc_boosted && ops && ph) {{
+\t\tqcom_llcc_set_params(&chaos_llcc_def, HEURISTICS_INIT);
+\t\tchaos_llcc_boosted = 0;
+\t}}
+\tmutex_unlock(&chaos_llcc_lock);
+}}
+static DECLARE_DELAYED_WORK(chaos_llcc_decay_work, chaos_llcc_decay_fn);
+
+static void chaos_llcc_apply_boost(u32 level)
+{{
+\tstruct scid_heuristics_params p;
+\tu64 now = ktime_get_ns();
+\tint i, doms;
+
+\tif (!level)
+\t\treturn;
+\tmutex_lock(&chaos_llcc_lock);
+\tif (!chaos_llcc_ready || !ops || !ph || !chaos_llcc_def.scid_heuristics_enabled) {{
+\t\tmutex_unlock(&chaos_llcc_lock);
+\t\treturn;
+\t}}
+\tif (chaos_llcc_boosted >= level && now - chaos_llcc_last_ns < 16000000ULL) {{
+\t\tmod_delayed_work(system_wq, &chaos_llcc_decay_work, msecs_to_jiffies(120));
+\t\tmutex_unlock(&chaos_llcc_lock);
+\t\treturn;
+\t}}
+\tp = chaos_llcc_def;
+\tdoms = min_t(int, number_of_domains, CD_MAX);
+\tfor (i = 0; i < doms; i++) {{
+\t\tu32 tgt_idx = (level >= 2U) ? 2U : (i == 0 ? 4U : 2U);
+
+\t\tif (p.freq_idx[i] > tgt_idx)
+\t\t\tp.freq_idx[i] = tgt_idx;
+\t\tif (p.freq_idx_residency[i] > 500U)
+\t\t\tp.freq_idx_residency[i] = 500U;
+\t}}
+\tif (qcom_llcc_set_params(&p, HEURISTICS_INIT) == 0) {{
+\t\tchaos_llcc_boosted = level;
+\t\tchaos_llcc_last_ns = now;
+\t\tatomic64_inc(&chaos_soc_ctrl.llcc_kicks);
+\t\tmod_delayed_work(system_wq, &chaos_llcc_decay_work, msecs_to_jiffies(120));
+\t}}
+\tmutex_unlock(&chaos_llcc_lock);
+}}
+"""
+
 for _edit in (
     ("drivers/soc/qcom/dcvs/dcvs.c", "#include <soc/qcom/dcvs.h>\n",
      "#include <soc/qcom/dcvs.h>\n#include <linux/workqueue.h>\n#include <linux/jiffies.h>\n#include <linux/chaos_soc.h>\n",
@@ -119,6 +177,33 @@ for _edit in (
     ("drivers/soc/qcom/dcvs/dcvs.c", "\tdcvs_data->inited = true;\n",
      "\tdcvs_data->inited = true;\n\tWRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);\n",
      "WRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);"),
+    ("drivers/soc/qcom/llcc_heuristics.c", "#include <linux/of.h>\n",
+     "#include <linux/of.h>\n#include <linux/mutex.h>\n#include <linux/workqueue.h>\n#include <linux/jiffies.h>\n#include <linux/ktime.h>\n#include <linux/chaos_soc.h>\n",
+     "#include <linux/chaos_soc.h>"),
+    ("drivers/soc/qcom/llcc_heuristics.c",
+     "static int qcom_llcc_set_params(struct scid_heuristics_params *param, u32 param_id)\n{\n\treturn ops->set_param(ph, param, SCID_HEURISTICS_SCMI_STR, param_id,\n\t\t\t\tsizeof(struct scid_heuristics_params));\n}\n",
+     "static int qcom_llcc_set_params(struct scid_heuristics_params *param, u32 param_id)\n{\n\treturn ops->set_param(ph, param, SCID_HEURISTICS_SCMI_STR, param_id,\n\t\t\t\tsizeof(struct scid_heuristics_params));\n}\n" + LLCC_BODY,
+     LLCC_MARK),
+    ("drivers/soc/qcom/llcc_heuristics.c",
+     "\tplatform_set_drvdata(pdev, heuristics_data);\n\n\treturn 0;\n}\n\nstatic int heuristics_set_param_v2(",
+     "\tplatform_set_drvdata(pdev, heuristics_data);\n"
+     "\tmutex_lock(&chaos_llcc_lock);\n"
+     "\tchaos_llcc_def = *heuristics_param;\n"
+     "\tchaos_llcc_boosted = 0;\n"
+     "\tchaos_llcc_ready = true;\n"
+     "\tmutex_unlock(&chaos_llcc_lock);\n"
+     "\tWRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);\n\n"
+     "\treturn 0;\n}\n\nstatic int heuristics_set_param_v2(",
+     "WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);"),
+    ("drivers/soc/qcom/llcc_heuristics.c",
+     "static void heuristics_scid_remove(struct platform_device *pdev)\n{\n\tbool flag = false;\n",
+     "static void heuristics_scid_remove(struct platform_device *pdev)\n{\n\tbool flag = false;\n\n"
+     "\tchaos_llcc_unregister();\n"
+     "\tmutex_lock(&chaos_llcc_lock);\n"
+     "\tchaos_llcc_ready = false;\n"
+     "\tmutex_unlock(&chaos_llcc_lock);\n"
+     "\tcancel_delayed_work_sync(&chaos_llcc_decay_work);\n",
+     "chaos_llcc_unregister();"),
     ("drivers/clk/qcom/gdsc.c", _GDSC,
      "\tsc->pd.flags |= GENPD_FLAG_NO_STAY_ON;\t/* op13: 6.18 stay_on fix */\n" + _GDSC,
      "GENPD_FLAG_NO_STAY_ON"),

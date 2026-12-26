@@ -9,6 +9,7 @@ mod topo;
 use std::ffi::{c_void, CStr, CString};
 use std::fs;
 use std::io::{self, Write};
+use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
 use std::thread;
@@ -17,12 +18,12 @@ use std::time::Duration;
 use abi::{
     chaos_ffi_attach_binder, chaos_ffi_attach_gpu, chaos_ffi_attach_lock, chaos_ffi_attach_ops,
     chaos_ffi_attach_pmu, chaos_ffi_attach_vsync, chaos_ffi_destroy, chaos_ffi_link_destroy,
-    chaos_ffi_link_pin, chaos_ffi_map_lookup, chaos_ffi_map_update, chaos_ffi_num_possible_cpus,
+    chaos_ffi_link_pin, chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat, chaos_ffi_map_update,
     chaos_ffi_obj_get, chaos_ffi_open_load, chaos_ffi_pin_core_maps, chaos_ffi_read_states,
-    chaos_ffi_seed_cfg, chaos_ffi_update_pmu_cpu, close, dup2, fork, get_profile_preset, kill,
-    nice, open, open_pmu_event, profile_name, reset_and_install_signals, setsid, stop_requested,
-    ChaosBinderState, ChaosCfg, ChaosGpuState, ChaosLockState, ChaosPmuState, ChaosStats,
-    ChaosVsyncState, ALL_PIN_FILES, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_LAT_BOOST,
+    chaos_ffi_seed_cfg, chaos_ffi_stats_sum_compat, chaos_ffi_update_pmu_cpu, close, dup2, fork,
+    get_profile_preset, kill, nice, open, open_pmu_event, profile_name, reset_and_install_signals,
+    setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosGpuState, ChaosLockState,
+    ChaosPmuState, ChaosVsyncState, ALL_PIN_FILES, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_LAT_BOOST,
     CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD, CHAOS_NR_CPUS, CHAOS_PIN_BINDER,
     CHAOS_PIN_CFG, CHAOS_PIN_DIR, CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU,
     CHAOS_PIN_STATS, CHAOS_PIN_VSYNC, O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM,
@@ -53,14 +54,15 @@ fn setup_pmu_events(skel: *mut c_void) -> i32 {
         let fd_c = open_pmu_event(cpu as i32, pmu_type, 0x0011);
         let fd_i = open_pmu_event(cpu as i32, pmu_type, 0x0008);
         let fd_s = open_pmu_event(cpu as i32, pmu_type, 0x4005);
+        let fd_l2 = open_pmu_event(cpu as i32, pmu_type, 0x0017);
         if fd_c < 0 || fd_i < 0 || fd_s < 0 {
             if cpu == 0 {
                 let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 eprintln!(
-                    "chaos: pmu open cpu0 (type={pmu_type}) failed: cyc={fd_c} inst={fd_i} stall={fd_s} errno={err}"
+                    "chaos: pmu open cpu0 (type={pmu_type}) failed: cyc={fd_c} inst={fd_i} stall={fd_s} l2r={fd_l2} errno={err}"
                 );
             }
-        } else if unsafe { chaos_ffi_update_pmu_cpu(skel, cpu as u32, fd_c, fd_i, fd_s) } == 0 {
+        } else if unsafe { chaos_ffi_update_pmu_cpu(skel, cpu as u32, fd_c, fd_i, fd_s, fd_l2) } == 0 {
             ready += 1;
         } else if cpu == 0 {
             let err = io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -70,6 +72,7 @@ fn setup_pmu_events(skel: *mut c_void) -> i32 {
             if fd_c >= 0 { close(fd_c); }
             if fd_i >= 0 { close(fd_i); }
             if fd_s >= 0 { close(fd_s); }
+            if fd_l2 >= 0 { close(fd_l2); }
         }
     }
     ready
@@ -248,10 +251,10 @@ fn cmd_verify() -> i32 {
     }
 
     println!(
-        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 lock_tp={lock_tp}/3 vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% gpu_busy={}% gpu_submits={} gpu_samples={})",
+        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 lock_tp={lock_tp}/3 vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
         vs.hz, vs.pulses, ls.kernel_boosts, ls.futex_boosts, ls.futex_handoffs,
         bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits,
-        ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct,
+        ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct, ps.avg_l2_mpki, ps.l2_bully_hits,
         gs.busy_pct, gs.submit_cnt, gs.busy_samples
     );
     if kgsl_tp == 6 && binder_tp == 4 && pmu_cpus == 8 && ps.samples > 0 { 0 } else { 1 }
@@ -473,6 +476,10 @@ fn cmd_mpc(args: &[String]) -> i32 {
                 lut.c1_perf_cap, lut.c0_t0_floor, lut.c1_min_perf,
                 lut.dvfs_deadband, lut.pack_util_thresh, lut.soc_ddr_floor_pct,
             );
+            println!(
+                "soc:   gpu=[min:{}MHz max:{}MHz hr:{}%] llcc_boost={}",
+                lut.gpu_min_mhz, lut.gpu_max_mhz, lut.gpu_headroom_pct, lut.llcc_boost,
+            );
             println!("c1_promo_util[sib][mclass] (demote_offset={}):", lut.c1_demote_offset);
             let sib_lbl = ["solo(0-1)", "light(2) ", "med(3-4) ", "heavy(5+)"];
             for s in 0..4 {
@@ -660,11 +667,19 @@ fn cmd_status() -> i32 {
     let pfd = bpf_obj_get_path(CHAOS_PIN_PMU);
     if pfd >= 0 {
         let mut ps = ChaosPmuState::default();
-        if unsafe { chaos_ffi_map_lookup(pfd, &zero as *const u32 as *const c_void, &mut ps as *mut ChaosPmuState as *mut c_void) } == 0 {
+        if unsafe {
+            chaos_ffi_map_lookup_compat(
+                pfd,
+                &zero as *const u32 as *const c_void,
+                &mut ps as *mut ChaosPmuState as *mut c_void,
+                size_of::<ChaosPmuState>() as u32,
+            )
+        } == 0
+        {
             println!(
-                "pmu=on samples={} avg_ipc={:.2} avg_mem_stall={}% memwall={} compute={}",
-                ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct,
-                ps.memwall_hits, ps.compute_hits
+                "pmu=on samples={} avg_ipc={:.2} avg_mem_stall={}% avg_l2_mpki={} memwall={} compute={} l2_bully={}",
+                ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct, ps.avg_l2_mpki,
+                ps.memwall_hits, ps.compute_hits, ps.l2_bully_hits
             );
         }
         unsafe { close(pfd) };
@@ -730,17 +745,10 @@ fn cmd_status() -> i32 {
         return 0;
     }
 
-    let ncpus = match unsafe { chaos_ffi_num_possible_cpus() } {
-        n if n > 0 && n <= 64 => n as usize,
-        _ => CHAOS_NR_CPUS,
-    };
-    let mut percpu = vec![ChaosStats::default(); ncpus];
     let mut sums = [0u64; STAT_NR];
-    if unsafe { chaos_ffi_map_lookup(fd, &zero as *const u32 as *const c_void, percpu.as_mut_ptr() as *mut c_void) } == 0 {
+    if unsafe { chaos_ffi_stats_sum_compat(fd, sums.as_mut_ptr(), STAT_NR as u32) } == 0 {
         for i in 0..STAT_NR {
-            let sum: u64 = percpu.iter().map(|c| c.cnt[i]).sum();
-            sums[i] = sum;
-            println!("  {:<22} {sum}", STAT_NAMES[i]);
+            println!("  {:<22} {}", STAT_NAMES[i], sums[i]);
         }
     }
     unsafe { close(fd) };

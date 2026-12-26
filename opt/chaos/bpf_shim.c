@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -29,14 +30,14 @@ struct chaos_topo_ffi {
 
 _Static_assert(sizeof(struct chaos_cfg) == 108, "chaos_cfg ABI");
 _Static_assert(sizeof(struct chaos_gpu_state) == 64, "chaos_gpu_state ABI");
-_Static_assert(sizeof(struct chaos_pmu_state) == 40, "chaos_pmu_state ABI");
+_Static_assert(sizeof(struct chaos_pmu_state) == 56, "chaos_pmu_state ABI");
 _Static_assert(sizeof(struct chaos_binder_state) == 40, "chaos_binder_state ABI");
 _Static_assert(sizeof(struct chaos_vsync_state) == 40, "chaos_vsync_state ABI");
 _Static_assert(sizeof(struct chaos_lock_state) == 40, "chaos_lock_state ABI");
 _Static_assert(sizeof(struct chaos_mpc_lut) == 128, "chaos_mpc_lut ABI");
 _Static_assert(sizeof(struct chaos_cpu_snap) == 32, "chaos_cpu_snap ABI");
-_Static_assert(STAT_NR == 54, "STAT_NR ABI");
-_Static_assert(sizeof(struct chaos_stats) == 432, "chaos_stats ABI");
+_Static_assert(STAT_NR == 56, "STAT_NR ABI");
+_Static_assert(sizeof(struct chaos_stats) == 448, "chaos_stats ABI");
 _Static_assert(sizeof(struct chaos_topo_ffi) == 40, "chaos_topo ABI");
 
 extern int chaos_rust_main(int argc, char **argv);
@@ -217,12 +218,16 @@ int chaos_ffi_attach_binder(struct chaos_bpf *skel, struct bpf_link **links, boo
 	return attached;
 }
 
-int chaos_ffi_update_pmu_cpu(struct chaos_bpf *skel, __u32 cpu, int fd_c, int fd_i, int fd_s)
+int chaos_ffi_update_pmu_cpu(struct chaos_bpf *skel, __u32 cpu, int fd_c, int fd_i, int fd_s, int fd_l2)
 {
 	if (bpf_map__update_elem(skel->maps.pmu_cyc, &cpu, sizeof(cpu), &fd_c, sizeof(fd_c), BPF_ANY) == 0 &&
 	    bpf_map__update_elem(skel->maps.pmu_inst, &cpu, sizeof(cpu), &fd_i, sizeof(fd_i), BPF_ANY) == 0 &&
-	    bpf_map__update_elem(skel->maps.pmu_stall, &cpu, sizeof(cpu), &fd_s, sizeof(fd_s), BPF_ANY) == 0)
+	    bpf_map__update_elem(skel->maps.pmu_stall, &cpu, sizeof(cpu), &fd_s, sizeof(fd_s), BPF_ANY) == 0) {
+		if (fd_l2 >= 0)
+			(void)bpf_map__update_elem(skel->maps.pmu_l2r, &cpu, sizeof(cpu),
+						   &fd_l2, sizeof(fd_l2), BPF_ANY);
 		return 0;
+	}
 	return -1;
 }
 
@@ -242,6 +247,8 @@ struct bpf_link *chaos_ffi_attach_pmu(struct chaos_bpf *skel, bool pin)
 		bpf_map__pin(skel->maps.pmu_inst, CHAOS_PIN_PMU_INST);
 		unlink(CHAOS_PIN_PMU_STALL);
 		bpf_map__pin(skel->maps.pmu_stall, CHAOS_PIN_PMU_STALL);
+		unlink(CHAOS_PIN_PMU_L2R);
+		bpf_map__pin(skel->maps.pmu_l2r, CHAOS_PIN_PMU_L2R);
 	}
 	return plink;
 }
@@ -312,6 +319,53 @@ int chaos_ffi_obj_get(const char *path)
 int chaos_ffi_map_lookup(int fd, const void *key, void *val)
 {
 	return bpf_map_lookup_elem(fd, key, val);
+}
+
+/* Prefix-safe lookup for pinned maps that may come from an earlier chaos boot. */
+int chaos_ffi_map_lookup_compat(int fd, const void *key, void *val, __u32 val_sz)
+{
+	struct bpf_map_info info = {};
+	__u32 len = sizeof(info);
+
+	if (bpf_obj_get_info_by_fd(fd, &info, &len) != 0 ||
+	    info.value_size == 0 || info.value_size > val_sz)
+		return -1;
+	memset(val, 0, val_sz);
+	return bpf_map_lookup_elem(fd, key, val);
+}
+
+/* Stride-safe per-CPU stats aggregation compatible across STAT_NR bumps. */
+int chaos_ffi_stats_sum_compat(int fd, __u64 *sums, __u32 nr_stats)
+{
+	struct bpf_map_info info = {};
+	__u32 len = sizeof(info), zero = 0;
+	int ncpus = libbpf_num_possible_cpus();
+	__u32 stride, copy_n;
+	__u8 *buf;
+	int rc;
+
+	if (ncpus <= 0 || ncpus > 64)
+		ncpus = CHAOS_NR_CPUS;
+	if (bpf_obj_get_info_by_fd(fd, &info, &len) != 0 || info.value_size < 8)
+		return -1;
+	stride = (info.value_size + 7U) & ~7U;
+	buf = calloc((size_t)ncpus, stride);
+	if (!buf)
+		return -1;
+	rc = bpf_map_lookup_elem(fd, &zero, buf);
+	if (rc == 0) {
+		copy_n = info.value_size / sizeof(__u64);
+		if (copy_n > nr_stats)
+			copy_n = nr_stats;
+		memset(sums, 0, (size_t)nr_stats * sizeof(__u64));
+		for (int c = 0; c < ncpus; c++) {
+			const __u64 *row = (const __u64 *)(buf + (size_t)c * stride);
+			for (__u32 i = 0; i < copy_n; i++)
+				sums[i] += row[i];
+		}
+	}
+	free(buf);
+	return rc;
 }
 
 int chaos_ffi_map_update(int fd, const void *key, const void *val)
