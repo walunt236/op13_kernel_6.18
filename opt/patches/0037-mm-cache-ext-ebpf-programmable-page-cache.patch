@@ -701,6 +701,111 @@ new file mode 100644
 +	return 0;
 +}
 +late_initcall(cache_ext_init);
+diff --git a/include/linux/coldstart_prefetch.h b/include/linux/coldstart_prefetch.h
+index 1111111..2222222 100644
+--- a/include/linux/coldstart_prefetch.h
++++ b/include/linux/coldstart_prefetch.h
+@@ -16,4 +16,13 @@ static inline void coldstart_record_major_fault(struct file *file, pgoff_t index
+ 		__coldstart_record_fault(file, index);
+ }
+ 
++#ifdef CONFIG_CACHE_EXT
++bool coldstart_is_protected(dev_t dev, unsigned long ino);
++#else
++static inline bool coldstart_is_protected(dev_t dev, unsigned long ino)
++{
++	return false;
++}
++#endif
++
+ #endif /* _LINUX_COLDSTART_PREFETCH_H */
+diff --git a/mm/coldstart_prefetch.c b/mm/coldstart_prefetch.c
+index 1111111..2222222 100644
+--- a/mm/coldstart_prefetch.c
++++ b/mm/coldstart_prefetch.c
+@@ -47,6 +47,53 @@ static atomic64_t cs_stat_prefetched = ATOMIC64_INIT(0);
+ static atomic64_t cs_stat_skipped = ATOMIC64_INIT(0);
+ static struct workqueue_struct *cs_ra_wq;
+ 
++#ifdef CONFIG_CACHE_EXT
++#define CS_PROT_SLOTS		16
++#define CS_PROT_TTL_NS		(10ULL * NSEC_PER_SEC)
++
++struct cs_prot_slot {
++	dev_t dev;
++	unsigned long ino;
++	u64 until_ns;
++};
++
++static struct cs_prot_slot cs_prot_ring[CS_PROT_SLOTS];
++static atomic_t cs_prot_idx = ATOMIC_INIT(0);
++
++static void cs_mark_protected(struct inode *inode)
++{
++	u32 slot = (u32)atomic_inc_return(&cs_prot_idx) & (CS_PROT_SLOTS - 1);
++	u64 until = ktime_get_ns() + CS_PROT_TTL_NS;
++
++	WRITE_ONCE(cs_prot_ring[slot].until_ns, 0);
++	smp_wmb();
++	WRITE_ONCE(cs_prot_ring[slot].dev, inode->i_sb->s_dev);
++	WRITE_ONCE(cs_prot_ring[slot].ino, inode->i_ino);
++	smp_wmb();
++	WRITE_ONCE(cs_prot_ring[slot].until_ns, until);
++}
++
++bool coldstart_is_protected(dev_t dev, unsigned long ino)
++{
++	u64 now = ktime_get_ns();
++	int i;
++
++	for (i = 0; i < CS_PROT_SLOTS; i++) {
++		u64 until = READ_ONCE(cs_prot_ring[i].until_ns);
++
++		if (until <= now)
++			continue;
++		smp_rmb();
++		if (READ_ONCE(cs_prot_ring[i].ino) == ino &&
++		    READ_ONCE(cs_prot_ring[i].dev) == dev)
++			return true;
++	}
++	return false;
++}
++#else
++static inline void cs_mark_protected(struct inode *inode) {}
++#endif
++
+ static void cs_disarm_work_fn(struct work_struct *work)
+ {
+ 	unsigned long flags;
+@@ -162,6 +207,8 @@ static void cs_ra_job_fn(struct work_struct *work)
+ 	    (!mapping->a_ops->readahead && !mapping->a_ops->read_folio))
+ 		goto out_close;
+ 
++	cs_mark_protected(file_inode(filp));
++
+ 	max_idx = DIV_ROUND_UP(i_size_read(file_inode(filp)), PAGE_SIZE);
+ 	cur = job->start;
+ 	if (cur >= max_idx)
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 0d5e085..ee70ddb 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1506,6 +1506,15 @@ config PTSHARE
+ 
+ 	  If unsure, say N.
+ 
++config CACHE_EXT
++	bool "eBPF programmable page cache extension (cache_ext)"
++	depends on BPF_SYSCALL && BPF_JIT && LRU_GEN
++	default y
++	help
++	  Enables BPF struct_ops (cache_ext_ops) hooks on MGLRU file folio
++	  eviction, page-cache insertion/refault, and access events so
++	  userspace can load custom eviction policies safely at runtime.
++
+ config FIND_NORMAL_PAGE
+ 	def_bool n
+ 
 diff --git a/mm/Makefile b/mm/Makefile
 index 6836443..0ae37f4 100644
 --- a/mm/Makefile

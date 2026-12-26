@@ -705,3 +705,30 @@ new file mode 100644
 +MODULE_AUTHOR("op13_kernel_6.18");
 +MODULE_LICENSE("GPL");
 +MODULE_DESCRIPTION("UFS 4.0 MCQ physical-aware BBR+SLC block I/O scheduler");
+diff --git a/block/Kconfig.iosched b/block/Kconfig.iosched
+--- a/block/Kconfig.iosched
++++ b/block/Kconfig.iosched
+@@ -63,4 +63,13 @@
+ 	Enable some debugging help. Currently it exports additional stat
+ 	files in a cgroup which can be useful for debugging.
+ 
++
++config MQ_IOSCHED_UFS_BBR
++	tristate "UFS 4.0 MCQ physical-aware BBR+SLC I/O scheduler"
++	default y
++	help
++	  4-lane UFS 4.0 MCQ scheduler with T0 interactive read preemption,
++	  SLC write-cache token bucket, BBR-style read-RTT congestion window,
++	  and TDMA frame-window async write pacing.
++
+ endmenu
+diff --git a/block/Makefile b/block/Makefile
+--- a/block/Makefile
++++ b/block/Makefile
+@@ -25,5 +25,6 @@
+ bfq-y				:= bfq-iosched.o bfq-wf2q.o bfq-cgroup.o
+ obj-$(CONFIG_IOSCHED_BFQ)	+= bfq.o
++obj-$(CONFIG_MQ_IOSCHED_UFS_BBR)	+= ufs_bbr.o
+ 
+ obj-$(CONFIG_BLK_DEV_INTEGRITY) += bio-integrity.o blk-integrity.o t10-pi.o \
+ 				   bio-integrity-auto.o
