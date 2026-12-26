@@ -3114,13 +3114,12 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 				if (now < (raw_u & ~1ULL)) {
 					eff_tier = TIER_INTERACTIVE;
 					if ((raw_u & 1ULL) && !is_c1_cpu(cpu) &&
-					    mask_allows_all_c1(get_allowed_mask(p, tctx)))
+					    mask_allows_all_c1(tctx->allowed_mask))
 						p->scx.slice = 0;
-				} else {
-					bpf_map_delete_elem(&lock_boost_tid, &tid);
 				}
 			}
 		}
+		barrier_var(eff_tier);
 		if (eff_tier == TIER_BACKGROUND &&
 		    (CHAOS_READ_ONCE(dsq_hint_mask) &
 		     (is_c1_cpu(cpu) ? (1U << DSQ_C1_CRIT) : (1U << DSQ_C0_CRIT))))
@@ -3132,8 +3131,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 		}
 		{
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||
-					  (tctx->lat_sens != 0 && tctx->t0_direct != 0) ||
-					  (eff_tier == TIER_INTERACTIVE && tctx->tier != TIER_INTERACTIVE);
+					  (tctx->lat_sens != 0 && tctx->t0_direct != 0);
 			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
 			bool memwall = c->pmu_synergy && tctx->util_ewma >= 320U &&
 				       task_is_pmu_memwall(tctx, now);
