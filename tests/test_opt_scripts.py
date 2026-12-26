@@ -514,6 +514,36 @@ class TestVendorFix(unittest.TestCase):
             "vendor/qcom/opensource/securemsm-kernel/smcinvoke/compat/smcinvoke.c": (
                 "pr_err(\"%s: invalid scenario\\n\", __func__);\n"
             ),
+            "vendor/oplus/kernel/synchronize/futex.c": (
+                "\tstruct sched_entity *se;\n"
+                "\tstruct rq *rq;\n"
+                "\tstruct rq_flags rf;\n"
+                "\tstruct futex_q *this, *next, *cur;\n"
+                "\tstruct task_struct *first_normal_waiter = NULL;\n"
+                "\tu64 sleep_start, delta;\n"
+                "\tint prio;\n"
+                "\tstruct oplus_task_struct *ots;\n"
+                "\tstruct sched_statistics *se_stst;\n"
+                "\trq = task_rq_lock(first_normal_waiter, &rf);\n"
+                "\tse = &first_normal_waiter->se;\n"
+                "\tse_stst = __schedstats_from_se(se);\n"
+                "\tsleep_start = se_stst->sleep_start;\n\n"
+                "\tif (sleep_start) {\n"
+                "\t\tupdate_rq_clock(rq);\n"
+                "\t\tdelta = rq_clock(rq) - sleep_start;\n\n"
+                "\t\tif ((s64)delta < 0)\n"
+                "\t\t\tdelta = 0;\n\n"
+                "\t\tif (delta > FUTEX_WAITER_TOLERATE_THRESHOLD) {\n"
+                "\t\t\tcond_trace_printk(locking_opt_debug(LK_DEBUG_FTRACE),\n"
+                "\t\t\t\t\"futex waiter(comm=%-12s pid=%d tgid=%d sleep_start=%llu) has blocked too long(%llu ns), do not rob it, please\\n\",\n"
+                "\t\t\t\tfirst_normal_waiter->comm, first_normal_waiter->pid,\n"
+                "\t\t\t\tfirst_normal_waiter->tgid, sleep_start, delta);\n"
+                "\t\t\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n"
+                "\t\t\treturn;\n"
+                "\t\t}\n"
+                "\t}\n"
+                "\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n"
+            ),
         })
 
     def test_all_fixes_only_if_present_and_idempotency(self):
@@ -523,7 +553,7 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 42 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 44 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
 
@@ -532,7 +562,7 @@ class TestVendorFix(unittest.TestCase):
             self._fixture(root_skip)
             hfi_before = (root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text()
             r_skip = run_opt("vendor_fix.py", "--skip", "graphics-kernel", root_skip)
-            self.assertIn("vendor_fix: 30 fixes applied", r_skip.stdout)
+            self.assertIn("vendor_fix: 32 fixes applied", r_skip.stdout)
             self.assertEqual((root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text(), hfi_before)
 
         with tempfile.TemporaryDirectory() as empty:

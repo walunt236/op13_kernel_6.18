@@ -251,6 +251,7 @@ _OP13_FIX_CHECKS = "\n".join(
         (_VO + "cpu/sched/sched_assist/sched_assist.c", ("chaos-sensor: sched_assist task hint", "chaos-sensor: sched_assist register")),
         (_VO + "cpu/sched/frame_boost/frame_group.c", ("chaos-sensor: frame_group hint", "chaos-sensor: frame_group register")),
         (_VO + "synchronize/sched_assist_locking.c", ("chaos-gate: sched_assist_locking header", "chaos-gate: sched_assist_locking time")),
+        (_VO + "synchronize/futex.c", ("op13 M17: CONFIG_SCHEDSTATS=n", "op13 M17: skip sched_statistics sleep_start")),
         (_VQ + "wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h", ("wdev->wiphy fallback",)),
         (_VQ + "dataipa/drivers/platform/msm/gsi/gsi.c", ("error instead of BUG",)),
         (_VO + "charger/v2/charger_ic/oplus_hal_adsp.c", ("op13_fw_usb_type(resp_msg->value) : resp_msg->value;",)),

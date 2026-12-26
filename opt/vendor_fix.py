@@ -725,6 +725,71 @@ FIXES = [
          "\t&dev_attr_gpufault_procs.attr,\n", "",
          "\t&dev_attr_chaos_gpu_uv.attr,\n",
          "&dev_attr_chaos_gpu_uv.attr,"),
+    # M17: CONFIG_SCHEDSTATS=n empties struct sched_statistics (guard futex.c sleep_start & skip dead task_rq_lock)
+    ("**/synchronize/futex.c",
+     "\tstruct sched_entity *se;\n"
+     "\tstruct rq *rq;\n"
+     "\tstruct rq_flags rf;\n"
+     "\tstruct futex_q *this, *next, *cur;\n"
+     "\tstruct task_struct *first_normal_waiter = NULL;\n"
+     "\tu64 sleep_start, delta;\n"
+     "\tint prio;\n"
+     "\tstruct oplus_task_struct *ots;\n"
+     "\tstruct sched_statistics *se_stst;\n",
+     "#ifdef CONFIG_SCHEDSTATS\t/* op13 M17: CONFIG_SCHEDSTATS=n (opt/vendor_fix.py) */\n"
+     "\tstruct sched_entity *se;\n"
+     "\tstruct rq *rq;\n"
+     "\tstruct rq_flags rf;\n"
+     "\tu64 sleep_start, delta;\n"
+     "\tstruct sched_statistics *se_stst;\n"
+     "#endif\n"
+     "\tstruct futex_q *this, *next, *cur;\n"
+     "\tstruct task_struct *first_normal_waiter = NULL;\n"
+     "\tint prio;\n"
+     "\tstruct oplus_task_struct *ots;\n",
+     "op13 M17: CONFIG_SCHEDSTATS=n"),
+    ("**/synchronize/futex.c",
+     "\trq = task_rq_lock(first_normal_waiter, &rf);\n"
+     "\tse = &first_normal_waiter->se;\n"
+     "\tse_stst = __schedstats_from_se(se);\n"
+     "\tsleep_start = se_stst->sleep_start;\n\n"
+     "\tif (sleep_start) {\n"
+     "\t\tupdate_rq_clock(rq);\n"
+     "\t\tdelta = rq_clock(rq) - sleep_start;\n\n"
+     "\t\tif ((s64)delta < 0)\n"
+     "\t\t\tdelta = 0;\n\n"
+     "\t\tif (delta > FUTEX_WAITER_TOLERATE_THRESHOLD) {\n"
+     "\t\t\tcond_trace_printk(locking_opt_debug(LK_DEBUG_FTRACE),\n"
+     "\t\t\t\t\"futex waiter(comm=%-12s pid=%d tgid=%d sleep_start=%llu) has blocked too long(%llu ns), do not rob it, please\\n\",\n"
+     "\t\t\t\tfirst_normal_waiter->comm, first_normal_waiter->pid,\n"
+     "\t\t\t\tfirst_normal_waiter->tgid, sleep_start, delta);\n"
+     "\t\t\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n"
+     "\t\t\treturn;\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n",
+     "#ifdef CONFIG_SCHEDSTATS\t/* op13 M17: skip sched_statistics sleep_start when CONFIG_SCHEDSTATS=n (opt/vendor_fix.py) */\n"
+     "\trq = task_rq_lock(first_normal_waiter, &rf);\n"
+     "\tse = &first_normal_waiter->se;\n"
+     "\tse_stst = __schedstats_from_se(se);\n"
+     "\tsleep_start = se_stst->sleep_start;\n\n"
+     "\tif (sleep_start) {\n"
+     "\t\tupdate_rq_clock(rq);\n"
+     "\t\tdelta = rq_clock(rq) - sleep_start;\n\n"
+     "\t\tif ((s64)delta < 0)\n"
+     "\t\t\tdelta = 0;\n\n"
+     "\t\tif (delta > FUTEX_WAITER_TOLERATE_THRESHOLD) {\n"
+     "\t\t\tcond_trace_printk(locking_opt_debug(LK_DEBUG_FTRACE),\n"
+     "\t\t\t\t\"futex waiter(comm=%-12s pid=%d tgid=%d sleep_start=%llu) has blocked too long(%llu ns), do not rob it, please\\n\",\n"
+     "\t\t\t\tfirst_normal_waiter->comm, first_normal_waiter->pid,\n"
+     "\t\t\t\tfirst_normal_waiter->tgid, sleep_start, delta);\n"
+     "\t\t\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n"
+     "\t\t\treturn;\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n"
+     "#endif\n",
+     "op13 M17: skip sched_statistics sleep_start"),
 ]
 
 
