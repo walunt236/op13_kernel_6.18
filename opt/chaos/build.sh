@@ -81,8 +81,9 @@ echo "[chaos] building C libbpf/skel FFI shim..."
 	-c "$DIR/bpf_shim.c" -o "$OUT/bpf_shim.o"
 
 echo "[chaos] building Rust userspace (aarch64-unknown-linux-gnu, oryon-1)..."
-(cd "$DIR" && cargo build --release --target aarch64-unknown-linux-gnu)
-RUST_LIB="$DIR/target/aarch64-unknown-linux-gnu/release/libchaos_rs.a"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$OUT/cargo_target}"
+(cd "$DIR" && CARGO_TARGET_DIR="$CARGO_TARGET_DIR" cargo build --release --target aarch64-unknown-linux-gnu)
+RUST_LIB="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/libchaos_rs.a"
 
 echo "[chaos] linking static arm64 loader..."
 SYSROOT_LIB=${SYSROOT_LIB:-/home/dev/k618/arm64-sysroot/lib}

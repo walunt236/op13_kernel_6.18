@@ -150,11 +150,24 @@ class TestSocFix(unittest.TestCase):
                 "\t\tmod_delayed_work(system_wq, &chaos_dcvs_decay_work, msecs_to_jiffies(45));\n\t}\n\tmutex_unlock(&chaos_dcvs_lock);\n}\n"
             )
         write_tree(root, {
+            "drivers/firmware/arm_scmi/qcom_scmi_vendor.c": (
+                "#define\tSCMI_MAX_TX_RX_SIZE\t\t128\n"
+            ),
             "drivers/soc/qcom/dcvs/dcvs.c": (
                 "#include <soc/qcom/dcvs.h>\n"
                 "static struct qcom_dcvs_data\t*dcvs_data;\n"
                 + v1 +
                 "int init(void) {\n\tdcvs_data->inited = true;\n\treturn 0;\n}\n"
+            ),
+            "drivers/soc/qcom/llcc_heuristics.c": (
+                "#include <linux/of.h>\n"
+                "static int qcom_llcc_set_params(struct scid_heuristics_params *param, u32 param_id)\n{\n"
+                "\treturn ops->set_param(ph, param, SCID_HEURISTICS_SCMI_STR, param_id,\n"
+                "\t\t\t\tsizeof(struct scid_heuristics_params));\n}\n"
+                "\tplatform_set_drvdata(pdev, heuristics_data);\n\n\treturn 0;\n}\n\n"
+                "static int heuristics_set_param_v2(void) { return 0; }\n"
+                "static void heuristics_scid_remove(struct platform_device *pdev)\n{\n"
+                "\tbool flag = false;\n}\n"
             ),
             "drivers/clk/qcom/gdsc.c": "\tif (sc->flags & ALWAYS_ON)\n\t\tsc->pd.flags |= GENPD_FLAG_ALWAYS_ON;\n",
             "drivers/remoteproc/qcom_q6v5_pas.c": (
@@ -178,7 +191,9 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 8 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 13 edits applied", r1.stdout)
+                self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
+                self.assertIn("WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);", (root / "drivers/soc/qcom/llcc_heuristics.c").read_text())
                 dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()
                 self.assertIn("chaos-soc dcvs v2", dcvs)
                 self.assertNotIn("proactive DDR/LLCC boost", dcvs)
@@ -214,6 +229,9 @@ class TestWaltChaosGate(unittest.TestCase):
                     "#if IS_ENABLED(CONFIG_OPLUS_FEATURE_LOADBALANCE)\n"
                     "\tif (__oplus_newidle_balance(NULL, this_rq, rf, pulled_task, done))\n\t\treturn;\n#endif\n"
                     "\tif (unlikely(walt_disabled))\n\t\treturn;\n"
+                    "static void walt_nohz_balancer_kick(void *unused, struct rq *rq,\n"
+                    "\t\t\t\t    unsigned int *flags, int *done)\n{\n"
+                    "\tif (unlikely(walt_disabled))\n\t\treturn;\n\t*done = 1;\n}\n"
                 ),
                 "walt.c": (
                     "static void walt_do_sched_yield(void *unused, struct rq *rq)\n{\n"
@@ -222,6 +240,7 @@ class TestWaltChaosGate(unittest.TestCase):
                     "\tif (unlikely(walt_disabled))\n\t\treturn;\n"
                     "\tif (!wrq->window_start || wts->mark_start == wallclock)\n\t\treturn;\n\n"
                     "\tif (unlikely(!raw_spin_is_locked(&rq->__lock))) {\n"
+                    "\twalt_lb_tick(rq);\n\n\t/* IPC based smart FMAX */\n"
                 ),
                 "core_ctl.c": (
                     "void sbt_ctl_check(u32 wakeup_ctr_sum)\n{\n\tstatic int prev_is_sbt_windows;\n"
@@ -229,7 +248,7 @@ class TestWaltChaosGate(unittest.TestCase):
                 ),
             })
             r1 = run_opt("walt_chaos_gate.py", walt)
-            self.assertIn("walt: 7 fixes applied", r1.stdout)
+            self.assertIn("walt: 9 fixes applied", r1.stdout)
             ib_bytes = (walt / "input-boost.c").read_bytes()
             self.assertIn(b"\r\n\tif (scx_enabled())\r\n", ib_bytes)
             r2 = run_opt("walt_chaos_gate.py", walt)
@@ -352,9 +371,47 @@ class TestVendorFix(unittest.TestCase):
         write_tree(root, {
             "vendor/qcom/opensource/graphics-kernel/governor_msm_adreno_tz.c": (
                 "#include \"msm_adreno_devfreq.h\"\n"
+                "#define CEILING\t\t\t50000\n"
+                "\t/*\n"
+                "\t * If there is an extended block of busy processing,\n"
+                "\t * increase frequency.  Otherwise run the normal algorithm.\n"
+                "\t */\n"
+                "\tif (!priv->disable_busy_time_burst &&\n"
+                "\t\t\tpriv->bin.busy_time > CEILING) {\n"
                 "\tif ((stats->total_time == 0) ||\n\t\t(priv->bin.total_time < FLOOR) ||\n"
                 "\t\t(unsigned int) priv->bin.busy_time < MIN_BUSY) {\n\t\treturn 0;\n\t}\n"
                 "\tif (val) {\n\t\tlevel += val;\n\t\tlevel = max(level, 0);\n\t\tlevel = min_t(int, level, devfreq->profile->max_state - 1);\n\t}\n"
+                "\tpriv->bin.total_time = 0;\n\tpriv->bin.busy_time = 0;\n\treturn 0;\n}\n\n"
+                "static int tz_handler(void) { return 0; }\n"
+            ),
+            "vendor/qcom/opensource/graphics-kernel/adreno_gen8_rpmh.c": (
+                "#include \"kgsl_device.h\"\n"
+                "\t/* Fill the vlvl tables. GMU power levels are in ascending order */\n"
+                "\tfor (i = 1; i < table->gpu_level_num; i++) {\n"
+                "\t\tvlvl_tbl[i] = pwr->pwrlevels[pwr->num_pwrlevels - i].voltage_level;\n"
+                "\t\tcx_vlvl_tbl[i] = pwr->pwrlevels[pwr->num_pwrlevels - i].cx_level;\n"
+                "\t}\n"
+                "\tret = build_bw_table(adreno_dev);\n"
+                "\tif (ret)\n"
+                "\t\tdev_err(adreno_dev->dev.dev, \"Failed to build bw table\\n\");\n\n"
+                "\treturn ret;\n"
+                "}\n"
+            ),
+            "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c": (
+                "int gen8_hfi_send_gpu_perf_table(struct adreno_device *adreno_dev)\n{\n"
+                "\t/* Already setup, so just send cmd */\n"
+                "\tif (cmd->hdr)\n"
+            ),
+            "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched.c": (
+                "\t/*\n"
+                "\t * When we reset, we want to coldboot incase any scratch corruption\n"
+                "\t * has occurred before we faulted.\n"
+                "\t */\n"
+                "\tgmu_core_mark_for_coldboot(KGSL_DEVICE(adreno_dev));\n"
+            ),
+            "vendor/qcom/opensource/graphics-kernel/adreno_sysfs.c": (
+                "static DEVICE_ATTR_RO(gpufault_procs);\n"
+                "\t&dev_attr_gpufault_procs.attr,\n"
             ),
             "vendor/oplus/kernel/synchronize/sched_assist_locking.c": (
                 "#include <trace/hooks/sched.h>\n"
@@ -456,7 +513,7 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 32 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 42 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
 

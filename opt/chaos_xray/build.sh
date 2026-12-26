@@ -50,8 +50,9 @@ echo "[chaos-xray] building C FFI shim..."
 	-c "$DIR/bpf_shim.c" -o "$OUT/xray/bpf_shim.o"
 
 echo "[chaos-xray] building Rust userspace (aarch64-unknown-linux-gnu, oryon-1)..."
-(cd "$DIR" && cargo build --release --target aarch64-unknown-linux-gnu)
-RUST_LIB="$DIR/target/aarch64-unknown-linux-gnu/release/libchaos_xray_rs.a"
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$OUT/xray/cargo_target}"
+(cd "$DIR" && CARGO_TARGET_DIR="$CARGO_TARGET_DIR" cargo build --release --target aarch64-unknown-linux-gnu)
+RUST_LIB="$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release/libchaos_xray_rs.a"
 
 echo "[chaos-xray] linking static arm64 binary..."
 "$CLANG" --target=aarch64-linux-gnu -O2 -Wl,--gc-sections \
