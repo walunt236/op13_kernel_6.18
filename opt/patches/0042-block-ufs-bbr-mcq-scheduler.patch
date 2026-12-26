@@ -14,7 +14,7 @@ diff --git a/block/ufs_bbr.c b/block/ufs_bbr.c
 new file mode 100644
 --- /dev/null
 +++ b/block/ufs_bbr.c
-@@ -0,0 +1,690 @@
+@@ -0,0 +1,698 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ufs_bbr - UFS 4.0 MCQ physical-aware block I/O scheduler (M4).
@@ -76,9 +76,10 @@ new file mode 100644
 +#define UB_DEFAULT_MAX_WDEPTH	16U
 +#define UB_MAX_READ_BURST	16U	/* Yield to writes after 16 consecutive reads */
 +
-+/* Packed in rq->elv.priv[0]: bits [1:0]=lane, bit 2=inflight_tracked. */
++/* Packed in rq->elv.priv[0]: [1:0]=lane, [2]=inflight, [63:3]=orig_sectors. */
 +#define UB_PRIV_LANE_MASK	0x3UL
 +#define UB_PRIV_INFLIGHT_BIT	(1UL << 2)
++#define UB_PRIV_SECT_SHIFT	3U
 +
 +struct ufs_bbr_data {
 +	spinlock_t lock;
@@ -148,11 +149,17 @@ new file mode 100644
 +	return !!((unsigned long)rq->elv.priv[0] & UB_PRIV_INFLIGHT_BIT);
 +}
 +
++static inline u64 ub_rq_bytes(const struct request *rq)
++{
++	return ((u64)((unsigned long)rq->elv.priv[0] >> UB_PRIV_SECT_SHIFT)) << SECTOR_SHIFT;
++}
++
 +static inline void ub_rq_set_priv(struct request *rq, enum ub_lane lane,
-+				  bool inflight, u64 ts_ns)
++				  bool inflight, u64 ts_ns, unsigned int sectors)
 +{
 +	unsigned long p0 = (unsigned long)lane |
-+			   (inflight ? UB_PRIV_INFLIGHT_BIT : 0UL);
++			   (inflight ? UB_PRIV_INFLIGHT_BIT : 0UL) |
++			   ((unsigned long)sectors << UB_PRIV_SECT_SHIFT);
 +	rq->elv.priv[0] = (void *)p0;
 +	rq->elv.priv[1] = (void *)(unsigned long)ts_ns;
 +}
@@ -229,7 +236,7 @@ new file mode 100644
 +
 +static void ufs_bbr_prepare_request(struct request *rq)
 +{
-+	ub_rq_set_priv(rq, UB_LANE_SYNC_READ, false, 0);
++	ub_rq_set_priv(rq, UB_LANE_SYNC_READ, false, 0, 0);
 +}
 +
 +static void ub_account_complete_locked(struct ufs_bbr_data *ub,
@@ -255,7 +262,7 @@ new file mode 100644
 +			ub_account_complete_locked(ub, rq, 0, false);
 +		if (insert_flags & BLK_MQ_INSERT_AT_HEAD) {
 +			lane = ub_classify_req(rq);
-+			ub_rq_set_priv(rq, lane, false, now);
++			ub_rq_set_priv(rq, lane, false, now, 0);
 +			rq->fifo_time = now;
 +			list_add(&rq->queuelist, &ub->head);
 +			ub->nr_queued++;
@@ -263,7 +270,7 @@ new file mode 100644
 +		}
 +
 +		lane = ub_classify_req(rq);
-+		ub_rq_set_priv(rq, lane, false, now);
++		ub_rq_set_priv(rq, lane, false, now, 0);
 +		rq->fifo_time = now + ub_deadline_ns[lane];
 +		list_add_tail(&rq->queuelist, &ub->lanes[lane]);
 +		ub->queued[lane]++;
@@ -291,7 +298,7 @@ new file mode 100644
 +	ub->queued[lane]--;
 +	ub->nr_queued--;
 +	ub->inflight[lane]++;
-+	ub_rq_set_priv(rq, lane, true, now);
++	ub_rq_set_priv(rq, lane, true, now, blk_rq_sectors(rq));
 +	ub->stat_disp[lane]++;
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +	if (lane == UB_LANE_T0_READ)
@@ -331,7 +338,7 @@ new file mode 100644
 +		ub->nr_queued--;
 +		lane = ub_rq_lane(rq);
 +		ub->inflight[lane]++;
-+		ub_rq_set_priv(rq, lane, true, now);
++		ub_rq_set_priv(rq, lane, true, now, blk_rq_sectors(rq));
 +		ub->stat_disp[lane]++;
 +		goto out;
 +	}
@@ -437,12 +444,13 @@ new file mode 100644
 +{
 +	enum ub_lane lane = ub_rq_lane(rq);
 +	u64 issue = ub_rq_ts(rq);
++	u64 bytes = ub_rq_bytes(rq);
 +
 +	if (!ub_rq_inflight(rq))
 +		return;
 +	if (ub->inflight[lane])
 +		ub->inflight[lane]--;
-+	ub_rq_set_priv(rq, lane, false, 0);
++	ub_rq_set_priv(rq, lane, false, 0, 0);
 +
 +	if (!record_rtt)
 +		return;
@@ -464,8 +472,8 @@ new file mode 100644
 +				: rtt;
 +
 +			/* Estimate delivery bandwidth (KB/s) on >=16KB reads. */
-+			if (blk_rq_bytes(rq) >= 16384U) {
-+				u64 bw = div64_u64((u64)blk_rq_bytes(rq) * 1000000ULL,
++			if (bytes >= 16384ULL) {
++				u64 bw = div64_u64(bytes * 1000000ULL,
 +						   max_t(u64, rtt, 10000ULL));
 +				ub->ewma_bw_kb_s = ub->ewma_bw_kb_s
 +					? ((ub->ewma_bw_kb_s * 7ULL + bw) >> 3)
