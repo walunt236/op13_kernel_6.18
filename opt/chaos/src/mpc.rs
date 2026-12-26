@@ -78,6 +78,9 @@ pub struct MpcController {
     prev_brightness_norm: f64,
     bl_settle_ticks: u32,
     display_seeded: bool,
+    // M11 Race-to-Pace GPU effective-work tracker & steady high-cliff counter.
+    gpu_work_ewma_mhz: f64,
+    gpu_pace_streak: u8,
 }
 
 impl MpcController {
@@ -108,6 +111,8 @@ impl MpcController {
             prev_brightness_norm: 0.5,
             bl_settle_ticks: 0,
             display_seeded: false,
+            gpu_work_ewma_mhz: 0.0,
+            gpu_pace_streak: 0,
         }
     }
 
@@ -143,6 +148,8 @@ impl MpcController {
         if tel.resumed_from_suspend {
             self.reset_rls_window();
             self.therm_seeded = false;
+            self.gpu_work_ewma_mhz = 0.0;
+            self.gpu_pace_streak = 0;
             self.bl_settle_ticks = 20; // 2.0s settle after S3 suspend wakeup
         }
         if !self.display_seeded {
@@ -332,15 +339,42 @@ impl MpcController {
         let (headroom_pct, c0_perf_cap, c1_perf_cap) = self.solve_dvfs_controls(tel);
 
         // 7. Auxiliary continuous controls (T0 floor, C1 min, deadband, packing, DDR hint).
+        // M11a: track live GPU active work (MHz = freq * busy) before CPU/GPU joint trim.
+        let inst_gpu_work_mhz = (tel.gpu_freq_mhz as f64) * (tel.gpu_busy_pct as f64 / 100.0);
+        if tel.gpu_freq_mhz == 0 || tel.gpu_busy_pct == 0 {
+            self.gpu_work_ewma_mhz *= 0.65;
+            if self.gpu_work_ewma_mhz < 15.0 {
+                self.gpu_work_ewma_mhz = 0.0;
+            }
+            self.gpu_pace_streak = 0;
+        } else if self.gpu_work_ewma_mhz < 1.0 {
+            self.gpu_work_ewma_mhz = inst_gpu_work_mhz;
+        } else {
+            // Fast attack on load spikes (0.50), gentle decay when steady (0.25).
+            let alpha = if inst_gpu_work_mhz > self.gpu_work_ewma_mhz { 0.50 } else { 0.25 };
+            self.gpu_work_ewma_mhz += alpha * (inst_gpu_work_mhz - self.gpu_work_ewma_mhz);
+        }
+
+        // When GPU-heavy in a game with light CPU demand and clean T0 latency, avoid
+        // over-provisioning CPU floors/C1 min while threads wait on GPU fences.
+        let gpu_bound_cpu_light = regime == REGIME_GAME
+            && self.dual_lat < 0.25
+            && (tel.gpu_busy_pct >= 65 || self.gpu_work_ewma_mhz >= 350.0)
+            && tel.c0_busy_cores < 2.5
+            && tel.c1_busy_cores < 0.5;
         let raw_t0_floor = if regime == REGIME_GAME {
-            (290.0 + 60.0 * self.dual_lat - 45.0 * self.dual_therm).clamp(160.0, 390.0)
+            if gpu_bound_cpu_light {
+                (220.0 - 35.0 * self.dual_therm).clamp(140.0, 240.0)
+            } else {
+                (290.0 + 60.0 * self.dual_lat - 45.0 * self.dual_therm).clamp(160.0, 390.0)
+            }
         } else if regime != REGIME_IDLE && tel.d_t0 >= 25 && self.dual_lat > 0.30 {
             (180.0 + 120.0 * (self.dual_lat - 0.25) - 40.0 * self.dual_therm).clamp(0.0, 360.0)
         } else {
             0.0
         };
 
-        let raw_c1_min = if regime == REGIME_GAME && self.dual_therm < 0.5 {
+        let raw_c1_min = if regime == REGIME_GAME && self.dual_therm < 0.5 && !gpu_bound_cpu_light {
             (280.0 + 40.0 * self.dual_lat).clamp(260.0, 360.0)
         } else {
             0.0
@@ -376,25 +410,55 @@ impl MpcController {
 
         let demote_off = (180.0 + 25.0 * self.dual_therm - 20.0 * self.dual_lat).clamp(140.0, 230.0);
 
-        // 8. Joint CPU + GPU (M7) + LLCC_CPUSS SCID 32 (M6) controls inside exact 128B LUT.
+        // 8. Joint CPU + GPU Race-to-Pace (M11a) + LLCC_CPUSS SCID 32 (M6) controls inside 128B LUT.
+        let gpu_spike = tel.gpu_busy_pct >= 88 || self.dual_lat >= 0.25;
+        if regime == REGIME_GAME && tel.gpu_freq_mhz >= 850 && tel.gpu_busy_pct <= 70 && !gpu_spike {
+            self.gpu_pace_streak = self.gpu_pace_streak.saturating_add(1).min(20);
+        } else if tel.gpu_busy_pct >= 86 || gpu_spike || regime != REGIME_GAME {
+            self.gpu_pace_streak = 0;
+        }
+
         let raw_gpu_hr = if regime == REGIME_GAME {
-            (122.0 + 8.0 * self.dual_lat - 6.0 * self.dual_therm).clamp(105.0, 140.0)
+            if gpu_spike {
+                (120.0 + 8.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(112.0, 132.0)
+            } else if tel.gpu_freq_mhz >= 850 {
+                (110.0 + 6.0 * self.dual_lat - 4.0 * self.dual_therm).clamp(104.0, 118.0)
+            } else if tel.gpu_freq_mhz >= 650 {
+                (113.0 + 7.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(105.0, 122.0)
+            } else {
+                (117.0 + 7.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(106.0, 126.0)
+            }
         } else if regime == REGIME_IDLE || regime == REGIME_THERMAL {
             106.0
         } else {
-            (115.0 + 6.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(105.0, 130.0)
+            (113.0 + 6.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(105.0, 126.0)
         };
+
+        // Work-driven floor: prevents idle dips without forcing light 2D/menu scenes to 420+ MHz.
         let raw_gpu_min: f64 = if regime == REGIME_GAME && self.dual_therm < 0.45 {
-            if self.dual_lat > 0.35 { 520.0 } else { 420.0 }
+            let base_floor = (self.gpu_work_ewma_mhz * 0.85).clamp(240.0, 480.0);
+            let lat_bump = if self.dual_lat > 0.35 { 40.0 } else { 0.0 };
+            (base_floor + lat_bump).min(520.0)
         } else {
             0.0
         };
-        let raw_gpu_max = if self.dual_therm >= 0.45 || tel.therm.gpu_c >= 76.0 {
+
+        // Bit 0 encodes ceiling kind without changing 128B LUT / kfunc ABI:
+        // even = hard thermal ceiling (always enforced), odd = soft pace ceiling (5ms spike bypass).
+        let therm_gpu_max = if self.dual_therm >= 0.45 || tel.therm.gpu_c >= 76.0 {
             let therm_drive = self.dual_therm.max((tel.therm.gpu_c - 72.0).max(0.0) * 0.25);
-            (1100.0 - 180.0 * (therm_drive - 0.35).max(0.0)).clamp(420.0, 950.0)
+            ((1100.0 - 180.0 * (therm_drive - 0.35).max(0.0)).clamp(420.0, 950.0).round() as u16) & !1u16
         } else {
-            0.0
+            0u16
         };
+        // Thermal cap always takes precedence (even parity -> never bypassed by 5ms spike escape).
+        // Soft pace targets ~76% busy (10pp below the 86% abort threshold -> zero self-reset ping-pong).
+        let pace_gpu_max = if therm_gpu_max == 0 && self.gpu_pace_streak >= 5 {
+            ((self.gpu_work_ewma_mhz / 0.76).clamp(620.0, 950.0).round() as u16) | 1u16
+        } else {
+            0u16
+        };
+        let raw_gpu_max_u16 = if therm_gpu_max > 0 { therm_gpu_max } else { pace_gpu_max };
         let raw_llcc: u16 = if regime == REGIME_MEMWALL
             || tel.mem_stall_frac >= 0.25
             || (regime == REGIME_GAME && self.dual_lat > 0.25)
@@ -433,7 +497,7 @@ impl MpcController {
             dual_lat_x1000: (self.dual_lat * 1000.0).round() as u32,
             dual_therm_x1000: (self.dual_therm * 1000.0).round() as u32,
             gpu_min_mhz: raw_gpu_min.round() as u16,
-            gpu_max_mhz: raw_gpu_max.round() as u16,
+            gpu_max_mhz: raw_gpu_max_u16,
             gpu_headroom_pct: raw_gpu_hr.round() as u16,
             llcc_boost: raw_llcc,
             reserved: [0; 3],
@@ -442,8 +506,9 @@ impl MpcController {
         if self.solve_seq > 1 {
             lut = smooth_lut(&self.prev_lut, &lut);
         }
-        if lut.gpu_max_mhz > 0 && lut.gpu_min_mhz > lut.gpu_max_mhz {
-            lut.gpu_min_mhz = lut.gpu_max_mhz;
+        let max_eff = lut.gpu_max_mhz & !1u16;
+        if max_eff > 0 && lut.gpu_min_mhz > max_eff {
+            lut.gpu_min_mhz = max_eff;
         }
         self.prev_lut = lut;
         lut
@@ -633,8 +698,25 @@ fn smooth_lut(prev: &ChaosMpcLut, next: &ChaosMpcLut) -> ChaosMpcLut {
     out.dvfs_deadband = blend(prev.dvfs_deadband, next.dvfs_deadband, 6);
     out.pack_util_thresh = blend(prev.pack_util_thresh, next.pack_util_thresh, 20);
     out.gpu_min_mhz = blend(prev.gpu_min_mhz, next.gpu_min_mhz, 60);
-    out.gpu_max_mhz = blend(prev.gpu_max_mhz, next.gpu_max_mhz, 70);
-    out.gpu_headroom_pct = blend(prev.gpu_headroom_pct, next.gpu_headroom_pct, 4);
+    // Preserve bit-0 ceiling kind (even=hard thermal, odd=soft pace); never blend across modes.
+    out.gpu_max_mhz = if prev.gpu_max_mhz == 0
+        || next.gpu_max_mhz == 0
+        || (prev.gpu_max_mhz & 1) != (next.gpu_max_mhz & 1)
+    {
+        next.gpu_max_mhz
+    } else {
+        (blend(prev.gpu_max_mhz, next.gpu_max_mhz, 70) & !1u16) | (next.gpu_max_mhz & 1u16)
+    };
+    // Asymmetric headroom slew: +10% instant upward spike attack, -3% smooth pacing descent.
+    out.gpu_headroom_pct = if prev.gpu_headroom_pct == 0 || next.gpu_headroom_pct == 0 {
+        next.gpu_headroom_pct
+    } else if next.gpu_headroom_pct > prev.gpu_headroom_pct {
+        prev.gpu_headroom_pct
+            .saturating_add((next.gpu_headroom_pct - prev.gpu_headroom_pct).min(10))
+    } else {
+        prev.gpu_headroom_pct
+            .saturating_sub((prev.gpu_headroom_pct - next.gpu_headroom_pct).min(3))
+    };
     out
 }
 
@@ -834,15 +916,15 @@ mod tests {
         em.reset_rls();
         let mut mpc = MpcController::new(em);
 
-        // Cool gaming tick -> GPU min floor + higher headroom + LLCC boost, uncapped GPU max.
+        // Cool gaming tick -> work-driven GPU floor + Race-to-Pace headroom + LLCC boost.
         let mut game = base_tel();
         game.gpu_busy_pct = 75;
         game.gpu_freq_mhz = 700;
         let glut = mpc.step(&game);
         assert_eq!(glut.regime_id, REGIME_GAME);
-        assert!(glut.gpu_min_mhz >= 420);
+        assert!(glut.gpu_min_mhz >= 380 && glut.gpu_min_mhz <= 480);
         assert_eq!(glut.gpu_max_mhz, 0);
-        assert!(glut.gpu_headroom_pct >= 120);
+        assert!(glut.gpu_headroom_pct >= 110 && glut.gpu_headroom_pct <= 122);
         assert!(glut.llcc_boost >= 1);
 
         // Hot GPU tick -> predictive thermal cap activates cleanly.
@@ -945,5 +1027,67 @@ mod tests {
             mpc.step(&on);
         }
         assert_eq!(mpc.em.rls_updates, before_step);
+    }
+
+    #[test]
+    fn test_mpc_m11_race_to_pace_and_spike_escape() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // 1. Light menu/dialogue game scene (350 MHz @ 50% busy = 175 MHz work):
+        //    work-driven floor stays low (240 MHz) instead of wasting power at 420+ MHz.
+        let mut light = base_tel();
+        light.gpu_freq_mhz = 350;
+        light.gpu_busy_pct = 50;
+        let llut = mpc.step(&light);
+        assert_eq!(llut.regime_id, REGIME_GAME);
+        assert!(llut.gpu_min_mhz <= 260, "light scene gpu_min too high: {}", llut.gpu_min_mhz);
+
+        // 2. Sustained high-cliff under-utilized game (950 MHz @ 55% busy = 522 MHz work):
+        //    after 5+ ticks Race-to-Pace engages odd soft ceiling (~687 MHz) & trims headroom <=115%.
+        let mut cliff = base_tel();
+        cliff.c0_busy_cores = 1.6;
+        cliff.gpu_freq_mhz = 950;
+        cliff.gpu_busy_pct = 55;
+        let mut plut = llut;
+        for i in 1..=8 {
+            cliff.now_ns += 100_000_000 * i;
+            plut = mpc.step(&cliff);
+        }
+        assert!(plut.gpu_headroom_pct <= 115, "cliff headroom not paced: {}", plut.gpu_headroom_pct);
+        assert!(
+            plut.gpu_max_mhz >= 620 && plut.gpu_max_mhz <= 760 && (plut.gpu_max_mhz & 1) == 1,
+            "expected odd Race-to-Pace soft ceiling in 620..760 MHz, got {}",
+            plut.gpu_max_mhz
+        );
+        assert_eq!(plut.c1_min_perf, 0, "GPU-bound light CPU must not pin C1 min");
+
+        // 2b. Once GPU settles at lower OPP (660 MHz @ 79% busy), pace stays engaged (zero ping-pong).
+        let mut settled = cliff.clone();
+        settled.now_ns += 500_000_000;
+        settled.gpu_freq_mhz = 660;
+        settled.gpu_busy_pct = 79;
+        let settled_lut = mpc.step(&settled);
+        assert_eq!(settled_lut.gpu_max_mhz & 1, 1, "settled pace must not self-reset at 79% busy");
+
+        // 2c. Thermal cap overrides soft pace and smooth_lut MUST keep even parity (hard cap).
+        let mut hot_pace = settled.clone();
+        hot_pace.now_ns += 100_000_000;
+        hot_pace.therm.gpu_c = 79.0;
+        let hlut = mpc.step(&hot_pace);
+        assert!(
+            hlut.gpu_max_mhz >= 420 && (hlut.gpu_max_mhz & 1) == 0,
+            "thermal cap must override soft pace with even parity, got {}",
+            hlut.gpu_max_mhz
+        );
+
+        // 3. Sudden combat spike (92% busy, cool GPU): MUST uncap immediately on tick 1 & jump headroom!
+        let mut spike = cliff.clone();
+        spike.now_ns = hot_pace.now_ns + 100_000_000;
+        spike.gpu_busy_pct = 92;
+        let slut = mpc.step(&spike);
+        assert_eq!(slut.gpu_max_mhz, 0, "combat spike must uncap gpu_max_mhz immediately");
+        assert!(slut.gpu_headroom_pct >= 118, "spike headroom did not attack in 1 tick: {}", slut.gpu_headroom_pct);
     }
 }

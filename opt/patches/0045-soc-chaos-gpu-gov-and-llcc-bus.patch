@@ -8,7 +8,8 @@ and telemetry fields:
 - CHAOS_SOC_EN_LLCC (bit 6): lockless irq_work -> work_struct SCMI kick
   trampoline (chaos_llcc_kick_fn) for hardware LLCC_CPUSS SCID activation.
 - CHAOS_SOC_EN_HANDOFF (bit 7): enable bit for direct lock-owner handoff.
-- Telemetry counters: gpu_smc_saved, llcc_kicks, handoff_hits, erofs_iopoll_hits.
+- Telemetry counters: gpu_smc_saved, gpu_pace_saves, llcc_kicks, handoff_hits,
+  erofs_iopoll_hits.
 
 diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
 --- a/include/linux/chaos_soc.h
@@ -25,7 +26,7 @@ diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
  #define CHAOS_SOC_T0_SLOTS	8
  
  struct chaos_soc_ctrl {
-@@ -36,6 +39,17 @@
+@@ -36,6 +39,18 @@
  	atomic64_t iopoll_spins;
  	u64 frame_gate_epoch_ns;
  	u64 frame_gate_cool_until_ns;
@@ -37,6 +38,7 @@ diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
 +	u64 vsync_period_ns;
 +	u64 vsync_last_ns;
 +	atomic64_t gpu_smc_saved;
++	atomic64_t gpu_pace_saves;
 +	atomic64_t llcc_kicks;
 +	atomic64_t handoff_hits;
 +	atomic64_t erofs_iopoll_hits;
@@ -96,17 +98,18 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  {
  	u64 now = ktime_get_ns();
 -	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d frame_gate=%d tdma_yields=compact:%lld,gc:%lld,wb:%lld,kswapd:%lld iopoll=%lld spins=%lld\n",
-+	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d frame_gate=%d tdma_yields=compact:%lld,gc:%lld,wb:%lld,kswapd:%lld iopoll=%lld spins=%lld gpu_smc_saved=%lld llcc_kicks=%lld handoff=%lld erofs_iopoll=%lld\n",
++	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d frame_gate=%d tdma_yields=compact:%lld,gc:%lld,wb:%lld,kswapd:%lld iopoll=%lld spins=%lld gpu_smc_saved=%lld gpu_pace_saves=%lld llcc_kicks=%lld handoff=%lld erofs_iopoll=%lld\n",
  		   READ_ONCE(chaos_soc_ctrl.enable_mask),
  		   (long long)atomic64_read(&chaos_soc_ctrl.adios_t0_hits),
  		   (long long)atomic64_read(&chaos_soc_ctrl.kgsl_boosts),
-@@ -179,7 +200,11 @@
+@@ -179,7 +200,12 @@
  		   (long long)atomic64_read(&chaos_soc_ctrl.tdma_wb_yields),
  		   (long long)atomic64_read(&chaos_soc_ctrl.tdma_kswapd_yields),
  		   (long long)atomic64_read(&chaos_soc_ctrl.iopoll_hits),
 -		   (long long)atomic64_read(&chaos_soc_ctrl.iopoll_spins));
 +		   (long long)atomic64_read(&chaos_soc_ctrl.iopoll_spins),
 +		   (long long)atomic64_read(&chaos_soc_ctrl.gpu_smc_saved),
++		   (long long)atomic64_read(&chaos_soc_ctrl.gpu_pace_saves),
 +		   (long long)atomic64_read(&chaos_soc_ctrl.llcc_kicks),
 +		   (long long)atomic64_read(&chaos_soc_ctrl.handoff_hits),
 +		   (long long)atomic64_read(&chaos_soc_ctrl.erofs_iopoll_hits));

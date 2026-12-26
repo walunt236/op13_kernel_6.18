@@ -477,9 +477,16 @@ fn cmd_mpc(args: &[String]) -> i32 {
                 lut.c1_perf_cap, lut.c0_t0_floor, lut.c1_min_perf,
                 lut.dvfs_deadband, lut.pack_util_thresh, lut.soc_ddr_floor_pct,
             );
+            let gpu_max_str = if lut.gpu_max_mhz == 0 {
+                "0MHz".to_string()
+            } else if (lut.gpu_max_mhz & 1) != 0 {
+                format!("{}MHz(pace)", lut.gpu_max_mhz & !1)
+            } else {
+                format!("{}MHz(therm)", lut.gpu_max_mhz)
+            };
             println!(
-                "soc:   gpu=[min:{}MHz max:{}MHz hr:{}%] llcc_boost={}",
-                lut.gpu_min_mhz, lut.gpu_max_mhz, lut.gpu_headroom_pct, lut.llcc_boost,
+                "soc:   gpu=[min:{}MHz max:{} hr:{}%] llcc_boost={}",
+                lut.gpu_min_mhz, gpu_max_str, lut.gpu_headroom_pct, lut.llcc_boost,
             );
             println!("c1_promo_util[sib][mclass] (demote_offset={}):", lut.c1_demote_offset);
             let sib_lbl = ["solo(0-1)", "light(2) ", "med(3-4) ", "heavy(5+)"];
