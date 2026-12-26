@@ -204,4 +204,14 @@ append_block("drivers/android/binder/Makefile", "# op13 fork: rust_binder -O3 (o
 append_block("rust/Makefile", "# op13 fork: rust kernel/pin_init -O3 (opt/common_fix.py)",
              ["RUSTFLAGS_kernel.o += -Copt-level=3", "RUSTFLAGS_pin_init.o += -Copt-level=3"], optional=True)
 
+edit("kernel/sched/cputime.c",
+     "\t\tif (vtime->state == VTIME_GUEST)\n\t\t\tgtime += vtime->gtime + vtime_delta(vtime);\n\n\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn gtime;\n}\n",
+     "\t\tif (vtime->state == VTIME_GUEST)\n\t\t\tgtime += vtime->gtime + vtime_delta(vtime);\n\n\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn gtime;\n}\nEXPORT_SYMBOL_GPL(task_gtime);\t/* op13 fork: NO_HZ_FULL vtime export (opt/common_fix.py) */\n",
+     done="EXPORT_SYMBOL_GPL(task_gtime);")
+
+edit("kernel/sched/cputime.c",
+     "\t\tif (vtime->state == VTIME_SYS)\n\t\t\t*stime += vtime->stime + delta;\n\t\telse\n\t\t\t*utime += vtime->utime + delta;\n\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn ret;\n}\n",
+     "\t\tif (vtime->state == VTIME_SYS)\n\t\t\t*stime += vtime->stime + delta;\n\t\telse\n\t\t\t*utime += vtime->utime + delta;\n\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn ret;\n}\nEXPORT_SYMBOL_GPL(task_cputime);\t/* op13 fork: NO_HZ_FULL msm_sysstats export (opt/common_fix.py) */\n",
+     done="EXPORT_SYMBOL_GPL(task_cputime);")
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

@@ -251,7 +251,6 @@ _OP13_FIX_CHECKS = "\n".join(
         (_VO + "cpu/sched/sched_assist/sched_assist.c", ("chaos-sensor: sched_assist task hint", "chaos-sensor: sched_assist register")),
         (_VO + "cpu/sched/frame_boost/frame_group.c", ("chaos-sensor: frame_group hint", "chaos-sensor: frame_group register")),
         (_VO + "synchronize/sched_assist_locking.c", ("chaos-gate: sched_assist_locking header", "chaos-gate: sched_assist_locking time")),
-        (_VQ + "graphics-kernel/governor_msm_adreno_tz.c", ("chaos-soc kgsl lookahead",)),
         (_VQ + "wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h", ("wdev->wiphy fallback",)),
         (_VQ + "dataipa/drivers/platform/msm/gsi/gsi.c", ("error instead of BUG",)),
         (_VO + "charger/v2/charger_ic/oplus_hal_adsp.c", ("op13_fw_usb_type(resp_msg->value) : resp_msg->value;",)),
@@ -260,7 +259,7 @@ _OP13_FIX_CHECKS = "\n".join(
 )
 
 VENDOR_CACHE_TAIL = (
-    '\tpython3 -I "$ROOT/opt/vendor_fix.py" "$P1/tree"\n'
+    '\tpython3 -I "$ROOT/opt/vendor_fix.py" --skip graphics-kernel "$P1/tree"\n'
     '\tif [ -n "$VK1" ]; then\n\t\tvp_save "$P1" "op13-$VK1"\n\tfi\nfi\nop13_fix_ok=1\n'
     "while IFS='|' read -r _rel _want; do\n"
     '\t[ -n "$_rel" ] || continue\n\t_f=$P1/tree/$_rel\n\tif [ ! -f "$_f" ]; then\n'
@@ -630,10 +629,10 @@ def patch_perf_tune():
 def patch_build_tp():
     a = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
     inject_once("scripts/build_tp.sh", a, a +
-                'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only governor_msm_adreno_tz "$TP"\n'
+                'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only graphics-kernel "$TP"\n'
                 'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n',
-                "governor_msm_adreno_tz", "[opt] build_tp.sh: tp_op13_fix.py anchor count != 1",
-                "[opt] build_tp.sh: 注入 KGSL 前瞻提频 + smcinvoke 日志降噪")
+                "--only graphics-kernel", "[opt] build_tp.sh: tp_op13_fix.py anchor count != 1",
+                "[opt] build_tp.sh: 注入 KGSL Zero-TZ/M16 GPU UV + smcinvoke 日志降噪")
 
 
 def patch_build_soc():

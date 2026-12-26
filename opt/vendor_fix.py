@@ -5,12 +5,15 @@ import pathlib
 import sys
 
 args = sys.argv[1:]
-IF_PRESENT, ONLY = False, None
+IF_PRESENT, ONLY, SKIPS = False, None, []
 while args and args[0].startswith("--"):
     if args[0] == "--if-present":
         IF_PRESENT, args = True, args[1:]
     elif args[0] == "--only":
         ONLY, args = args[1], args[2:]
+    elif args[0] == "--skip":
+        SKIPS.append(args[1])
+        args = args[2:]
     else:
         sys.exit(f"vendor_fix: unknown option {args[0]}")
 T = os.path.abspath(args[0])
@@ -764,6 +767,8 @@ def files(pattern):
 n = 0
 for pattern, old, new, done in FIXES:
     if ONLY and ONLY not in pattern:
+        continue
+    if any(sk in pattern for sk in SKIPS):
         continue
     for p in files(pattern):
         rel = p.relative_to(T)

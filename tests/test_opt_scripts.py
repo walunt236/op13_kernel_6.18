@@ -350,6 +350,13 @@ class TestCommonFix(unittest.TestCase):
             ),
             "drivers/android/binder/Makefile": "obj-y += rust_binder_main.o\n",
             "rust/Makefile": "obj-y += kernel.o\n",
+            "kernel/sched/cputime.c": (
+                "\t\tif (vtime->state == VTIME_GUEST)\n\t\t\tgtime += vtime->gtime + vtime_delta(vtime);\n\n"
+                "\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn gtime;\n}\n"
+                "\t\tif (vtime->state == VTIME_SYS)\n\t\t\t*stime += vtime->stime + delta;\n"
+                "\t\telse\n\t\t\t*utime += vtime->utime + delta;\n"
+                "\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn ret;\n}\n"
+            ),
         })
 
     def test_all_edits_and_idempotency(self):
@@ -357,7 +364,10 @@ class TestCommonFix(unittest.TestCase):
             root = pathlib.Path(td)
             self._fixture(root)
             r1 = run_opt("common_fix.py", root)
-            self.assertIn("common_fix: 21 changes", r1.stdout)
+            self.assertIn("common_fix: 23 changes", r1.stdout)
+            cputime = (root / "kernel/sched/cputime.c").read_text()
+            self.assertIn("EXPORT_SYMBOL_GPL(task_cputime);", cputime)
+            self.assertIn("EXPORT_SYMBOL_GPL(task_gtime);", cputime)
             self.assertIn("CFLAGS_memcomp.o += -O3 -mno-global-merge", (root / "mm/Makefile").read_text())
             self.assertNotIn("-Zomit-crate-disambiguators=y", (root / "Makefile").read_text())
             self.assertIn("-Ctarget-cpu=oryon-1", (root / "arch/arm64/Makefile").read_text())
@@ -516,6 +526,14 @@ class TestVendorFix(unittest.TestCase):
             self.assertIn("vendor_fix: 42 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
+
+        with tempfile.TemporaryDirectory() as td_skip:
+            root_skip = pathlib.Path(td_skip)
+            self._fixture(root_skip)
+            hfi_before = (root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text()
+            r_skip = run_opt("vendor_fix.py", "--skip", "graphics-kernel", root_skip)
+            self.assertIn("vendor_fix: 30 fixes applied", r_skip.stdout)
+            self.assertEqual((root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text(), hfi_before)
 
         with tempfile.TemporaryDirectory() as empty:
             r_ifp = run_opt("vendor_fix.py", "--if-present", "--only", "smcinvoke", empty)
