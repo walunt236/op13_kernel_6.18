@@ -525,7 +525,20 @@ impl FrameClosedLoop {
             || jank_ratio >= 0.06
             || inp.d_sde_underruns > 0;
 
-        let (bottleneck, jank_severity) = if in_warmup || !inp.m12_enabled {
+        // Layer 6b: Reject low-FPS ambient animations / embedded GIFs / 24fps videos (e.g. social
+        // feed at ~20fps with <4ms GPU time & relaxed CPU/GPU) from triggering false BN_CPU boosts.
+        let ambient_low_fps = self.target_fps <= 30
+            && actual_fps < 26.5
+            && gpu_e2e_p75_us < 4_000
+            && inp.gpu_busy_pct < 35
+            && inp.c0_busy_cores < 1.5
+            && inp.c1_busy_cores < 0.35
+            && inp.d_sde_underruns == 0;
+
+        let (bottleneck, jank_severity) = if in_warmup || !inp.m12_enabled || ambient_low_fps {
+            if ambient_low_fps {
+                self.hygiene.rej_low_cadence = self.hygiene.rej_low_cadence.saturating_add(1);
+            }
             self.clean_streak = 0;
             self.pareto_trim = 0.0;
             (Bottleneck::None, 0.0)
@@ -860,5 +873,41 @@ mod tests {
         assert_eq!(f.target_fps, 60);
         assert_eq!(f.dom_tgid, 22354);
         assert!(out.pareto_trim >= 0.30, "Vulkan 60fps via SDE must engage Pareto: {}", out.pareto_trim);
+    }
+
+    #[test]
+    fn test_m12_ambient_low_fps_gif_never_false_cpu_boost() {
+        let mut fc = FrameClosedLoop::new();
+        let mut now = 70_000_000_000u64;
+        let mut out = FrameControlOut::default();
+
+        // Embedded 20fps GIF/video inside Twitter: dt=50ms, gpu_e2e=1.5ms, relaxed CPU/GPU.
+        for t in 1..=20 {
+            now += 100_000_000;
+            let batch = [
+                mk_sample(t * 2, now - 50_000_000, 50_000, 1_500, 23593, false),
+                mk_sample(t * 2 + 1, now, 50_000, 1_500, 23593, false),
+            ];
+            let mut inp = base_inp(now, &batch);
+            inp.gpu_busy_pct = 5;
+            inp.c0_busy_cores = 0.4;
+            inp.c1_busy_cores = 0.05;
+            out = fc.step(&inp);
+        }
+        assert_eq!(out.bottleneck, Bottleneck::None, "20fps ambient GIF must not false-trigger BN_CPU");
+        assert_eq!(out.pareto_trim, 0.0);
+
+        // If CPU is genuinely loaded under a 30fps->20fps drop, BN_CPU must still engage!
+        now += 100_000_000;
+        let batch = [
+            mk_sample(990, now - 50_000_000, 50_000, 1_500, 23593, false),
+            mk_sample(991, now, 50_000, 1_500, 23593, false),
+        ];
+        let mut busy_inp = base_inp(now, &batch);
+        busy_inp.gpu_busy_pct = 15;
+        busy_inp.c0_busy_cores = 2.4;
+        busy_inp.c1_busy_cores = 0.6;
+        let busy_out = fc.step(&busy_inp);
+        assert_eq!(busy_out.bottleneck, Bottleneck::Cpu, "real CPU-loaded 20fps drop must still boost");
     }
 }
