@@ -629,7 +629,7 @@ def patch_perf_tune():
 def patch_build_tp():
     a = 'python3 -I "$ROOT/scripts/tp_op13_fix.py" "$TP"\n'
     inject_once("scripts/build_tp.sh", a, a +
-                'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only graphics-kernel "$TP"\n'
+                'python3 -I "$ROOT/opt/vendor_fix.py" --only graphics-kernel "$TP"\n'
                 'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n',
                 "--only graphics-kernel", "[opt] build_tp.sh: tp_op13_fix.py anchor count != 1",
                 "[opt] build_tp.sh: 注入 KGSL Zero-TZ/M16 GPU UV + smcinvoke 日志降噪")
