@@ -1,0 +1,38 @@
+From: op13_kernel_6.18 <op13@local>
+Subject: [PATCH] mm/page_ref: skip rcu_read_lock in page_ref_add_unless when HVO is disabled
+
+In page_ref_add_unless() (the underlying primitive of folio_try_get(),
+folio_ref_try_add(), and get_page_unless_zero()), rcu_read_lock() and
+rcu_read_unlock() exist solely to synchronize page_count_writable()
+against HugeTLB vmemmap optimization (HVO, vmemmap_remap_pte()).
+
+When CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP is disabled (as on Android
+GKI where CONFIG_HUGETLBFS=n), page_count_writable() unconditionally
+returns true, yet every folio_try_get() still executed a full
+preempt_disable()/preempt_enable() (or PREEMPT_RCU nesting pair) and
+resched check on the hottest page-cache read path.
+
+Guard the RCU critical section and page_count_writable() check with
+CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP. No struct page layout or KABI
+change.
+
+---
+diff --git a/include/linux/page_ref.h b/include/linux/page_ref.h
+--- a/include/linux/page_ref.h
++++ b/include/linux/page_ref.h
+@@ -231,11 +231,15 @@ static inline bool page_ref_add_unless(struct page *page, int nr, int u)
+ {
+ 	bool ret = false;
+ 
++#ifdef CONFIG_HUGETLB_PAGE_OPTIMIZE_VMEMMAP
+ 	rcu_read_lock();
+ 	/* avoid writing to the vmemmap area being remapped */
+ 	if (page_count_writable(page, u))
+ 		ret = atomic_add_unless(&page->_refcount, nr, u);
+ 	rcu_read_unlock();
++#else
++	ret = atomic_add_unless(&page->_refcount, nr, u);
++#endif
+ 
+ 	if (page_ref_tracepoint_active(page_ref_mod_unless))
+ 		__page_ref_mod_unless(page, nr, ret);

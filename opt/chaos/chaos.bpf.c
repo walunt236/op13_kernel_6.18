@@ -3101,7 +3101,27 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 	}
 
 	if (tctx) {
-		if (tctx->tier == TIER_BACKGROUND &&
+		u8 eff_tier = tctx->tier;
+
+		/* Mid-slice proxy-like escalation: ramp lock holder freq & kick C0->C1. */
+		if (c->lock_synergy && !(p->flags & CHAOS_PF_KTHREAD)) {
+			s32 tid = p->pid;
+			u64 *l_until = bpf_map_lookup_elem(&lock_boost_tid, &tid);
+
+			if (l_until) {
+				u64 raw_u = *l_until;
+
+				if (now < (raw_u & ~1ULL)) {
+					eff_tier = TIER_INTERACTIVE;
+					if ((raw_u & 1ULL) && !is_c1_cpu(cpu) &&
+					    mask_allows_all_c1(get_allowed_mask(p, tctx)))
+						p->scx.slice = 0;
+				} else {
+					bpf_map_delete_elem(&lock_boost_tid, &tid);
+				}
+			}
+		}
+		if (eff_tier == TIER_BACKGROUND &&
 		    (CHAOS_READ_ONCE(dsq_hint_mask) &
 		     (is_c1_cpu(cpu) ? (1U << DSQ_C1_CRIT) : (1U << DSQ_C0_CRIT))))
 			p->scx.slice = 0;
@@ -3112,12 +3132,13 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 		}
 		{
 			bool frame_elig = (tctx->vendor_hot != 0) || (umin > 0) ||
-					  (tctx->lat_sens != 0 && tctx->t0_direct != 0);
+					  (tctx->lat_sens != 0 && tctx->t0_direct != 0) ||
+					  (eff_tier == TIER_INTERACTIVE && tctx->tier != TIER_INTERACTIVE);
 			bool gpu_bound = c->gpu_synergy && task_is_gpu_bound(tctx, now);
 			bool memwall = c->pmu_synergy && tctx->util_ewma >= 320U &&
 				       task_is_pmu_memwall(tctx, now);
 			bool vsync_urgent = c->vsync_synergy &&
-					    (tctx->tier == TIER_INTERACTIVE || tctx->vendor_heavy) &&
+					    (eff_tier == TIER_INTERACTIVE || tctx->vendor_heavy) &&
 					    vsync_deadline_urgent(now);
 			u32 mclass = gpu_bound ? CHAOS_MCLASS_GPU
 				     : (memwall ? CHAOS_MCLASS_MEMWALL
@@ -3131,7 +3152,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 			barrier_var(mclass);
 			maybe_emit_soc_hint(p, tctx, cctx, now, gpu_bound, memwall, vsync_urgent);
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
-				       tctx->tier, frame_elig, gpu_bound, memwall, mclass);
+				       eff_tier, frame_elig, gpu_bound, memwall, mclass);
 			maybe_export_cpu_snap(cpu, cctx, tctx, now);
 		}
 	}
