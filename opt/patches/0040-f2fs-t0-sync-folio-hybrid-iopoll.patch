@@ -11,15 +11,16 @@ non-verity, non-compressed, inlinecrypt/plain files).
 diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
 --- a/fs/f2fs/data.c
 +++ b/fs/f2fs/data.c
-@@ -21,6 +21,7 @@
+@@ -21,6 +21,8 @@
  #include <linux/sched/signal.h>
  #include <linux/fiemap.h>
  #include <linux/iomap.h>
++#include <linux/delay.h>
 +#include <linux/chaos_soc.h>
  
  #include "f2fs.h"
  #include "node.h"
-@@ -2975,6 +2976,50 @@
+@@ -2975,6 +2977,57 @@
   * This function was originally taken from fs/mpage.c, and customized for f2fs.
   * Major change was from block_size == page_size in f2fs by default.
   */
@@ -35,8 +36,9 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
 +	 * flush any active blk plug immediately, and poll until
 +	 * f2fs_read_end_io() drops its ref (__bi_cnt -> 1) or dm/blk clears
 +	 * REQ_POLLED for IRQ fallback (including DM suspend queue_io()).
-+	 * Never break on bi_cookie == BLK_QC_T_NONE while REQ_POLLED is still
-+	 * set (e.g. async kblockd elevator dispatch on raw blk-mq).
++	 * Never break while REQ_POLLED is set (DM holds a poll ref until
++	 * dm_poll_bio() reaps it); after 192 fast spins switch to sleep backoff
++	 * so stalls never burn CPU or starve completion kworkers.
 +	 */
 +	bio->bi_opf |= REQ_POLLED | REQ_NOMERGE;
 +	bio_get(bio);
@@ -60,8 +62,14 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
 +		spins++;
 +		if (atomic_read_acquire(&bio->__bi_cnt) <= 1)
 +			break;
-+		cond_resched();
-+		cpu_relax();
++		if (spins < 192U) {
++			cond_resched();
++			cpu_relax();
++		} else if (spins < 208U) {
++			usleep_range(150, 300);
++		} else {
++			schedule_timeout_uninterruptible(1);
++		}
 +	}
 +	chaos_soc_iopoll_record(spins);
 +	bio_put(bio);
@@ -70,7 +78,7 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
  static int f2fs_mpage_readpages(struct inode *inode, struct fsverity_info *vi,
  		struct readahead_control *rac, struct folio *folio)
  {
-@@ -3099,6 +3144,15 @@
+@@ -3099,6 +3150,15 @@
  		}
  #endif
  	}

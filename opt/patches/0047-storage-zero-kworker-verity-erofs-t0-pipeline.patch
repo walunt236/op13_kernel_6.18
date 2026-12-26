@@ -63,15 +63,16 @@ diff --git a/drivers/md/dm-verity-target.c b/drivers/md/dm-verity-target.c
 diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
 --- a/fs/erofs/zdata.c
 +++ b/fs/erofs/zdata.c
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,8 @@
  #include "compress.h"
  #include <linux/psi.h>
  #include <linux/cpuhotplug.h>
++#include <linux/delay.h>
 +#include <linux/chaos_soc.h>
  #include <trace/events/erofs.h>
  #include <trace/hooks/fs.h>
  
-@@ -1637,6 +1638,47 @@
+@@ -1637,6 +1639,56 @@
  		bio_put(bio);
  }
  
@@ -82,7 +83,10 @@ diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
 +	/*
 +	 * SAFETY: REQ_NOMERGE prevents plug/sched merges from stranding
 +	 * bi_cookie at BLK_QC_T_NONE; bio_get() pins __bi_cnt at 2 until
-+	 * z_erofs_endio() drops its ref (__bi_cnt -> 1) or DM clears REQ_POLLED.
++	 * z_erofs_endio() drops its ref (__bi_cnt -> 1). Keep polling until
++	 * dm_poll_bio() reaps dm_io's poll ref, but switch to sleep backoff
++	 * after 192 fast spins so dm-verity kverityd hash-miss fallbacks
++	 * never busy-spin or starve verify_wq.
 +	 */
 +	bio->bi_opf |= REQ_POLLED | REQ_NOMERGE;
 +	bio_get(bio);
@@ -106,8 +110,14 @@ diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
 +		spins++;
 +		if (atomic_read_acquire(&bio->__bi_cnt) <= 1)
 +			break;
-+		cond_resched();
-+		cpu_relax();
++		if (spins < 192U) {
++			cond_resched();
++			cpu_relax();
++		} else if (spins < 208U) {
++			usleep_range(150, 300);
++		} else {
++			schedule_timeout_uninterruptible(1);
++		}
 +	}
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +	atomic64_inc(&chaos_soc_ctrl.erofs_iopoll_hits);
@@ -119,7 +129,7 @@ diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
  static void z_erofs_submit_queue(struct z_erofs_frontend *f,
  				 struct z_erofs_decompressqueue *fgq,
  				 bool *force_fg, bool readahead)
-@@ -1758,7 +1797,15 @@
+@@ -1758,7 +1809,15 @@
  			erofs_fscache_submit_bio(bio);
  		else {
  			trace_android_vh_erofs_iostat_submit(sb, bio);
@@ -136,7 +146,7 @@ diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
  		}
  	}
  	if (memstall)
-@@ -1785,7 +1832,10 @@
+@@ -1785,7 +1844,10 @@
  
  	force_fg = (syncmode == EROFS_SYNC_DECOMPRESS_AUTO && !rabytes) ||
  		(syncmode == EROFS_SYNC_DECOMPRESS_FORCE_ON &&
@@ -151,16 +161,17 @@ diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
 diff --git a/fs/iomap/buffered-io.c b/fs/iomap/buffered-io.c
 --- a/fs/iomap/buffered-io.c
 +++ b/fs/iomap/buffered-io.c
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,9 @@
   */
  #include <linux/iomap.h>
  #include <linux/buffer_head.h>
 +#include <linux/blkdev.h>
++#include <linux/delay.h>
 +#include <linux/chaos_soc.h>
  #include <linux/writeback.h>
  #include <linux/swap.h>
  #include <linux/migrate.h>
-@@ -387,6 +389,47 @@
+@@ -387,6 +390,56 @@
  	bio_put(bio);
  }
  
@@ -171,7 +182,10 @@ diff --git a/fs/iomap/buffered-io.c b/fs/iomap/buffered-io.c
 +	/*
 +	 * SAFETY: REQ_NOMERGE prevents plug/sched merges from stranding
 +	 * bi_cookie at BLK_QC_T_NONE; bio_get() pins __bi_cnt at 2 until
-+	 * iomap_read_end_io() drops its ref (__bi_cnt -> 1) or DM clears REQ_POLLED.
++	 * iomap_read_end_io() drops its ref (__bi_cnt -> 1). Keep polling until
++	 * dm_poll_bio() reaps dm_io's poll ref, but switch to sleep backoff
++	 * after 192 fast spins so dm-verity kverityd hash-miss fallbacks
++	 * never busy-spin or starve verify_wq.
 +	 */
 +	bio->bi_opf |= REQ_POLLED | REQ_NOMERGE;
 +	bio_get(bio);
@@ -195,8 +209,14 @@ diff --git a/fs/iomap/buffered-io.c b/fs/iomap/buffered-io.c
 +		spins++;
 +		if (atomic_read_acquire(&bio->__bi_cnt) <= 1)
 +			break;
-+		cond_resched();
-+		cpu_relax();
++		if (spins < 192U) {
++			cond_resched();
++			cpu_relax();
++		} else if (spins < 208U) {
++			usleep_range(150, 300);
++		} else {
++			schedule_timeout_uninterruptible(1);
++		}
 +	}
 +#ifdef CONFIG_SCHED_CLASS_EXT
 +	atomic64_inc(&chaos_soc_ctrl.erofs_iopoll_hits);
@@ -208,7 +228,7 @@ diff --git a/fs/iomap/buffered-io.c b/fs/iomap/buffered-io.c
  struct iomap_readpage_ctx {
  	struct folio		*cur_folio;
  	bool			cur_folio_in_bio;
-@@ -505,7 +546,14 @@
+@@ -505,7 +557,14 @@
  		iter.status = iomap_read_folio_iter(&iter, &ctx);
  
  	if (ctx.bio) {
