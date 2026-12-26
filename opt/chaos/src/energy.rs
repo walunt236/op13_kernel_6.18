@@ -66,12 +66,33 @@ pub const SM8750_C1_OPPS: &[OppPoint] = &[
 /// C1 @ 4.09 GHz (538.5 kEAS) ~ 2.05W/core => theta_c1 ~ 3.8 mW/kEAS;
 /// Screen-on idle baseline ~ 650 mW.
 pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 2800.0, 120.0, 650.0];
-const THETA_MIN: [f64; RLS_DIM] = [2.0, 2.0, 400.0, 30.0, 250.0];
-const THETA_MAX: [f64; RLS_DIM] = [6.8, 6.8, 7000.0, 500.0, 1800.0];
+const THETA_MIN: [f64; RLS_DIM] = [2.6, 2.4, 400.0, 30.0, 250.0];
+const THETA_MAX: [f64; RLS_DIM] = [5.8, 5.6, 7000.0, 500.0, 2200.0];
+const C1_C0_RATIO_MIN: f64 = 0.78;
+const C1_C0_RATIO_MAX: f64 = 1.15;
 const RLS_LAMBDA: f64 = 0.992;
 // OnePlus 13 2S fuel gauge has ~10 mA quantization (~88 mW LSB); R = sigma^2 = 100^2 mW^2.
 const RLS_MEAS_VAR: f64 = 10_000.0;
 const RLS_INIT_VAR: [f64; RLS_DIM] = [1.5, 1.5, 4e5, 4e3, 4e4];
+
+#[inline]
+fn project_silicon_coupling(theta: &mut [f64; RLS_DIM]) {
+    for i in 0..RLS_DIM {
+        theta[i] = theta[i].clamp(THETA_MIN[i], THETA_MAX[i]);
+    }
+    // C0 & C1 share the same N3E silicon & kernel EM unit; prevent collinearity from tearing them apart.
+    let lo = (theta[0] * C1_C0_RATIO_MIN).max(THETA_MIN[1]);
+    let hi = (theta[0] * C1_C0_RATIO_MAX).min(THETA_MAX[1]);
+    if theta[1] < lo {
+        let mid = 0.5 * (theta[0] + theta[1] / C1_C0_RATIO_MIN);
+        theta[0] = mid.clamp(THETA_MIN[0], THETA_MAX[0]);
+        theta[1] = (theta[0] * C1_C0_RATIO_MIN).clamp(THETA_MIN[1], THETA_MAX[1]);
+    } else if theta[1] > hi {
+        let mid = 0.5 * (theta[0] + theta[1] / C1_C0_RATIO_MAX);
+        theta[0] = mid.clamp(THETA_MIN[0], THETA_MAX[0]);
+        theta[1] = (theta[0] * C1_C0_RATIO_MAX).clamp(THETA_MIN[1], THETA_MAX[1]);
+    }
+}
 
 #[inline]
 pub fn arrhenius_leak(temp_c: f64) -> f64 {
@@ -273,17 +294,17 @@ impl EnergyModel {
         }
 
         let mut k = [0.0f64; RLS_DIM];
-        // Tiny MAP prior anchor prevents unexcited features (e.g. GPU/C1 while idle) from drifting
-        // into boundary clamps while leaving excited parameters free to track hardware truth.
+        // Ridge prior anchor prevents unmodeled screen/modem loads & C0/C1 collinearity from
+        // pushing gains into opposing boundary walls over multi-hour soaks.
         let exc_thresh = [15.0, 20.0, 0.05, 0.3, 0.1];
         for i in 0..RLS_DIM {
             k[i] = p_phi[i] / denom;
             let mut next = self.theta[i] + k[i] * err;
-            if phi[i].abs() < exc_thresh[i] {
-                next += 0.005 * (THETA_PRIOR[i] - next);
-            }
-            self.theta[i] = next.clamp(THETA_MIN[i], THETA_MAX[i]);
+            let pull = if phi[i].abs() < exc_thresh[i] { 0.005 } else { 0.0015 };
+            next += pull * (THETA_PRIOR[i] - next);
+            self.theta[i] = next;
         }
+        project_silicon_coupling(&mut self.theta);
 
         // P = (1/lambda) * (P - K * (P*phi)^T), keep symmetric & positive diagonal floor
         let inv_l = 1.0 / RLS_LAMBDA;
@@ -383,6 +404,7 @@ impl EnergyModel {
             }
         }
         if got_theta {
+            project_silicon_coupling(&mut theta);
             for i in 0..RLS_DIM {
                 cov[i][i] = cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
             }
@@ -471,7 +493,7 @@ mod tests {
     fn test_rls_synthetic_convergence_and_usb_freeze() {
         let mut em = EnergyModel::load_or_default();
         em.reset_rls();
-        let true_theta = [5.8, 6.4, 3200.0, 180.0, 1100.0];
+        let true_theta = [4.9, 4.6, 3200.0, 180.0, 1100.0];
 
         // 80 deterministic excitation samples simulating varied C0/C1/GPU/thermal regimes.
         for step in 0..80usize {
@@ -525,6 +547,27 @@ mod tests {
         assert!(
             p_move_c1 < p_stay_c0,
             "with 4 siblings, moving heavy thread to C1 ({p_move_c1:.1}mW) must beat dragging C0 rail ({p_stay_c0:.1}mW)"
+        );
+    }
+
+    #[test]
+    fn test_rls_collinear_unmodeled_load_preserves_c1_c0_ratio() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        // Simulate 400 overnight ticks with collinear C0/C1 + unmodeled +1100mW OLED/5G load.
+        for step in 0..400usize {
+            let s = step as f64;
+            let c0 = 80.0 + 140.0 * (s * 0.23).sin().abs();
+            let c1 = 15.0 + 60.0 * (s * 0.23 + 0.1).sin().abs();
+            let phi = [c0, c1, 0.1, 1.0, 1.0];
+            let meas = 5.0 * c0 + 3.2 * c1 + 1100.0 + 700.0;
+            em.update_rls(&phi, meas, true);
+        }
+        let ratio = em.theta[1] / em.theta[0];
+        assert!(
+            (C1_C0_RATIO_MIN - 1e-6..=C1_C0_RATIO_MAX + 1e-6).contains(&ratio),
+            "C1/C0 ratio drifted out of physical bounds: theta={:?} ratio={ratio:.3}",
+            em.theta
         );
     }
 }
