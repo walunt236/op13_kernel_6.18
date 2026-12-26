@@ -397,7 +397,9 @@ jobs:
         run: |
           git checkout -- scripts/ tools/
           git diff --stat -- scripts/ tools/
-          [ -d src/KernelSU-LKM/.git ] && git -C src/KernelSU-LKM checkout -q -- kernel/runtime/ksud_integration.c 2>/dev/null || true
+          # 不在此处还原 src/KernelSU-LKM/kernel/runtime/ksud_integration.c：
+          # 否则其 mtime 晚于 out/gki/vmlinux.o，会迫使后续 mode=repack_only 重编 ksud_integration.o 并触发二次 Full LTO 报错；
+          # clean_build / fetch / prep_common(KSU_BLOCK) 均会在下次构建前自行重置并幂等注入 opt/ksu_rc.py。
 
       - name: Collect
         id: collect
