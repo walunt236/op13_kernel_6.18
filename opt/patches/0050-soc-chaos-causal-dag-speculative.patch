@@ -7,8 +7,51 @@ self-verifying rolling hit-rate damping in /proc/chaos_causal) wired across
 touch input, VSync, Rust Binder, Markov 64KB ContPTE prefault, memcomp swap,
 sched_ext L2 cluster pre-align, and KGSL/Peak C pre-wake & di/dt hooks.
 
+diff --git a/drivers/android/binder/rust_binder_hooks.c b/drivers/android/binder/rust_binder_hooks.c
+index e4c7058..3de8ea7 100644
+--- a/drivers/android/binder/rust_binder_hooks.c
++++ b/drivers/android/binder/rust_binder_hooks.c
+@@ -8,6 +8,7 @@
+ 
+ #include "rust_binder.h"
+ #include "rust_binder_hooks.h"
++#include <linux/chaos_causal.h>
+ #include "../binder_internal.h"
+ 
+ /*
+@@ -90,6 +91,7 @@ void rust_binder_vh_trans(struct task_struct *target_tsk, int target_pid,
+ 			  u32 flags, u32 code,
+ 			  unsigned long data_ptr, size_t data_size)
+ {
++	chaos_causal_on_binder(src_tsk, target_tsk, flags);
+ 	if (trace_android_vh_binder_trans_enabled())
+ 		rust_binder_vh_trans_slow(target_tsk, target_pid, src_tsk, src_pid,
+ 					  flags, code, data_ptr, data_size);
+diff --git a/drivers/input/input.c b/drivers/input/input.c
+index 8df346f..4b6c226 100644
+--- a/drivers/input/input.c
++++ b/drivers/input/input.c
+@@ -19,6 +19,7 @@
+ #include <linux/major.h>
+ #include <linux/proc_fs.h>
+ #include <linux/sched.h>
++#include <linux/chaos_causal.h>
+ #include <linux/seq_file.h>
+ #include <linux/pm.h>
+ #include <linux/poll.h>
+@@ -368,6 +369,9 @@ void input_handle_event(struct input_dev *dev,
+ 			add_input_randomness(type, code, value);
+ 
+ 		input_event_dispose(dev, disposition, type, code, value);
++		if (type == EV_SYN && code == SYN_REPORT &&
++		    test_bit(ABS_MT_POSITION_X, dev->absbit))
++			chaos_causal_on_trigger(0, CHAOS_CAUSAL_TOUCH);
+ 	}
+ }
+ 
 diff --git a/include/linux/chaos_causal.h b/include/linux/chaos_causal.h
 new file mode 100644
+index 0000000..430132a
 --- /dev/null
 +++ b/include/linux/chaos_causal.h
 @@ -0,0 +1,41 @@
@@ -53,8 +96,58 @@ new file mode 100644
 +
 +#endif /* CONFIG_SCHED_CLASS_EXT */
 +#endif /* _LINUX_CHAOS_CAUSAL_H */
+diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
+index def764a..e6cc2cb 100644
+--- a/include/linux/chaos_soc.h
++++ b/include/linux/chaos_soc.h
+@@ -60,6 +60,9 @@ struct chaos_soc_ctrl {
+ 	atomic64_t dcvs_fp_kicks;
+ 	atomic64_t memlat_gated;
+ 	atomic64_t bwmon_gated;
++	u32 causal_pred_tgid;
++	u32 causal_pref_cluster;
++	u64 causal_pred_until_ns;
+ } ____cacheline_aligned;
+ 
+ enum chaos_tdma_kind {
+diff --git a/include/linux/markov_prefault.h b/include/linux/markov_prefault.h
+index 0d2038a..0449889 100644
+--- a/include/linux/markov_prefault.h
++++ b/include/linux/markov_prefault.h
+@@ -11,6 +11,7 @@ struct file;
+ 
+ DECLARE_STATIC_KEY_TRUE(markov_prefault_key);
+ void __markov_on_file_fault(struct file *file, pgoff_t index, bool major);
++void markov_causal_spec_prefetch(pid_t tgid, dev_t dev, unsigned long ino, u32 cluster);
+ 
+ static inline void markov_on_file_fault(struct file *file, pgoff_t index,
+ 					bool major)
+@@ -25,6 +26,10 @@ static inline void markov_on_file_fault(struct file *file, pgoff_t index,
+ 					bool major)
+ {
+ }
++static inline void markov_causal_spec_prefetch(pid_t tgid, dev_t dev,
++					       unsigned long ino, u32 cluster)
++{
++}
+ 
+ #endif /* CONFIG_MARKOV_PREFAULT */
+ #endif /* _LINUX_MARKOV_PREFAULT_H */
+diff --git a/kernel/Makefile b/kernel/Makefile
+index e7de1af..11ecddf 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -60,6 +60,7 @@ obj-y += unwind/
+ obj-$(CONFIG_MODULES) += module/
+ 
+ obj-$(CONFIG_KCMP) += kcmp.o
++obj-$(CONFIG_SCHED_CLASS_EXT) += chaos_causal.o
+ obj-$(CONFIG_FREEZER) += freezer.o
+ obj-$(CONFIG_PROFILING) += profile.o
+ obj-$(CONFIG_STACKTRACE) += stacktrace.o
 diff --git a/kernel/chaos_causal.c b/kernel/chaos_causal.c
 new file mode 100644
+index 0000000..b4e4978
 --- /dev/null
 +++ b/kernel/chaos_causal.c
 @@ -0,0 +1,638 @@
@@ -133,7 +226,7 @@ new file mode 100644
 +
 +static struct cc_lineage cc_lineage[CC_LINEAGE_SLOTS];
 +static struct cc_edge cc_edges[CC_EDGE_SLOTS];
-+static DEFINE_SPINLOCK(cc_edge_lock);
++static DEFINE_RAW_SPINLOCK(cc_edge_lock);
 +
 +static atomic_t cc_enabled = ATOMIC_INIT(1);
 +static atomic_t cc_epoch = ATOMIC_INIT(1);
@@ -168,7 +261,7 @@ new file mode 100644
 +	bool do_didt;
 +};
 +
-+static DEFINE_SPINLOCK(cc_req_lock);
++static DEFINE_RAW_SPINLOCK(cc_req_lock);
 +static struct cc_spec_req cc_pending_req;
 +static atomic_t cc_req_queued = ATOMIC_INIT(0);
 +
@@ -179,11 +272,11 @@ new file mode 100644
 +	void (*pw_fn)(void);
 +	void (*da_fn)(u32);
 +
-+	spin_lock_irqsave(&cc_req_lock, flags);
++	raw_spin_lock_irqsave(&cc_req_lock, flags);
 +	req = cc_pending_req;
 +	memset(&cc_pending_req, 0, sizeof(cc_pending_req));
 +	atomic_set(&cc_req_queued, 0);
-+	spin_unlock_irqrestore(&cc_req_lock, flags);
++	raw_spin_unlock_irqrestore(&cc_req_lock, flags);
 +
 +	if (!atomic_read(&cc_enabled))
 +		return;
@@ -264,7 +357,7 @@ new file mode 100644
 +	unsigned int nr = 0, i, j;
 +	unsigned long flags;
 +
-+	spin_lock_irqsave(&cc_edge_lock, flags);
++	raw_spin_lock_irqsave(&cc_edge_lock, flags);
 +	for (i = 0; i < CC_EDGE_SLOTS; i++) {
 +		u32 tg = cc_edges[i].root_tgid;
 +		u32 sc = cc_edges[i].triggers;
@@ -290,7 +383,7 @@ new file mode 100644
 +			}
 +		}
 +	}
-+	spin_unlock_irqrestore(&cc_edge_lock, flags);
++	raw_spin_unlock_irqrestore(&cc_edge_lock, flags);
 +	chaos_synth_publish_causal(tgids, idxs, nr);
 +}
 +
@@ -401,7 +494,7 @@ new file mode 100644
 +
 +	thresh = (u32)atomic_read(&cc_eff_conf_pct);
 +
-+	spin_lock_irqsave(&cc_edge_lock, flags);
++	raw_spin_lock_irqsave(&cc_edge_lock, flags);
 +	eidx = cc_find_or_alloc_edge_locked(root_tgid, now, &created);
 +	{
 +		struct cc_edge *e = &cc_edges[eidx];
@@ -467,16 +560,16 @@ new file mode 100644
 +			}
 +		}
 +	}
-+	spin_unlock_irqrestore(&cc_edge_lock, flags);
++	raw_spin_unlock_irqrestore(&cc_edge_lock, flags);
 +
 +	if (fire_prewake || fire_mm || fire_didt) {
 +		if (!atomic_xchg(&cc_req_queued, 1)) {
-+			spin_lock_irqsave(&cc_req_lock, flags);
++			raw_spin_lock_irqsave(&cc_req_lock, flags);
 +			cc_pending_req = req;
 +			cc_pending_req.do_prewake = fire_prewake;
 +			cc_pending_req.do_mm = fire_mm;
 +			cc_pending_req.do_didt = fire_didt;
-+			spin_unlock_irqrestore(&cc_req_lock, flags);
++			raw_spin_unlock_irqrestore(&cc_req_lock, flags);
 +			irq_work_queue(&cc_spec_irq_work);
 +		}
 +	}
@@ -527,7 +620,7 @@ new file mode 100644
 +	if (eidx < 0)
 +		return;
 +
-+	spin_lock_irqsave(&cc_edge_lock, flags);
++	raw_spin_lock_irqsave(&cc_edge_lock, flags);
 +	if (cc_edges[eidx].root_tgid == src_tgid) {
 +		cc_edges[eidx].pred_binder_tgid = dst_tgid;
 +		cc_edges[eidx].binder_hits++;
@@ -538,7 +631,7 @@ new file mode 100644
 +			atomic_inc(&cc_roll_confirmed);
 +		}
 +	}
-+	spin_unlock_irqrestore(&cc_edge_lock, flags);
++	raw_spin_unlock_irqrestore(&cc_edge_lock, flags);
 +}
 +EXPORT_SYMBOL_GPL(chaos_causal_on_binder);
 +
@@ -566,7 +659,7 @@ new file mode 100644
 +	if (eidx < 0)
 +		return;
 +
-+	spin_lock_irqsave(&cc_edge_lock, flags);
++	raw_spin_lock_irqsave(&cc_edge_lock, flags);
 +	if (cc_edges[eidx].root_tgid == tgid) {
 +		if (is_swap) {
 +			cc_edges[eidx].swap_hits++;
@@ -585,7 +678,7 @@ new file mode 100644
 +			cc_edges[eidx].file_hits++;
 +		}
 +	}
-+	spin_unlock_irqrestore(&cc_edge_lock, flags);
++	raw_spin_unlock_irqrestore(&cc_edge_lock, flags);
 +}
 +EXPORT_SYMBOL_GPL(chaos_causal_on_fault);
 +
@@ -613,7 +706,7 @@ new file mode 100644
 +	if (eidx < 0)
 +		return;
 +
-+	spin_lock_irqsave(&cc_edge_lock, flags);
++	raw_spin_lock_irqsave(&cc_edge_lock, flags);
 +	if (cc_edges[eidx].root_tgid == tgid) {
 +		cc_edges[eidx].gpu_hits++;
 +		cc_edges[eidx].gpu_delay_us = cc_edges[eidx].gpu_delay_us ?
@@ -625,7 +718,7 @@ new file mode 100644
 +			atomic_inc(&cc_roll_confirmed);
 +		}
 +	}
-+	spin_unlock_irqrestore(&cc_edge_lock, flags);
++	raw_spin_unlock_irqrestore(&cc_edge_lock, flags);
 +}
 +EXPORT_SYMBOL_GPL(chaos_causal_on_gpu_submit);
 +
@@ -696,34 +789,11 @@ new file mode 100644
 +	return 0;
 +}
 +late_initcall(chaos_causal_init);
-diff --git a/kernel/Makefile b/kernel/Makefile
---- a/kernel/Makefile
-+++ b/kernel/Makefile
-@@ -60,6 +60,7 @@
- obj-$(CONFIG_MODULES) += module/
- 
- obj-$(CONFIG_KCMP) += kcmp.o
-+obj-$(CONFIG_SCHED_CLASS_EXT) += chaos_causal.o
- obj-$(CONFIG_FREEZER) += freezer.o
- obj-$(CONFIG_PROFILING) += profile.o
- obj-$(CONFIG_STACKTRACE) += stacktrace.o
-diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
---- a/include/linux/chaos_soc.h
-+++ b/include/linux/chaos_soc.h
-@@ -60,6 +60,9 @@
- 	atomic64_t dcvs_fp_kicks;
- 	atomic64_t memlat_gated;
- 	atomic64_t bwmon_gated;
-+	u32 causal_pred_tgid;
-+	u32 causal_pref_cluster;
-+	u64 causal_pred_until_ns;
- } ____cacheline_aligned;
- 
- enum chaos_tdma_kind {
 diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index da739c2..1861c6a 100644
 --- a/kernel/sched/ext.c
 +++ b/kernel/sched/ext.c
-@@ -55,6 +55,7 @@
+@@ -55,6 +55,7 @@ EXPORT_SYMBOL_GPL(chaos_vendor_frame_hint_fn);
  
  #include <linux/chaos_soc.h>
  #include <linux/chaos_synth.h>
@@ -731,7 +801,7 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  #include <linux/proc_fs.h>
  #include <linux/seq_file.h>
  #include <linux/pid_namespace.h>
-@@ -7488,12 +7489,34 @@
+@@ -7488,14 +7489,36 @@ __bpf_kfunc void scx_bpf_chaos_gpu_ctrl(u32 min_mhz, u32 max_mhz,
  	WRITE_ONCE(chaos_soc_ctrl.gpu_mpc_max_mhz, max_mhz);
  	WRITE_ONCE(chaos_soc_ctrl.gpu_mpc_headroom_pct, headroom_pct);
  	if (vsync_period_ns >= 4000000ULL && vsync_period_ns <= 35000000ULL) {
@@ -745,8 +815,8 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  	/* Publish control fields before extending the consumer lease timestamp. */
  	smp_wmb();
  	WRITE_ONCE(chaos_soc_ctrl.gpu_mpc_until_ns, now + 600000000ULL);
-+}
-+
+ }
+ 
 +/* M20 Causal-DAG BPF fast kfunc: bit0=predicted, bit1=pref_cluster (0=C0,1=C1) */
 +__bpf_kfunc u64 scx_bpf_chaos_causal_hint(u32 tgid)
 +{
@@ -763,10 +833,12 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
 +	if (pred != tgid)
 +		return 0;
 +	return 1ULL | (((u64)READ_ONCE(chaos_soc_ctrl.causal_pref_cluster) & 1ULL) << 1);
- }
- 
++}
++
  /**
-@@ -7741,6 +7764,7 @@
+  * scx_bpf_cpu_rq - Fetch the rq of a CPU
+  * @cpu: CPU of the rq
+@@ -7741,6 +7764,7 @@ BTF_ID_FLAGS(func, scx_bpf_chaos_task_hint, KF_RCU)
  BTF_ID_FLAGS(func, scx_bpf_chaos_frame_hint)
  BTF_ID_FLAGS(func, scx_bpf_chaos_soc_hint)
  BTF_ID_FLAGS(func, scx_bpf_chaos_gpu_ctrl)
@@ -774,69 +846,8 @@ diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
  BTF_ID_FLAGS(func, scx_bpf_cpu_rq)
  BTF_ID_FLAGS(func, scx_bpf_locked_rq, KF_RET_NULL)
  BTF_ID_FLAGS(func, scx_bpf_cpu_curr, KF_RET_NULL | KF_RCU_PROTECTED)
-diff --git a/drivers/input/input.c b/drivers/input/input.c
---- a/drivers/input/input.c
-+++ b/drivers/input/input.c
-@@ -19,6 +19,7 @@
- #include <linux/major.h>
- #include <linux/proc_fs.h>
- #include <linux/sched.h>
-+#include <linux/chaos_causal.h>
- #include <linux/seq_file.h>
- #include <linux/pm.h>
- #include <linux/poll.h>
-@@ -368,6 +369,9 @@
- 			add_input_randomness(type, code, value);
- 
- 		input_event_dispose(dev, disposition, type, code, value);
-+		if (type == EV_SYN && code == SYN_REPORT &&
-+		    test_bit(ABS_MT_POSITION_X, dev->absbit))
-+			chaos_causal_on_trigger(0, CHAOS_CAUSAL_TOUCH);
- 	}
- }
- 
-diff --git a/drivers/android/binder/rust_binder_hooks.c b/drivers/android/binder/rust_binder_hooks.c
---- a/drivers/android/binder/rust_binder_hooks.c
-+++ b/drivers/android/binder/rust_binder_hooks.c
-@@ -8,6 +8,7 @@
- 
- #include "rust_binder.h"
- #include "rust_binder_hooks.h"
-+#include <linux/chaos_causal.h>
- #include "../binder_internal.h"
- 
- /*
-@@ -90,6 +91,7 @@
- 			  u32 flags, u32 code,
- 			  unsigned long data_ptr, size_t data_size)
- {
-+	chaos_causal_on_binder(src_tsk, target_tsk, flags);
- 	if (trace_android_vh_binder_trans_enabled())
- 		rust_binder_vh_trans_slow(target_tsk, target_pid, src_tsk, src_pid,
- 					  flags, code, data_ptr, data_size);
-diff --git a/include/linux/markov_prefault.h b/include/linux/markov_prefault.h
---- a/include/linux/markov_prefault.h
-+++ b/include/linux/markov_prefault.h
-@@ -11,6 +11,7 @@
- 
- DECLARE_STATIC_KEY_TRUE(markov_prefault_key);
- void __markov_on_file_fault(struct file *file, pgoff_t index, bool major);
-+void markov_causal_spec_prefetch(pid_t tgid, dev_t dev, unsigned long ino, u32 cluster);
- 
- static inline void markov_on_file_fault(struct file *file, pgoff_t index,
- 					bool major)
-@@ -25,6 +26,10 @@
- 					bool major)
- {
- }
-+static inline void markov_causal_spec_prefetch(pid_t tgid, dev_t dev,
-+					       unsigned long ino, u32 cluster)
-+{
-+}
- 
- #endif /* CONFIG_MARKOV_PREFAULT */
- #endif /* _LINUX_MARKOV_PREFAULT_H */
 diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
+index ed104a6..01da888 100644
 --- a/mm/markov_prefault.c
 +++ b/mm/markov_prefault.c
 @@ -12,6 +12,11 @@
@@ -851,7 +862,7 @@ diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
  #include <linux/file.h>
  #include <linux/fs.h>
  #include <linux/hash.h>
-@@ -377,6 +382,8 @@
+@@ -377,6 +382,8 @@ void __markov_on_file_fault(struct file *file, pgoff_t index, bool major)
  
  	/* Verify useful hits on cached minor faults too (O(64) L1-hot scan). */
  	mk_spec_check_hit(dev, ino, cur_cl, now);
@@ -860,7 +871,7 @@ diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
  
  	/* Per-(tgid, dev, ino) lockless tracker prevents multi-file clobbering. */
  	hidx = (u32)hash_64(((u64)current->tgid << 32) ^ ((u64)dev << 16) ^ (u64)ino, 8);
-@@ -598,4 +605,76 @@
+@@ -598,4 +605,76 @@ static int __init markov_prefault_init(void)
  		MK_SHARDS, MK_SETS_PER_SHARD * MK_WAYS);
  	return 0;
  }
@@ -938,6 +949,7 @@ diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
 +EXPORT_SYMBOL_GPL(markov_causal_spec_prefetch);
  late_initcall(markov_prefault_init);
 diff --git a/mm/memory.c b/mm/memory.c
+index 6b12bd4..1f76d1a 100644
 --- a/mm/memory.c
 +++ b/mm/memory.c
 @@ -49,6 +49,7 @@
@@ -948,7 +960,7 @@ diff --git a/mm/memory.c b/mm/memory.c
  #include <linux/highmem.h>
  #include <linux/pagemap.h>
  #include <linux/memremap.h>
-@@ -4758,6 +4759,8 @@
+@@ -4758,6 +4759,8 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
  	entry = pte_to_swp_entry(vmf->orig_pte);
  	if (unlikely(non_swap_entry(entry))) {
  		if (is_memcomp_entry(entry)) {

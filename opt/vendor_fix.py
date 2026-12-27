@@ -984,33 +984,22 @@ FIXES = [
      "\t\treq.freq = chaos_gpu_pwrlevel_to_gmu_idx(adreno_dev, gpu_pwrlevel, false);\n"
      "\t}\n",
      "chaos_gpu_pwrlevel_to_gmu_idx(adreno_dev, gpu_pwrlevel, false)"),
-    # M20 (Peak B): KGSL causal submit tracker + non-blocking trylock SLUMBER pre-wake
+    # M20 (Peak B): KGSL causal submit tracker + Gen8-GMU-native SLUMBER pre-wake via adreno_touch_wake
     _ins("**/graphics-kernel/kgsl.c",
          '#include "kgsl_pool.h"\n', "",
          "#ifdef CONFIG_SCHED_CLASS_EXT\n"
          "#include <linux/chaos_causal.h>\n"
-         "/* op13 fork: chaos M20 non-blocking trylock SLUMBER pre-wake (opt/vendor_fix.py) */\n"
+         "/* op13 fork: chaos M20 Gen8-GMU-native SLUMBER pre-wake via adreno_touch_wake (opt/vendor_fix.py) */\n"
+         "extern void adreno_touch_wake(struct kgsl_device *device);\n"
          "static struct kgsl_device *chaos_kgsl_dev;\n"
-         "static void chaos_kgsl_prewake_wq_fn(struct work_struct *w)\n"
-         "{\n"
-         "\tstruct kgsl_device *dev = READ_ONCE(chaos_kgsl_dev);\n\n"
-         "\tif (!dev || READ_ONCE(dev->state) != KGSL_STATE_SLUMBER)\n"
-         "\t\treturn;\n"
-         "\tif (mutex_trylock(&dev->mutex)) {\n"
-         "\t\tif (dev->state == KGSL_STATE_SLUMBER)\n"
-         "\t\t\tkgsl_pwrctrl_change_state(dev, KGSL_STATE_ACTIVE);\n"
-         "\t\tmutex_unlock(&dev->mutex);\n"
-         "\t}\n"
-         "}\n"
-         "static DECLARE_WORK(chaos_kgsl_prewake_work, chaos_kgsl_prewake_wq_fn);\n"
          "static void chaos_kgsl_prewake_trigger(void)\n"
          "{\n"
          "\tstruct kgsl_device *dev = READ_ONCE(chaos_kgsl_dev);\n\n"
          "\tif (dev && READ_ONCE(dev->state) == KGSL_STATE_SLUMBER)\n"
-         "\t\tschedule_work(&chaos_kgsl_prewake_work);\n"
+         "\t\tadreno_touch_wake(dev);\n"
          "}\n"
          "#endif\n",
-         "chaos M20 non-blocking trylock SLUMBER pre-wake"),
+         "chaos M20 Gen8-GMU-native SLUMBER pre-wake"),
     _ins("**/graphics-kernel/kgsl.c",
          "\ttype = _process_command_input(device, param->flags, param->numcmds,\n"
          "\t\t\tparam->numobjs, param->numsyncs);\n"
@@ -1036,9 +1025,8 @@ FIXES = [
          "#ifdef CONFIG_SCHED_CLASS_EXT\n"
          "\tWRITE_ONCE(chaos_kgsl_prewake_fn, NULL);\n"
          "\tWRITE_ONCE(chaos_kgsl_dev, NULL);\n"
-         "\tflush_work(&chaos_kgsl_prewake_work);\n"
          "#endif\n",
-         "flush_work(&chaos_kgsl_prewake_work)"),
+         "WRITE_ONCE(chaos_kgsl_prewake_fn, NULL);"),
     _ins("**/graphics-kernel/adreno_gen8_hwsched.c",
          "",
          "\t/*\n"
