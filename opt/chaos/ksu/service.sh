@@ -27,6 +27,30 @@ if [ -r /proc/cache_ext ] && [ -x "$MODDIR/bin/cache_extd" ] && ! pidof cache_ex
   nohup "$MODDIR/bin/cache_extd" >> "$STATE_DIR/cache_extd.log" 2>&1 < /dev/null &
 fi
 
+# Launch cold-start I/O prefetch daemon (eBPF + io_uring + /proc/coldstart_prefetch) after CE unlock.
+if [ -x "$MODDIR/bin/io_prefetch" ] && ! pidof io_prefetch >/dev/null 2>&1; then
+  (
+    PROF_DIR="$STATE_DIR/io_profiles"
+    IO_LOG="$STATE_DIR/io_prefetch.log"
+    mkdir -p "$PROF_DIR"
+    j=0
+    while [ "$j" -lt 120 ]; do
+      if [ -d /data/user/0/android ]; then
+        ce=$(getprop sys.user.0.ce_available 2>/dev/null)
+        if [ "$ce" = "1" ] || [ "$ce" = "true" ] || dumpsys user 2>/dev/null | grep -q 'State: RUNNING_UNLOCKED'; then
+          break
+        fi
+      fi
+      sleep 1
+      j=$((j + 1))
+    done
+    [ -x "$MODDIR/trim_profiles.sh" ] && sh "$MODDIR/trim_profiles.sh" "$PROF_DIR" "$IO_LOG"
+    if ! pidof io_prefetch >/dev/null 2>&1; then
+      nohup "$MODDIR/bin/io_prefetch" daemon --profile-dir "$PROF_DIR" --auto-learn >> "$IO_LOG" 2>&1 < /dev/null &
+    fi
+  ) &
+fi
+
 [ -x "$BIN" ] || { log "ERROR: $BIN missing"; exit 1; }
 [ -r /sys/kernel/sched_ext/state ] || { log "ERROR: sched_ext unavailable"; exit 1; }
 
@@ -73,6 +97,21 @@ sleep 30
 SCX_STATE=$(cat /sys/kernel/sched_ext/state 2>/dev/null)
 SCX_REJ=$(cat /sys/kernel/sched_ext/nr_rejected 2>/dev/null)
 if [ "$SCX_STATE" = "enabled" ] && [ "$SCX_REJ" = "0" ]; then
+  if [ "$FAILS" -eq 0 ] && [ -w /sys/class/kgsl/kgsl-3d0/chaos_gpu_uv ]; then
+    if [ -s "$STATE_DIR/gpu_shadow_table.conf" ]; then
+      "$BIN" gpu-uv apply-learned >> "$LOG_FILE" 2>&1 && log "M21/M22 gpu-uv: applied learned shadow table"
+    elif [ -r "$STATE_DIR/gpu_uv.mode" ]; then
+      UV_MODE=$(cat "$STATE_DIR/gpu_uv.mode" 2>/dev/null | tr -d '\r\n')
+      case "$UV_MODE" in
+        shadow\ [1-6]|strict\ [1-6])
+          "$BIN" gpu-uv $UV_MODE >> "$LOG_FILE" 2>&1 && log "M21/M22 gpu-uv: applied '$UV_MODE'"
+          ;;
+      esac
+    fi
+    sleep 5
+  elif [ "$FAILS" -gt 0 ] && { [ -s "$STATE_DIR/gpu_shadow_table.conf" ] || [ -r "$STATE_DIR/gpu_uv.mode" ]; }; then
+    log "WARN: skipping gpu-uv restore due to previous boot_fail_cnt=$FAILS"
+  fi
   rm -f "$FAIL_FILE"
   log "OK: healthy (state=$SCX_STATE nr_rejected=$SCX_REJ profile=$PROFILE)"
 else
