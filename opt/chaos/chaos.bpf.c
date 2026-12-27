@@ -71,8 +71,9 @@ extern unsigned long hw_pressure __ksym;
 #define CHAOS_SA_ANIMATOR	(1U << 2)
 #define CHAOS_SA_LISTPICK	(1U << 3)
 #define CHAOS_SA_SWIFT		(1U << 14)
-#define CHAOS_SA_CRIT_MASK	(CHAOS_SA_LIGHT | CHAOS_SA_HEAVY | CHAOS_SA_ANIMATOR | \
-				 CHAOS_SA_LISTPICK | CHAOS_SA_SWIFT)
+/* Exclude noisy SA_TYPE_LIGHT / SA_TYPE_LISTPICK (tags most foreground workers) from T0 VIP
+ * direct_t0 contagion; keep HEAVY/ANIMATOR/SWIFT + IM(SF/RE/CAM/AUDIO/LAUNCHER) + FBG VIPs. */
+#define CHAOS_SA_CRIT_MASK	(CHAOS_SA_HEAVY | CHAOS_SA_ANIMATOR | CHAOS_SA_SWIFT)
 #define CHAOS_SA_HEAVY_MASK	(CHAOS_SA_HEAVY | CHAOS_SA_ANIMATOR)
 
 #define CHAOS_IM_SF		(1U << 1)
@@ -111,7 +112,7 @@ static const struct chaos_cfg default_cfg = {
 	.slice_t0_us       = 3000,
 	.slice_t2_us       = 5000,
 	.slice_c1_us       = 6000,
-	.crit_inherit_ms   = 8,
+	.crit_inherit_ms   = 4,
 	.pack_util_thresh  = 240,
 	.pack_enable       = 1,
 	.c1_overflow_t0    = 1,
