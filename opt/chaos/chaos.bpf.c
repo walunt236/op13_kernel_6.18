@@ -2158,10 +2158,11 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 			direct_t0 = false;
 			stat_inc(st, STAT_T0_NICE);
 		} else if (is_kthread && nice <= -10) {
-			/* Fast dispatch for high-prio kworkers without polluting 1-hop T0 inheritance. */
-			tier = TIER_INTERACTIVE;
+			/* WQ_HIGHPRI kworkers (nice=-20) are short low-latency pulses: keep them in
+			 * TIER_BURST so they get fast local dispatch without inflating T0/DSQ_C0_CRIT
+			 * or lifting c0_t0_floor. */
+			tier = TIER_BURST;
 			direct_t0 = false;
-			stat_inc(st, STAT_T0_NICE);
 		} else if (c->gpu_synergy && !is_kthread && tctx &&
 			   tctx->gpu_fence_wake_ts && now > tctx->gpu_fence_wake_ts &&
 			   (now - tctx->gpu_fence_wake_ts) < 8000000ULL) {
