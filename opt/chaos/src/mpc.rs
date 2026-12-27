@@ -10,7 +10,7 @@ use crate::energy::{
     bus_rail_power_mw, freq_elasticity, EnergyModel, RLS_STATE_PATH, SM8750_DDR_OPPS_MHZ,
     SM8750_LLCC_OPPS_MHZ,
 };
-use crate::frame::{Bottleneck, FrameClosedLoop, FrameInput, FramePackedSummary};
+use crate::frame::{Bottleneck, FrameClosedLoop, FrameControlOut, FrameInput, FramePackedSummary};
 use crate::sensors::TickTelemetry;
 
 pub const MPC_LEASE_NS: u64 = 600_000_000; // 600 ms fail-safe lease
@@ -86,6 +86,8 @@ pub struct MpcController {
     // M11 Race-to-Pace GPU effective-work tracker & steady high-cliff counter.
     gpu_work_ewma_mhz: f64,
     gpu_pace_streak: u8,
+    // Hysteresis dwell counter for REGIME_GAME (prevents single-tick flapping on inter-frame dips).
+    game_hold_ticks: u8,
     // M12 Frame-Time Closed-Loop Full-SoC Pareto controller.
     pub frame: FrameClosedLoop,
     // M18 kernel capability: true only when /proc/chaos_soc exposes dcvs_fp= (safe on M17 kernels).
@@ -122,6 +124,7 @@ impl MpcController {
             display_seeded: false,
             gpu_work_ewma_mhz: 0.0,
             gpu_pace_streak: 0,
+            game_hold_ticks: 0,
             frame: FrameClosedLoop::new(),
             has_dcvs_fp: true,
         }
@@ -161,6 +164,8 @@ impl MpcController {
             self.therm_seeded = false;
             self.gpu_work_ewma_mhz = 0.0;
             self.gpu_pace_streak = 0;
+            self.game_hold_ticks = 0;
+            self.last_regime = REGIME_IDLE;
             self.bl_settle_ticks = 20; // 2.0s settle after S3 suspend wakeup
         }
         if !self.display_seeded {
@@ -351,22 +356,24 @@ impl MpcController {
         let therm_step = if therm_err > 0.0 { 0.08 } else { 0.04 };
         self.dual_therm = (self.dual_therm + therm_step * therm_err).clamp(0.0, 3.0);
 
-        // 4. Classify live workload regime for observability & fine-grained packing/deadband.
-        let regime = if self.dual_therm >= 0.45 {
-            REGIME_THERMAL
-        } else if tel.gpu_busy_pct >= 45 || tel.gpu_waiters > 0 {
-            REGIME_GAME
-        } else if tel.c0_busy_cores + tel.c1_busy_cores < 0.35 && tel.d_t0 < 20 {
-            REGIME_IDLE
-        } else if tel.mem_stall_frac >= 0.24 && tel.ipc <= 1.25 {
-            REGIME_MEMWALL
-        } else if tel.ipc >= 1.85 && (tel.c0_busy_cores + tel.c1_busy_cores) >= 1.2 {
-            REGIME_COMPUTE
-        } else if tel.c0_busy_cores >= 1.8 {
-            REGIME_MIXED
+        // 4. Track live GPU active work (MHz = freq * busy) & classify workload regime via
+        //    multi-signal Schmitt-trigger hysteresis model (no 222MHz 2D UI -> GAME false positives).
+        let inst_gpu_work_mhz = (tel.gpu_freq_mhz as f64) * (tel.gpu_busy_pct as f64 / 100.0);
+        if tel.gpu_freq_mhz == 0 || tel.gpu_busy_pct == 0 {
+            self.gpu_work_ewma_mhz *= 0.65;
+            if self.gpu_work_ewma_mhz < 15.0 {
+                self.gpu_work_ewma_mhz = 0.0;
+            }
+            self.gpu_pace_streak = 0;
+        } else if self.gpu_work_ewma_mhz < 1.0 {
+            self.gpu_work_ewma_mhz = inst_gpu_work_mhz;
         } else {
-            REGIME_UI
-        };
+            // Fast attack on load spikes (0.50), gentle decay when steady (0.25).
+            let alpha = if inst_gpu_work_mhz > self.gpu_work_ewma_mhz { 0.50 } else { 0.25 };
+            self.gpu_work_ewma_mhz += alpha * (inst_gpu_work_mhz - self.gpu_work_ewma_mhz);
+        }
+
+        let regime = self.classify_regime(tel, &fctl, inst_gpu_work_mhz);
         self.last_regime = regime;
 
         // 5. Coupled-rail C0 <-> C1 marginal-energy LUT synthesis across [sib_bucket][mclass].
@@ -411,22 +418,6 @@ impl MpcController {
         }
 
         // 7. Auxiliary continuous controls (T0 floor, C1 min, deadband, packing, DDR hint).
-        // M11a: track live GPU active work (MHz = freq * busy) before CPU/GPU joint trim.
-        let inst_gpu_work_mhz = (tel.gpu_freq_mhz as f64) * (tel.gpu_busy_pct as f64 / 100.0);
-        if tel.gpu_freq_mhz == 0 || tel.gpu_busy_pct == 0 {
-            self.gpu_work_ewma_mhz *= 0.65;
-            if self.gpu_work_ewma_mhz < 15.0 {
-                self.gpu_work_ewma_mhz = 0.0;
-            }
-            self.gpu_pace_streak = 0;
-        } else if self.gpu_work_ewma_mhz < 1.0 {
-            self.gpu_work_ewma_mhz = inst_gpu_work_mhz;
-        } else {
-            // Fast attack on load spikes (0.50), gentle decay when steady (0.25).
-            let alpha = if inst_gpu_work_mhz > self.gpu_work_ewma_mhz { 0.50 } else { 0.25 };
-            self.gpu_work_ewma_mhz += alpha * (inst_gpu_work_mhz - self.gpu_work_ewma_mhz);
-        }
-
         // When GPU-heavy in a game with light CPU demand and clean T0 latency, avoid
         // over-provisioning CPU floors/C1 min while threads wait on GPU fences.
         let gpu_bound_cpu_light = regime == REGIME_GAME
@@ -666,6 +657,109 @@ impl MpcController {
         }
         self.prev_lut = lut;
         lut
+    }
+
+    /// Multi-signal Schmitt-trigger workload regime classifier.
+    /// Uses physical GPU work (freq * busy), screen/touch state, IPC, memory stall + L2 MPKI,
+    /// and M12 frame bottleneck with enter/stay hysteresis to prevent single-tick flapping and
+    /// eliminate 160-222 MHz 2D UI/video false-positive GAME classification.
+    fn classify_regime(
+        &mut self,
+        tel: &TickTelemetry,
+        fctl: &FrameControlOut,
+        inst_gpu_work_mhz: f64,
+    ) -> u16 {
+        let prev = self.last_regime;
+        let total_busy = tel.c0_busy_cores + tel.c1_busy_cores;
+        let eff_gpu_work = inst_gpu_work_mhz.max(self.gpu_work_ewma_mhz);
+
+        // 1. Thermal protection (enter >= 0.45, hold >= 0.32).
+        if self.dual_therm >= 0.45 || (prev == REGIME_THERMAL && self.dual_therm >= 0.32) {
+            self.game_hold_ticks = 0;
+            return REGIME_THERMAL;
+        }
+
+        // 2. Game / heavy 3D (screen-on + physical GPU work floor + brief inter-frame hold).
+        if tel.screen_on {
+            let enter_game = (tel.gpu_freq_mhz >= 342
+                && tel.gpu_busy_pct >= 45
+                && eff_gpu_work >= 150.0)
+                || (tel.gpu_waiters > 0 && tel.gpu_freq_mhz >= 342 && eff_gpu_work >= 110.0)
+                || (fctl.actuate && fctl.bottleneck == Bottleneck::Gpu && tel.gpu_freq_mhz >= 342);
+            let stay_game = prev == REGIME_GAME
+                && ((tel.gpu_freq_mhz >= 280
+                    && eff_gpu_work >= 105.0
+                    && tel.gpu_busy_pct >= 28)
+                    || (tel.gpu_waiters > 0 && tel.gpu_freq_mhz >= 280));
+            if enter_game || stay_game {
+                self.game_hold_ticks = 3; // 300ms grace across brief inter-frame dips
+                return REGIME_GAME;
+            }
+            if prev == REGIME_GAME
+                && self.game_hold_ticks > 0
+                && !(tel.gpu_freq_mhz <= 222 && tel.gpu_busy_pct < 20)
+            {
+                self.game_hold_ticks -= 1;
+                return REGIME_GAME;
+            }
+        }
+        self.game_hold_ticks = 0;
+
+        // 3. Screen-off idle / low-activity idle (touch immediately wakes IDLE -> UI).
+        if !tel.screen_on && total_busy < 1.20 {
+            return REGIME_IDLE;
+        }
+        let enter_idle = total_busy < 0.35
+            && tel.d_t0 < 20
+            && !tel.touch_active
+            && eff_gpu_work < 60.0;
+        let stay_idle = prev == REGIME_IDLE
+            && total_busy < 0.50
+            && tel.d_t0 < 30
+            && !tel.touch_active
+            && eff_gpu_work < 85.0;
+        if enter_idle || stay_idle {
+            return REGIME_IDLE;
+        }
+
+        // 4. Memory-wall (DRAM stall + L2 MPKI / M12 Mem bottleneck with hysteresis).
+        let enter_memwall = (tel.mem_stall_frac >= 0.24 && tel.ipc <= 1.25 && total_busy >= 0.40)
+            || (tel.mem_stall_frac >= 0.20
+                && tel.avg_l2_mpki >= 18
+                && tel.ipc <= 1.30
+                && total_busy >= 0.60)
+            || (fctl.actuate && fctl.bottleneck == Bottleneck::Mem);
+        let stay_memwall = prev == REGIME_MEMWALL
+            && tel.mem_stall_frac >= 0.18
+            && tel.ipc <= 1.35
+            && total_busy >= 0.35;
+        if enter_memwall || stay_memwall {
+            return REGIME_MEMWALL;
+        }
+
+        // 5. Compute-bound (high IPC, low memory stall, active core work).
+        let enter_compute = tel.ipc >= 1.85 && total_busy >= 1.20 && tel.mem_stall_frac < 0.18;
+        let stay_compute = prev == REGIME_COMPUTE
+            && tel.ipc >= 1.65
+            && total_busy >= 0.95
+            && tel.mem_stall_frac < 0.22;
+        if enter_compute || stay_compute {
+            return REGIME_COMPUTE;
+        }
+
+        // 6. Mixed multi-threaded vs Interactive UI (screen-off heavy work is MIXED, never UI).
+        if !tel.screen_on {
+            return REGIME_MIXED;
+        }
+        let enter_mixed = (!tel.touch_active && (tel.c0_busy_cores >= 2.0 || total_busy >= 2.40))
+            || (tel.touch_active && total_busy >= 3.20);
+        let stay_mixed = prev == REGIME_MIXED
+            && (tel.c0_busy_cores >= 1.50 || total_busy >= 1.90);
+        if enter_mixed || stay_mixed {
+            return REGIME_MIXED;
+        }
+
+        REGIME_UI
     }
 
     /// Solve exact SM8750 coupled-rail C0<->C1 marginal-energy crossover threshold
@@ -1647,5 +1741,69 @@ mod tests {
             "30fps feed must never pareto-starve BALANCED headroom: got {}",
             last.headroom_pct[CHAOS_MCLASS_BALANCED]
         );
+    }
+
+    #[test]
+    fn test_regime_classifier_rejects_low_freq_ui_and_holds_hysteresis() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // 1. Twitter / 2D UI compositing at 222MHz @ 55% (122MHz work) or 160MHz @ 70% (112MHz)
+        //    must NEVER falsely classify as REGIME_GAME or slam DDR floor / C1 sanctuary.
+        let mut ui = base_tel();
+        ui.gpu_freq_mhz = 222;
+        ui.gpu_busy_pct = 55;
+        ui.gpu_waiters = 1;
+        let lut1 = mpc.step(&ui);
+        assert_ne!(lut1.regime_id, REGIME_GAME, "222MHz UI must not trigger REGIME_GAME");
+        assert_eq!(lut1.soc_ddr_floor_pct, 0, "222MHz UI must not assert game DDR floor");
+        assert_eq!(lut1.flags & CHAOS_MPC_F_C1_SANCTUARY, 0);
+
+        ui.now_ns += 100_000_000;
+        ui.gpu_freq_mhz = 160;
+        ui.gpu_busy_pct = 70;
+        ui.gpu_waiters = 0;
+        let lut2 = mpc.step(&ui);
+        assert_ne!(lut2.regime_id, REGIME_GAME, "160MHz UI must not trigger REGIME_GAME");
+
+        ui.now_ns += 100_000_000;
+        ui.gpu_freq_mhz = 342;
+        ui.gpu_busy_pct = 35; // 119.7 MHz work < 150 MHz
+        let lut3 = mpc.step(&ui);
+        assert_ne!(lut3.regime_id, REGIME_GAME, "342MHz @ 35% must not trigger REGIME_GAME");
+
+        // 2. Real 3D game enters immediately and holds across a brief inter-frame dip without flapping.
+        let mut game = base_tel();
+        game.now_ns = ui.now_ns + 100_000_000;
+        game.gpu_freq_mhz = 660;
+        game.gpu_busy_pct = 65; // 429 MHz work
+        let glut = mpc.step(&game);
+        assert_eq!(glut.regime_id, REGIME_GAME);
+
+        // Brief 1-tick dip to 342MHz @ 30% stays in REGIME_GAME via hysteresis/hold.
+        game.now_ns += 100_000_000;
+        game.gpu_freq_mhz = 342;
+        game.gpu_busy_pct = 30;
+        let h_lut = mpc.step(&game);
+        assert_eq!(h_lut.regime_id, REGIME_GAME, "brief dip must not flap out of REGIME_GAME");
+
+        // Screen off immediately exits REGIME_GAME into REGIME_IDLE / REGIME_MIXED (never UI/GAME).
+        game.now_ns += 100_000_000;
+        game.screen_on = false;
+        game.c0_busy_cores = 0.8;
+        game.c1_busy_cores = 0.0;
+        let off_lut = mpc.step(&game);
+        assert_eq!(off_lut.regime_id, REGIME_IDLE, "screen-off light load must classify as IDLE");
+
+        // Touch immediately wakes IDLE -> UI even at low busy cores.
+        let mut wake = base_tel();
+        wake.now_ns = game.now_ns + 100_000_000;
+        wake.c0_busy_cores = 0.2;
+        wake.c1_busy_cores = 0.0;
+        wake.d_t0 = 5;
+        wake.touch_active = true;
+        let wlut = mpc.step(&wake);
+        assert_eq!(wlut.regime_id, REGIME_UI, "touch_active must immediately wake IDLE -> UI");
     }
 }
