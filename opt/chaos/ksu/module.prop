@@ -1,6 +1,6 @@
 id=chaos
 name=Chaos Suite (Sched + XRay + Runtime)
-version=v10.0
-versionCode=1000
+version=v11.0
+versionCode=1100
 author=whats_up
-description=SM8750 Rust sched_ext v10.0 (Dual-12MiB-L2 PMU Bully Isolation + LLCC SCID32 + Joint CPU/GPU/DDR MPC Zero-TZ + Sync Binder/Lock Direct Handoff) + chaos-xray v2.0 + runtime v2.3.
+description=SM8750 Rust sched_ext v11.0 (Touch-to-Photon Zero-Lag kprobe + Asymmetric DVFS + 4-Rail CPU/GPU/DDR/LLCC MPC + 0-IRQ Prime + M19-M22 Synthesis/Causal/Shadow-UV) + chaos-xray v2.0 + runtime v2.3.

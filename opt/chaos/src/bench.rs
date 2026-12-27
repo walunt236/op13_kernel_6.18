@@ -1,6 +1,6 @@
 //! Zero-unload on-device ABBA benchmark harness (`chaos bench abba`).
 //!
-//! Compares `v8.0 static auto` (A: `mpc_lut.flags = 0`) vs `v9.0 MPC` (B: live 100ms LUT)
+//! Compares `v8.0 static auto` (A: `mpc_lut.flags = 0`) vs `v11.0 MPC` (B: live 100ms LUT)
 //! in strict A -> B -> B -> A alternation WITHOUT ever unloading `sched_ext` (100% immune
 //! to vendor `walt.c:2968` hot-unload panic).
 
@@ -458,7 +458,7 @@ pub fn cmd_bench_abba(args: &[String]) -> i32 {
         .to_owned();
 
     println!(
-        "=== chaos v9.0 Zero-Unload ABBA Benchmark ({secs}s/workload, A=v8.0-static vs B=v9.0-MPC) ==="
+        "=== chaos v11.0 Zero-Unload ABBA Benchmark ({secs}s/workload, A=v8.0-static vs B=v11.0-MPC) ==="
     );
     println!(
         "env_check : p0_max={}kHz p6_max={}kHz batt_status={} power_mode={} | rls_updates={} theta=[c0={:.2},c1={:.2}]",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* chaos.bpf.c - Multi-scenario sched_ext BPF scheduler for SM8750 (Oryon 2+6). */
 #include <scx/common.bpf.h>
+#include <bpf/bpf_tracing.h>
 #include "chaos.h"
 
 char _license[] SEC("license") = "GPL";
@@ -32,6 +33,7 @@ char _license[] SEC("license") = "GPL";
 #define DVFS_MIN_INTERVAL_NS	(1000000ULL)	/* 1 ms upward gate (matches cpufreq_chaos) */
 #define DVFS_DOWN_INTERVAL_NS	(4000000ULL)	/* 4 ms downward gate while busy (sole limiter) */
 #define GAME_ACTIVE_TTL_NS	(50000000ULL)	/* 50 ms active-game sensor latch window */
+#define TOUCH_BOOST_TTL_NS	(180000000ULL)	/* 180 ms touch-to-photon boost window */
 #define WAKE_SYNC_STREAK_MAX	3U		/* Max consecutive sync bypasses when dhint!=0 */
 #define INIT_FLUSH_NS		(5000000ULL)	/* 5 ms post-attach sweep for cpuperf=1024 */
 #define EVAL_DEDUP_TTL_NS	(50000ULL)	/* 50 us select_cpu->enqueue eval_task dedup */
@@ -95,11 +97,11 @@ extern unsigned long hw_pressure __ksym;
 /* Compile-time fallback defaults (mirrors PROFILE_AUTO). */
 static const struct chaos_cfg default_cfg = {
 	.profile_id        = PROFILE_AUTO,
-	.headroom_pct      = 106,
-	.c0_t0_floor       = 0,		/* Whisper-cool idle; surges dynamically on active frame */
+	.headroom_pct      = 112,
+	.c0_t0_floor       = 0,		/* Whisper-cool idle; surges dynamically on touch/frame */
 	.c1_min_perf       = 0,
-	.c1_promote_util   = 760,
-	.c1_demote_util    = 540,
+	.c1_promote_util   = 660,
+	.c1_demote_util    = 480,
 	.c1_promote_uclamp = 640,
 	.c1_stay_ms        = 20,
 	.t0_uclamp_min     = 128,
@@ -292,6 +294,13 @@ struct {
 	__uint(value_size, sizeof(struct chaos_vsync_state));
 	__uint(max_entries, 1);
 } vsync_state SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(key_size, sizeof(u32));
+	__uint(value_size, sizeof(struct chaos_touch_state));
+	__uint(max_entries, 1);
+} touch_state SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -687,6 +696,39 @@ int tp_drm_vblank_prog(struct tp_drm_vblank_event *ctx)
 	m = bpf_map_lookup_elem(&vsync_state, &zero);
 	if (m)
 		*m = g_vsync;
+	return 0;
+}
+
+/* ---- v11.0 Touch-to-Photon Zero-Lag Pulse Latch (kprobe, 0 Hz when idle) ---- */
+
+static struct chaos_touch_state g_touch __attribute__((aligned(64)));
+
+static __always_inline u32 is_touch_active(u64 now)
+{
+	u64 until = CHAOS_READ_ONCE(g_touch.touch_until_ns);
+
+	return (u32)((now - until) >> 63) & (u32)(((until - 1ULL) >> 63) ^ 1ULL);
+}
+
+SEC("kprobe/chaos_causal_on_trigger")
+int kp_touch_trigger_prog(struct pt_regs *ctx)
+{
+	u32 kind = (u32)PT_REGS_PARM2(ctx);
+	u64 now;
+	u32 zero = 0;
+	struct chaos_touch_state *m;
+
+	if (kind != 1U) /* CHAOS_CAUSAL_TOUCH */
+		return 0;
+
+	now = bpf_ktime_get_ns();
+	CHAOS_WRITE_ONCE(g_touch.last_touch_ns, now);
+	CHAOS_WRITE_ONCE(g_touch.touch_until_ns, now + TOUCH_BOOST_TTL_NS);
+	CHAOS_WRITE_ONCE(g_touch.pulses, CHAOS_READ_ONCE(g_touch.pulses) + 1ULL);
+
+	m = bpf_map_lookup_elem(&touch_state, &zero);
+	if (m)
+		*m = g_touch;
 	return 0;
 }
 
@@ -1345,11 +1387,8 @@ static __always_inline struct cpu_ctx *get_cctx_cpu(s32 cpu)
 static __always_inline const struct chaos_cfg *get_cfg(void)
 {
 	u32 zero = 0;
-	struct chaos_cfg *c = bpf_map_lookup_elem(&cfg, &zero);
 
-	if (c && c->headroom_pct >= 100)
-		return c;
-	return &default_cfg;
+	return bpf_map_lookup_elem(&cfg, &zero);
 }
 
 /* Return active MPC policy LUT if enabled and within 600ms lease, else NULL (zero-stutter fallback). */
@@ -1439,21 +1478,15 @@ static __always_inline struct task_ctx *get_tctx(struct task_struct *p)
 	return bpf_task_storage_get(&task_stor, p, 0, 0);
 }
 
-/* Branch-minimal lowest set bit for an 8-bit non-zero mask (1..255). */
+/* Zero-branch lowest set bit for an 8-bit non-zero mask (1..255). */
 static __always_inline s32 first_bit8(u32 m)
 {
-	u32 c = 0;
+	u32 v = m & 0xffU;
+	u32 lsb = v & (0U - v);
+	u32 c = (((lsb & 0xf0U) + 0x7fffffffU) >> 31) << 2;
 
-	if (!(m & 0x0fU)) {
-		c += 4;
-		m >>= 4;
-	}
-	if (!(m & 0x03U)) {
-		c += 2;
-		m >>= 2;
-	}
-	if (!(m & 0x01U))
-		c += 1;
+	c |= (((lsb & 0xccU) + 0x7fffffffU) >> 31) << 1;
+	c |= ((lsb & 0xaaU) + 0x7fffffffU) >> 31;
 	return (s32)c;
 }
 
@@ -1582,18 +1615,18 @@ static __always_inline u64 read_vendor_frame_hint(s32 cpu, struct cpu_ctx *cctx,
 
 static __always_inline void record_t0_latency(struct chaos_stats *st, u64 lat_ns)
 {
-	if (lat_ns < 50000ULL)
-		stat_inc(st, STAT_LAT_LT50);
-	else if (lat_ns < 200000ULL)
-		stat_inc(st, STAT_LAT_LT200);
-	else if (lat_ns < 500000ULL)
-		stat_inc(st, STAT_LAT_LT500);
-	else if (lat_ns < 2000000ULL)
-		stat_inc(st, STAT_LAT_LT2M);
-	else if (lat_ns < 8000000ULL)
-		stat_inc(st, STAT_LAT_LT8M);
-	else
-		stat_inc(st, STAT_LAT_GE8M);
+	u64 l = lat_ns & 0x7fffffffffffffffULL;
+	u32 idx = STAT_LAT_LT50;
+
+	if (!st)
+		return;
+	idx += (u32)((49999ULL - l) >> 63);
+	idx += (u32)((199999ULL - l) >> 63);
+	idx += (u32)((499999ULL - l) >> 63);
+	idx += (u32)((1999999ULL - l) >> 63);
+	idx += (u32)((7999999ULL - l) >> 63);
+	if (idx < STAT_NR)
+		st->cnt[idx]++;
 }
 
 static __always_inline u32 cpu_cap_cur(s32 cpu)
@@ -1749,12 +1782,13 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 					   struct cpu_ctx *cctx,
 					   struct chaos_stats *st, u64 now,
 					   u32 task_util, u32 umin, u32 umax,
-					   u8 tier, bool frame_elig, u32 mclass)
+					   u8 tier, bool frame_elig, u32 mclass,
+					   bool do_touch)
 {
 	u32 cpu_util = cctx->util_ewma;
 	u32 demand = task_util > cpu_util ? task_util : cpu_util;
 	u32 mc = mclass & 3U;
-	u32 headroom = c->headroom_pct;
+	u32 headroom = c->headroom_pct >= 100U ? c->headroom_pct : 112U;
 	u32 c0_floor = c->c0_t0_floor;
 	u32 c1_min = c->c1_min_perf;
 	u32 c0_cap = 0U;
@@ -1829,6 +1863,15 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		}
 	}
 
+	/* v11.0 sub-ms touch boost on running() (constant-folded out in tick() for verifier budget). */
+	if (do_touch && tier == TIER_INTERACTIVE && !(c0_cap | c1_cap) && is_touch_active(now)) {
+		if (headroom < 118U)
+			headroom = 118U;
+		if (c0 && c0_floor < 280U)
+			c0_floor = 280U;
+		stat_inc(st, STAT_TOUCH_BOOST);
+	}
+
 	demand = (demand * headroom) / 100U;
 
 	if (umin > demand)
@@ -1870,7 +1913,10 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 
 	u32 prev = cctx->last_perf;
 	u32 diff = target > prev ? target - prev : prev - target;
-	u32 deadband = prev >= 640 ? (cfg_deadband + 20) : cfg_deadband;
+	/* v11.0 Asymmetric DVFS deadband: 12 (<1 SM8750 OPP step) on T0/T1 ramp-UP, 52/72 on ramp-DOWN. */
+	u32 deadband = (target > prev && tier <= TIER_BURST)
+		       ? 12U
+		       : (prev >= 640 ? (cfg_deadband + 20) : cfg_deadband);
 
 	if (target == prev ||
 	    (diff < deadband && target != 0 && target != SCX_CPUPERF_ONE)) {
@@ -1881,8 +1927,9 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	u64 lts = cctx->last_perf_ts;
 	bool small_bg_bounce = (prev == 0 && target < 340 &&
 				tier != TIER_INTERACTIVE && !frame_elig && umin == 0);
+	u32 up_thresh = (tier == TIER_INTERACTIVE) ? 48U : 128U;
 
-	if (umin < 800 && (target <= prev + 128 || small_bg_bounce) &&
+	if (umin < 800 && (target <= prev + up_thresh || small_bg_bounce) &&
 	    lts && now > lts) {
 		u64 min_iv = target < prev ? DVFS_DOWN_INTERVAL_NS
 					   : DVFS_MIN_INTERVAL_NS;
@@ -2151,6 +2198,13 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 		}
 	}
 
+	/* Merge verifier scalar states from the 12-way tier ladder before C1 promotion. */
+	barrier_var(tier);
+	barrier_var(umin);
+	barrier_var(umax);
+	barrier_var(direct_t0);
+	barrier_var(vendor_heavy);
+
 	/* Prime cluster (C1) promotion gated by MPC coupled-rail LUT (or static EM knee fallback). */
 	if (tier != TIER_BACKGROUND && tctx && allows_c1) {
 		const struct chaos_mpc_lut *lut = get_mpc_lut(now);
@@ -2218,6 +2272,22 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 				stat_inc(st, STAT_PMU_MEMWALL_SAVE);
 			want_c1 = false;
 		} else {
+			{
+				u32 t_u = (u32)(tier & 3U);
+				u32 is_t0_p = (t_u - 1U) >> 31;
+				u32 tu_p = is_touch_active(now) & is_t0_p & ((u32)mpc_therm_guard ^ 1U);
+				u32 pu_c = promo_util & 0x7ffU;
+				u32 du_c = demote_util & 0x7ffU;
+				u32 du_lt520 = (du_c - 520U) >> 31;
+				u32 tp_fl = (-(du_lt520) & 520U) | (-(du_lt520 ^ 1U) & du_c);
+				u32 pu_ge80 = ((pu_c - 80U) >> 31) ^ 1U;
+				u32 p_m80 = -(pu_ge80) & (pu_c - 80U);
+				u32 sub_lt_fl = (p_m80 - tp_fl) >> 31;
+				u32 tp = (-(sub_lt_fl) & tp_fl) | (-(sub_lt_fl ^ 1U) & p_m80);
+
+				promo_util = (-(tu_p) & tp) | (-(tu_p ^ 1U) & promo_util);
+				barrier_var(promo_util);
+			}
 			if (!mpc_therm_guard && vendor_heavy && c->use_vendor_hints) {
 				s32 cur_cpu = (s32)bpf_get_smp_processor_id();
 				struct cpu_ctx *cur_cctx = get_cctx_cpu(cur_cpu);
@@ -2344,6 +2414,9 @@ static __always_inline s32 claim_prev_or_mask(s32 prev_cpu, u32 cand)
 s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
 {
 	const struct chaos_cfg *c = get_cfg();
+
+	if (unlikely(!c))
+		return prev_cpu;
 	struct chaos_stats *st = get_stats();
 	struct task_ctx *tctx = get_tctx(p);
 	u64 now = bpf_ktime_get_ns();
@@ -2354,6 +2427,10 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 	s32 cpu = -1;
 
 	eval_task(p, tctx, c, st, allowed, now, true, &tier, &want_c1, &umin, &umax);
+	barrier_var(tier);
+	barrier_var(want_c1);
+	barrier_var(umin);
+	barrier_var(umax);
 
 	/* Fast path for per-CPU pinned tasks (kworker/N, ksoftirqd/N): skip idle_cpumask fetch. */
 	if (p->nr_cpus_allowed == 1 && prev_cpu >= 0 && prev_cpu < CHAOS_NR_CPUS &&
@@ -2514,17 +2591,20 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 			u32 pthresh = (lut && lut->pack_util_thresh >= 120U && lut->pack_util_thresh <= 360U)
 				      ? (u32)lut->pack_util_thresh : c->pack_util_thresh;
 
+			/* v11.0: branchlessly zero pthresh on active touch so UI helpers spread on C0. */
+			pthresh &= -(is_touch_active(now) ^ 1U);
+			barrier_var(pthresh);
+
 			if (tier == TIER_BACKGROUND) {
 				do_pack = true;
-			} else if (tier != TIER_INTERACTIVE && tctx &&
-				   c->pmu_synergy && task_is_cache_bully(tctx, now) &&
+			} else if (pthresh && tier != TIER_INTERACTIVE && tctx &&
 				   !(dhint & ((1U << DSQ_C0_CRIT) | (1U << DSQ_C0_NORM)))) {
-				do_pack = true;
-				stat_inc(st, STAT_L2_BULLY_ISOL);
-			} else if (tier != TIER_INTERACTIVE && tctx &&
-				   tctx->util_ewma < pthresh &&
-				   !(dhint & ((1U << DSQ_C0_CRIT) | (1U << DSQ_C0_NORM)))) {
-				do_pack = true;
+				if (c->pmu_synergy && task_is_cache_bully(tctx, now)) {
+					do_pack = true;
+					stat_inc(st, STAT_L2_BULLY_ISOL);
+				} else if (tctx->util_ewma < pthresh) {
+					do_pack = true;
+				}
 			}
 		}
 
@@ -2701,6 +2781,11 @@ static __always_inline bool dsq_try_consume(u32 id, u64 now)
 void BPF_STRUCT_OPS(chaos_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	const struct chaos_cfg *c = get_cfg();
+
+	if (unlikely(!c)) {
+		scx_bpf_dsq_insert(p, SCX_DSQ_GLOBAL, SCX_SLICE_DFL, enq_flags);
+		return;
+	}
 	struct chaos_stats *st = get_stats();
 	struct task_ctx *tctx = get_tctx(p);
 	u64 now = bpf_ktime_get_ns();
@@ -2923,7 +3008,7 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 		    !c0_has_idle_cpu()) {
 			const struct chaos_cfg *c = get_cfg();
 
-			if (c->c1_overflow_t0 &&
+			if (c && c->c1_overflow_t0 &&
 			    (is_game_active(now) || scx_bpf_dsq_nr_queued(DSQ_C0_CRIT) >= 2) &&
 			    dsq_try_consume(DSQ_C0_CRIT, now)) {
 				stat_inc(st, STAT_C1_STEAL);
@@ -3062,11 +3147,12 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 		u32 gb = ((mc ^ CHAOS_MCLASS_GPU) - 1U) >> 31;
 		u32 mw = ((mc ^ CHAOS_MCLASS_MEMWALL) - 1U) >> 31;
 		u32 vu = (u32)vsync_urgent & 1U;
+		u32 tu = is_touch_active(now);
 		u32 l2b = (u32)(tctx->l2_bully & 1U) & is_t0_tier;
 		u32 d_50 = (49U - mpc_ddr) >> 31;
 		u32 l_nz = (0U - mpc_llcc) >> 31;
 		u32 bus_gate = (bus_flags >> 6) & 1U;
-		u32 need_kgsl = gb | vu | (v_hvy & u_520);
+		u32 need_kgsl = gb | vu | (tu & is_t0_tier) | (v_hvy & u_520);
 		u32 need_dcvs = bus_gate | mw | vu | d_50;
 		u32 need_fgate = vu | (is_t0 & (v_hot | v_hvy | gb));
 		u32 need_llcc = mw | l_nz | l2b;
@@ -3096,10 +3182,12 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 			u32 li_hi = (5U - li_eff) >> 31;
 			di_eff = (-(di_hi) & 8U) | (-(di_hi ^ 1U) & di_eff);
 			li_eff = (-(li_hi) & 6U) | (-(li_hi ^ 1U) & li_eff);
-			/* Ensure ceiling never sits below fast-path reactive boost target. */
+			/* Ensure ceiling never sits below fast-path reactive boost target (or 3686MHz on touch). */
 			u32 ceil_lt = ((ddr_ceil - 1U) >> 31) ^ 1U;
 			u32 need_lift = ceil_lt & ((ddr_ceil - (di_eff + 1U)) >> 31);
 			u32 dc_eff = (-(need_lift) & (di_eff + 1U)) | (-(need_lift ^ 1U) & ddr_ceil);
+			u32 touch_lift = tu & not_bg & ceil_lt & ((dc_eff - 8U) >> 31);
+			dc_eff = (-(touch_lift) & 8U) | (-(touch_lift ^ 1U) & dc_eff);
 			u32 packed_bus = CHAOS_DCVS_PACK_FLAG | CHAOS_DCVS_PACK_GATE |
 					 (di_eff & 0xfU) | ((li_eff & 0xfU) << 4) |
 					 ((dc_eff & 0xfU) << 8) | ((llcc_ceil & 0xfU) << 12);
@@ -3126,7 +3214,7 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 	struct task_ctx *tctx = get_tctx(p);
 	struct cpu_ctx *cctx;
 
-	if (cpu < 0 || cpu >= CHAOS_NR_CPUS)
+	if (unlikely(!c) || cpu < 0 || cpu >= CHAOS_NR_CPUS)
 		return;
 	cctx = get_cctx_cpu(cpu);
 	u32 umin = p->uclamp[0].active ? p->uclamp[0].value
@@ -3257,7 +3345,7 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 			barrier_var(frame_elig);
 			barrier_var(mclass);
 			update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
-				       tctx->tier, frame_elig, mclass);
+				       tctx->tier, frame_elig, mclass, true);
 			maybe_emit_soc_hint(p, tctx, cctx, c, now, mclass, false);
 		}
 	} else {
@@ -3266,7 +3354,7 @@ void BPF_STRUCT_OPS(chaos_running, struct task_struct *p)
 			p->scx.slice = (u64)c->slice_c1_us * 1000ULL;
 		}
 		update_cpuperf(cpu, c, cctx, st, now, 64, umin, umax, TIER_NORMAL, umin > 0,
-			       CHAOS_MCLASS_BALANCED);
+			       CHAOS_MCLASS_BALANCED, false);
 	}
 }
 
@@ -3334,7 +3422,7 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 
 	if (!dur) {
 		const struct chaos_cfg *c = get_cfg();
-		u64 def_slice = (u64)c->slice_t2_us * 1000ULL;
+		u64 def_slice = c ? ((u64)c->slice_t2_us * 1000ULL) : 5000000ULL;
 
 		dur = def_slice > p->scx.slice ? (def_slice - p->scx.slice) : 0;
 	}
@@ -3356,7 +3444,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 	struct task_ctx *tctx = get_tctx(p);
 	struct cpu_ctx *cctx;
 
-	if (cpu < 0 || cpu >= CHAOS_NR_CPUS)
+	if (unlikely(!c) || cpu < 0 || cpu >= CHAOS_NR_CPUS)
 		return;
 	cctx = get_cctx_cpu(cpu);
 	u32 umin = p->uclamp[0].active ? p->uclamp[0].value
@@ -3468,7 +3556,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 				barrier_var(frame_elig);
 				barrier_var(mclass);
 				update_cpuperf(cpu, c, cctx, st, now, tctx->util_ewma, umin, umax,
-					       eff_tier, frame_elig, mclass);
+					       eff_tier, frame_elig, mclass, false);
 				maybe_emit_soc_hint(p, tctx, cctx, c, now, mclass, true);
 			}
 			maybe_export_cpu_snap(cpu, cctx, tctx, now, false);
@@ -3595,6 +3683,15 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(chaos_init)
 {
 	const struct cpumask *om;
 	s32 err;
+
+	/* Seed default_cfg once if userspace did not pre-populate cfg[0]. */
+	{
+		u32 zero = 0;
+		struct chaos_cfg *c = bpf_map_lookup_elem(&cfg, &zero);
+
+		if (c && c->headroom_pct < 100)
+			*c = default_cfg;
+	}
 
 	/* Snapshot actual online CPUs at attach time. */
 	om = scx_bpf_get_online_cpumask();

@@ -46,6 +46,8 @@
 #define CHAOS_PIN_CPU_SNAP	"/sys/fs/bpf/chaos/cpu_snap"
 #define CHAOS_PIN_FRAME_HDR	"/sys/fs/bpf/chaos/frame_hdr"
 #define CHAOS_PIN_FRAME_RING	"/sys/fs/bpf/chaos/frame_ring"
+#define CHAOS_PIN_TOUCH		"/sys/fs/bpf/chaos/touch"
+#define CHAOS_PIN_KP_TOUCH	"/sys/fs/bpf/chaos/kp_touch"
 #define CHAOS_FRAME_RING_SIZE	64U
 
 /* MPC LUT flags & micro-architecture classes (0..3). */
@@ -184,6 +186,7 @@ enum chaos_stat_idx {
 	STAT_L2_BULLY_ISOL,
 	STAT_BINDER_HANDOFF,
 	STAT_NOHZ_INF,		/* M17: Prime-core solo tickless SCX_SLICE_INF grants */
+	STAT_TOUCH_BOOST,	/* v11.0: Touch-to-Photon interactive DVFS/C1 boosts */
 	STAT_NR,
 };
 
@@ -310,6 +313,13 @@ struct chaos_gpu_state {
 	__u64 submit_cnt;
 	__u64 wait_cnt;
 	__u64 busy_samples;
+};
+
+/* 24B lockless touch-pulse state populated by kprobe/chaos_causal_on_trigger. */
+struct chaos_touch_state {
+	__u64 last_touch_ns;
+	__u64 touch_until_ns;
+	__u64 pulses;
 };
 
 /* Single-entry per-CPU stats block (1 lookup per callback, zero helper storm). */

@@ -63,7 +63,7 @@ if [ -r "$PROF_FILE" ]; then
   esac
 fi
 
-log "Starting chaos v9.0 guard+MPC daemon ($PROFILE, attempt $((FAILS + 1)))"
+log "Starting chaos v11.0 guard+MPC daemon ($PROFILE, attempt $((FAILS + 1)))"
 "$BIN" guard --daemon "$PROFILE" >> "$LOG_FILE" 2>&1 || {
   log "ERROR: chaos guard failed"
   exit 1

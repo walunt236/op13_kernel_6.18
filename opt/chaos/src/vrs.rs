@@ -212,13 +212,16 @@ impl VrsController {
 
         let want = if !frame_active && !is_game {
             CHAOS_VRS_MODE_1X1
-        } else if skin_c >= 44.0
-            || (is_game && bn == Bottleneck::Gpu && jank_pct >= 6.0 && gpu_freq_mhz >= 832)
+        } else if skin_c >= 45.0
+            || (is_game
+                && (skin_c >= 44.0
+                    || (bn == Bottleneck::Gpu && jank_pct >= 6.0 && gpu_freq_mhz >= 832)))
         {
             CHAOS_VRS_MODE_2X2
-        } else if skin_c >= 41.0
-            || (is_game && bn == Bottleneck::Gpu && gpu_freq_mhz >= 660)
-            || (is_game && gpu_busy_pct >= 80 && gpu_freq_mhz >= 734 && pareto_trim_pct < 20)
+        } else if is_game
+            && (skin_c >= 41.0
+                || (bn == Bottleneck::Gpu && gpu_freq_mhz >= 660)
+                || (gpu_busy_pct >= 80 && gpu_freq_mhz >= 734 && pareto_trim_pct < 20))
         {
             CHAOS_VRS_MODE_2X1
         } else if gpu_busy_pct <= 55 && skin_c < 39.5 && bn != Bottleneck::Gpu {
@@ -405,5 +408,26 @@ mod tests {
             );
         }
         assert_eq!(ctl.cur_mode, CHAOS_VRS_MODE_1X1);
+    }
+
+    #[test]
+    fn test_v11_vrs_non_game_ui_stays_1x1_while_charging() {
+        let mut ctl = VrsController {
+            cur_mode: CHAOS_VRS_MODE_1X1,
+            hold_ticks: 0,
+            policy_check_div: 0,
+            policy: VrsPolicy::Auto,
+            shm_ready: true,
+        };
+        // Non-game UI scrolling while charging at 42.5C skin -> must remain native 1x1.
+        let (m_ui, _) = ctl.compute_mode(
+            VrsPolicy::Auto, false, true, Bottleneck::None, 360, 18, 42.5, 0.0, 0,
+        );
+        assert_eq!(m_ui, CHAOS_VRS_MODE_1X1);
+        // Only extreme thermal emergency (>= 45.0C) escalates non-game VRS.
+        let (m_emg, _) = ctl.compute_mode(
+            VrsPolicy::Auto, false, true, Bottleneck::None, 360, 18, 45.2, 0.0, 0,
+        );
+        assert_eq!(m_emg, CHAOS_VRS_MODE_2X2);
     }
 }

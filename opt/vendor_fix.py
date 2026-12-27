@@ -1024,9 +1024,10 @@ FIXES = [
          "void kgsl_device_platform_remove(struct kgsl_device *device)\n{\n", "",
          "#ifdef CONFIG_SCHED_CLASS_EXT\n"
          "\tWRITE_ONCE(chaos_kgsl_prewake_fn, NULL);\n"
+         "\tWRITE_ONCE(chaos_gpu_didt_prearm_fn, NULL);\n"
          "\tWRITE_ONCE(chaos_kgsl_dev, NULL);\n"
          "#endif\n",
-         "WRITE_ONCE(chaos_kgsl_prewake_fn, NULL);"),
+         "WRITE_ONCE(chaos_gpu_didt_prearm_fn, NULL);"),
     _ins("**/graphics-kernel/adreno_gen8_hwsched.c",
          "",
          "\t/*\n"

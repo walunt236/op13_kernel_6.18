@@ -1,4 +1,4 @@
-//! Low-overhead hardware sensor & BPF telemetry reader for chaos v9.0 MPC control plane.
+//! Low-overhead hardware sensor & BPF telemetry reader for chaos v11.0 MPC control plane.
 
 use std::ffi::{c_void, CString};
 use std::fs;
@@ -9,11 +9,12 @@ use crate::abi::{
     chaos_ffi_frame_detach, chaos_ffi_frame_open_attach, chaos_ffi_frame_read_hdr,
     chaos_ffi_frame_read_slot, chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat,
     chaos_ffi_map_update, chaos_ffi_obj_get, chaos_ffi_stats_sum_compat, close, ChaosCpuSnap,
-    ChaosFrameHdr, ChaosFrameSample, ChaosGpuState, ChaosMpcLut, ChaosPmuState, ChaosVsyncState,
-    CHAOS_FRAME_RING_SIZE, CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP, CHAOS_PIN_FRAME_HDR, CHAOS_PIN_GPU,
-    CHAOS_PIN_MPC_LUT, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC, STAT_C1_PROMOTE,
-    STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500,
-    STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NR, STAT_TIER0,
+    ChaosFrameHdr, ChaosFrameSample, ChaosGpuState, ChaosMpcLut, ChaosPmuState, ChaosTouchState,
+    ChaosVsyncState, CHAOS_FRAME_RING_SIZE, CHAOS_NR_CPUS, CHAOS_PIN_CPU_SNAP, CHAOS_PIN_FRAME_HDR,
+    CHAOS_PIN_GPU, CHAOS_PIN_MPC_LUT, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_TOUCH,
+    CHAOS_PIN_VSYNC, STAT_C1_PROMOTE, STAT_DVFS_SET, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M,
+    STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NR,
+    STAT_TIER0,
 };
 use crate::frame::CHAOS_M12_PAUSE_FILE;
 
@@ -167,6 +168,8 @@ pub struct TickTelemetry {
     pub frame_obs_attached: bool,
     pub m12_enabled: bool,
     pub d_sde_underruns: u64,
+    pub touch_active: bool,
+    pub d_touch_pulses: u64,
     pub frame_samples: Vec<ChaosFrameSample>,
 }
 
@@ -422,6 +425,7 @@ pub struct SensorHub {
     fd_gpu: i32,
     fd_pmu: i32,
     fd_vsync: i32,
+    fd_touch: i32,
     fd_snap: i32,
     fd_lut: i32,
     frame_handle: *mut c_void,
@@ -441,6 +445,7 @@ pub struct SensorHub {
     prev_stats: [u64; STAT_NR],
     prev_vsync_pulses: u64,
     prev_vsync_rescues: u64,
+    prev_touch_pulses: u64,
     cached_therm: ThermalReading,
     cached_screen_on: bool,
     cached_brightness_norm: f64,
@@ -463,6 +468,7 @@ impl SensorHub {
             fd_gpu: bpf_open_pinned(CHAOS_PIN_GPU),
             fd_pmu: bpf_open_pinned(CHAOS_PIN_PMU),
             fd_vsync: bpf_open_pinned(CHAOS_PIN_VSYNC),
+            fd_touch: bpf_open_pinned(CHAOS_PIN_TOUCH),
             fd_snap: bpf_open_pinned(CHAOS_PIN_CPU_SNAP),
             fd_lut: bpf_open_pinned(CHAOS_PIN_MPC_LUT),
             frame_handle,
@@ -482,6 +488,7 @@ impl SensorHub {
             prev_stats: [0; STAT_NR],
             prev_vsync_pulses: 0,
             prev_vsync_rescues: 0,
+            prev_touch_pulses: 0,
             cached_therm: ThermalReading::default(),
             cached_screen_on: true,
             cached_brightness_norm: 0.5,
@@ -730,6 +737,25 @@ impl SensorHub {
         self.prev_vsync_pulses = vs.pulses;
         self.prev_vsync_rescues = vs.rescues;
 
+        let mut ts = ChaosTouchState::default();
+        if self.fd_touch >= 0 {
+            unsafe {
+                chaos_ffi_map_lookup(
+                    self.fd_touch,
+                    &zero as *const u32 as *const c_void,
+                    &mut ts as *mut ChaosTouchState as *mut c_void,
+                );
+            }
+        }
+        let d_touch_pulses = if valid_delta {
+            ts.pulses.saturating_sub(self.prev_touch_pulses)
+        } else {
+            0
+        };
+        self.prev_touch_pulses = ts.pulses;
+        let touch_active =
+            (ts.touch_until_ns > 0 && now_ns < ts.touch_until_ns) || d_touch_pulses > 0;
+
         let mut cur_stats = [0u64; STAT_NR];
         if self.fd_stats >= 0 {
             unsafe {
@@ -834,6 +860,8 @@ impl SensorHub {
             frame_obs_attached: self.frame_attached,
             m12_enabled,
             d_sde_underruns,
+            touch_active,
+            d_touch_pulses,
             frame_samples,
         }
     }
@@ -868,6 +896,7 @@ impl Drop for SensorHub {
             self.fd_gpu,
             self.fd_pmu,
             self.fd_vsync,
+            self.fd_touch,
             self.fd_snap,
             self.fd_lut,
         ] {

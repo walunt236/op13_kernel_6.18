@@ -26,6 +26,8 @@ pub const CHAOS_PIN_MPC_LUT: &str = "/sys/fs/bpf/chaos/mpc_lut";
 pub const CHAOS_PIN_CPU_SNAP: &str = "/sys/fs/bpf/chaos/cpu_snap";
 pub const CHAOS_PIN_FRAME_HDR: &str = "/sys/fs/bpf/chaos/frame_hdr";
 pub const CHAOS_PIN_FRAME_RING: &str = "/sys/fs/bpf/chaos/frame_ring";
+pub const CHAOS_PIN_TOUCH: &str = "/sys/fs/bpf/chaos/touch";
+pub const CHAOS_PIN_KP_TOUCH: &str = "/sys/fs/bpf/chaos/kp_touch";
 pub const CHAOS_FRAME_RING_SIZE: usize = 64;
 
 pub const CHAOS_MPC_F_ACTIVE: u32 = 1 << 0;
@@ -93,6 +95,8 @@ pub const ALL_PIN_FILES: &[&str] = &[
     CHAOS_PIN_CPU_SNAP,
     CHAOS_PIN_FRAME_HDR,
     CHAOS_PIN_FRAME_RING,
+    CHAOS_PIN_TOUCH,
+    CHAOS_PIN_KP_TOUCH,
     "/sys/fs/bpf/chaos/timer",
 ];
 
@@ -102,7 +106,7 @@ pub const PROFILE_POWERSAVE: u32 = 2;
 pub const PROFILE_CUSTOM: u32 = 3;
 pub const PROFILE_AUTO: u32 = 4;
 
-pub const STAT_NR: usize = 57;
+pub const STAT_NR: usize = 58;
 pub const STAT_TIER0: usize = 2;
 pub const STAT_TIER1: usize = 3;
 pub const STAT_TIER2: usize = 4;
@@ -123,6 +127,7 @@ pub const STAT_MPC_FALLBACK: usize = 53;
 pub const STAT_L2_BULLY_ISOL: usize = 54;
 pub const STAT_BINDER_HANDOFF: usize = 55;
 pub const STAT_NOHZ_INF: usize = 56;
+pub const STAT_TOUCH_BOOST: usize = 57;
 
 pub const STAT_NAMES: [&str; STAT_NR] = [
     "local_fast",
@@ -182,6 +187,7 @@ pub const STAT_NAMES: [&str; STAT_NR] = [
     "l2_bully_isol",
     "binder_handoff",
     "nohz_prime_inf",
+    "touch_boost",
 ];
 
 #[repr(C)]
@@ -322,6 +328,14 @@ pub struct ChaosCpuSnap {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct ChaosTouchState {
+    pub last_touch_ns: u64,
+    pub touch_until_ns: u64,
+    pub pulses: u64,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ChaosStats {
     pub cnt: [u64; STAT_NR],
@@ -404,18 +418,19 @@ const _: () = assert!(size_of::<ChaosLockState>() == 40);
 const _: () = assert!(size_of::<ChaosMpcLut>() == 128);
 const _: () = assert!(size_of::<ChaosCpuSnap>() == 32);
 const _: () = assert!(size_of::<ChaosGpuState>() == 64);
-const _: () = assert!(size_of::<ChaosStats>() == 456);
+const _: () = assert!(size_of::<ChaosTouchState>() == 24);
+const _: () = assert!(size_of::<ChaosStats>() == 464);
 const _: () = assert!(size_of::<ChaosTopo>() == 40);
 const _: () = assert!(size_of::<ChaosFrameSample>() == 32);
 const _: () = assert!(size_of::<ChaosFrameHdr>() == 96);
 
 pub const PRESET_AUTO: ChaosCfg = ChaosCfg {
     profile_id: PROFILE_AUTO,
-    headroom_pct: 106,
+    headroom_pct: 112,
     c0_t0_floor: 0,
     c1_min_perf: 0,
-    c1_promote_util: 760,
-    c1_demote_util: 540,
+    c1_promote_util: 660,
+    c1_demote_util: 480,
     c1_promote_uclamp: 640,
     c1_stay_ms: 20,
     t0_uclamp_min: 128,
@@ -667,6 +682,7 @@ extern "C" {
     pub fn chaos_ffi_update_pmu_cpu(skel: *mut c_void, cpu: u32, fd_c: i32, fd_i: i32, fd_s: i32, fd_l2: i32) -> i32;
     pub fn chaos_ffi_attach_pmu(skel: *mut c_void, pin: bool) -> *mut c_void;
     pub fn chaos_ffi_attach_vsync(skel: *mut c_void, pin: bool) -> *mut c_void;
+    pub fn chaos_ffi_attach_touch(skel: *mut c_void, pin: bool) -> *mut c_void;
     pub fn chaos_ffi_attach_lock(skel: *mut c_void, links: *mut *mut c_void, pin: bool) -> i32;
     pub fn chaos_ffi_read_states(
         skel: *mut c_void,
@@ -712,6 +728,8 @@ pub unsafe fn chaos_ffi_update_pmu_cpu(_: *mut c_void, _: u32, _: i32, _: i32, _
 pub unsafe fn chaos_ffi_attach_pmu(_: *mut c_void, _: bool) -> *mut c_void { std::ptr::null_mut() }
 #[cfg(test)]
 pub unsafe fn chaos_ffi_attach_vsync(_: *mut c_void, _: bool) -> *mut c_void { std::ptr::null_mut() }
+#[cfg(test)]
+pub unsafe fn chaos_ffi_attach_touch(_: *mut c_void, _: bool) -> *mut c_void { std::ptr::null_mut() }
 #[cfg(test)]
 pub unsafe fn chaos_ffi_attach_lock(_: *mut c_void, _: *mut *mut c_void, _: bool) -> i32 { 0 }
 #[cfg(test)]

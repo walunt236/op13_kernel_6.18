@@ -37,8 +37,9 @@ _Static_assert(sizeof(struct chaos_vsync_state) == 40, "chaos_vsync_state ABI");
 _Static_assert(sizeof(struct chaos_lock_state) == 40, "chaos_lock_state ABI");
 _Static_assert(sizeof(struct chaos_mpc_lut) == 128, "chaos_mpc_lut ABI");
 _Static_assert(sizeof(struct chaos_cpu_snap) == 32, "chaos_cpu_snap ABI");
-_Static_assert(STAT_NR == 57, "STAT_NR ABI");
-_Static_assert(sizeof(struct chaos_stats) == 456, "chaos_stats ABI");
+_Static_assert(STAT_NR == 58, "STAT_NR ABI");
+_Static_assert(sizeof(struct chaos_stats) == 464, "chaos_stats ABI");
+_Static_assert(sizeof(struct chaos_touch_state) == 24, "chaos_touch_state ABI");
 _Static_assert(sizeof(struct chaos_topo_ffi) == 40, "chaos_topo ABI");
 _Static_assert(sizeof(struct chaos_frame_sample) == 32, "chaos_frame_sample ABI");
 _Static_assert(sizeof(struct chaos_frame_hdr) == 96, "chaos_frame_hdr ABI");
@@ -52,7 +53,7 @@ int main(int argc, char **argv)
 
 static void disable_tp_autoattach(struct chaos_bpf *skel)
 {
-	struct bpf_program *progs[15] = {
+	struct bpf_program *progs[16] = {
 		skel->progs.tp_kgsl_gpubusy_prog,
 		skel->progs.tp_kgsl_pwrlevel_prog,
 		skel->progs.tp_kgsl_issueibcmds_prog,
@@ -68,9 +69,10 @@ static void disable_tp_autoattach(struct chaos_bpf *skel)
 		skel->progs.tp_lock_contention_begin_prog,
 		skel->progs.tp_lock_contention_end_prog,
 		skel->progs.tp_sys_enter_futex_prog,
+		skel->progs.kp_touch_trigger_prog,
 	};
 
-	for (int i = 0; i < 15; i++)
+	for (int i = 0; i < 16; i++)
 		if (progs[i])
 			bpf_program__set_autoattach(progs[i], false);
 }
@@ -153,6 +155,8 @@ void chaos_ffi_pin_core_maps(struct chaos_bpf *skel)
 	bpf_map__pin(skel->maps.mpc_lut, CHAOS_PIN_MPC_LUT);
 	unlink(CHAOS_PIN_CPU_SNAP);
 	bpf_map__pin(skel->maps.cpu_snap, CHAOS_PIN_CPU_SNAP);
+	unlink(CHAOS_PIN_TOUCH);
+	bpf_map__pin(skel->maps.touch_state, CHAOS_PIN_TOUCH);
 }
 
 int chaos_ffi_attach_gpu(struct chaos_bpf *skel, struct bpf_link **links, bool pin)
@@ -267,6 +271,22 @@ struct bpf_link *chaos_ffi_attach_vsync(struct chaos_bpf *skel, bool pin)
 				CHAOS_PIN_TP_VBLANK, strerror(errno));
 	}
 	return vlink;
+}
+
+struct bpf_link *chaos_ffi_attach_touch(struct chaos_bpf *skel, bool pin)
+{
+	struct bpf_link *tlink;
+
+	if (!skel->progs.kp_touch_trigger_prog)
+		return NULL;
+	tlink = bpf_program__attach(skel->progs.kp_touch_trigger_prog);
+	if (pin && tlink) {
+		unlink(CHAOS_PIN_KP_TOUCH);
+		if (bpf_link__pin(tlink, CHAOS_PIN_KP_TOUCH) != 0)
+			fprintf(stderr, "chaos: warn: pin %s failed: %s\n",
+				CHAOS_PIN_KP_TOUCH, strerror(errno));
+	}
+	return tlink;
 }
 
 int chaos_ffi_attach_lock(struct chaos_bpf *skel, struct bpf_link **links, bool pin)

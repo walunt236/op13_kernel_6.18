@@ -160,6 +160,7 @@ pub struct FrameInput<'a> {
     pub d_sde_underruns: u64,
     pub obs_attached: bool,
     pub m12_enabled: bool,
+    pub touch_active: bool,
     pub samples: &'a [ChaosFrameSample],
 }
 
@@ -567,7 +568,12 @@ impl FrameClosedLoop {
             (bn, sev)
         } else {
             let gpu_has_margin = gpu_budget_ratio <= 0.78 || inp.gpu_busy_pct < 50;
-            if jank_n == 0
+            if self.target_fps <= 45 || inp.touch_active {
+                // v11.0: Never accumulate Pareto headroom trim on <=45fps social feeds or
+                // during active touch gestures (prevents 30fps video/feed scroll starvation).
+                self.clean_streak = 0;
+                self.pareto_trim = 0.0;
+            } else if jank_n == 0
                 && inp.d_sde_underruns == 0
                 && !fps_deficit
                 && (dt_p95_us as f64) <= clean_p95_ceil
@@ -587,6 +593,13 @@ impl FrameClosedLoop {
         let actuate = inp.m12_enabled && !in_warmup;
         let eff_bn = if actuate { bottleneck } else { Bottleneck::None };
         let eff_trim = if actuate { self.pareto_trim } else { 0.0 };
+        // Stability audit fix: zero jank_pm whenever actuation is gated (warmup / ambient_low_fps / paused)
+        // so embedded low-FPS animations never poison ChaosVrsShm with fake jank=100.0%.
+        let eff_jank_pm = if in_warmup || !inp.m12_enabled || ambient_low_fps {
+            0
+        } else {
+            (jank_ratio * 1000.0).round().clamp(0.0, 1000.0) as u16
+        };
 
         let state_flags = base_flags
             | M12_S_ACTIVE
@@ -598,7 +611,7 @@ impl FrameClosedLoop {
             actual_fps_x10: (actual_fps * 10.0).round().clamp(0.0, 2400.0) as u16,
             dt_p95_us,
             gpu_e2e_p95_us,
-            jank_pm: (jank_ratio * 1000.0).round().clamp(0.0, 1000.0) as u16,
+            jank_pm: eff_jank_pm,
             pareto_trim_pct: (eff_trim * 100.0).round().clamp(0.0, 100.0) as u8,
             bottleneck: eff_bn,
             dom_tgid: chosen_tgid,
@@ -665,6 +678,7 @@ mod tests {
             d_sde_underruns: 0,
             obs_attached: true,
             m12_enabled: true,
+            touch_active: false,
             samples,
         }
     }
@@ -896,6 +910,11 @@ mod tests {
         }
         assert_eq!(out.bottleneck, Bottleneck::None, "20fps ambient GIF must not false-trigger BN_CPU");
         assert_eq!(out.pareto_trim, 0.0);
+        assert_eq!(
+            FramePackedSummary::unpack(out.packed).jank_pm,
+            0,
+            "ambient low-FPS GIF must export jank_pm=0 (never poison VRS shm with 100.0%)"
+        );
 
         // If CPU is genuinely loaded under a 30fps->20fps drop, BN_CPU must still engage!
         now += 100_000_000;
@@ -909,5 +928,37 @@ mod tests {
         busy_inp.c1_busy_cores = 0.6;
         let busy_out = fc.step(&busy_inp);
         assert_eq!(busy_out.bottleneck, Bottleneck::Cpu, "real CPU-loaded 20fps drop must still boost");
+    }
+
+    #[test]
+    fn test_v11_30fps_feed_and_touch_never_accumulate_pareto_trim() {
+        let mut fc = FrameClosedLoop::new();
+        let mut now = 80_000_000_000u64;
+        let mut out = FrameControlOut::default();
+
+        // 30fps social feed video (e.g. Twitter/X): must NOT accumulate pareto_trim!
+        for t in 1..=35 {
+            now += 100_000_000;
+            let batch: Vec<_> = (0..3)
+                .map(|k| mk_sample(t * 10 + k, now - (2 - k) * 33_333_000, 33_333, 3_500, 24001, false))
+                .collect();
+            out = fc.step(&base_inp(now, &batch));
+        }
+        assert_eq!(FramePackedSummary::unpack(out.packed).target_fps, 30);
+        assert_eq!(out.pareto_trim, 0.0, "30fps feed must never accumulate Pareto trim");
+
+        // 120Hz scrolling with touch_active=true: must instantly clear & stay at pareto_trim=0.
+        let mut fc2 = FrameClosedLoop::new();
+        let mut now2 = 90_000_000_000u64;
+        for t in 1..=35 {
+            now2 += 100_000_000;
+            let batch: Vec<_> = (0..12)
+                .map(|k| mk_sample(t * 20 + k, now2 - (11 - k) * 8_333_000, 8_333, 1_800, 24002, false))
+                .collect();
+            let mut inp = base_inp(now2, &batch);
+            inp.touch_active = t >= 32;
+            out = fc2.step(&inp);
+        }
+        assert_eq!(out.pareto_trim, 0.0, "active touch must clear Pareto trim");
     }
 }

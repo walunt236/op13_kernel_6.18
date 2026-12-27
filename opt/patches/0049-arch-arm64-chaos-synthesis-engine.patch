@@ -24,7 +24,7 @@ new file mode 100644
 index 0000000..d1ee90e
 --- /dev/null
 +++ b/arch/arm64/kernel/chaos_synth.c
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,958 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * M19 Synthesis-ARM64: Live Runtime Kernel Native Code Specialization Engine.
@@ -174,7 +174,7 @@ index 0000000..d1ee90e
 + */
 +static void cs_t0_irq_fn(struct irq_work *iw)
 +{
-+	cs_mod_dwork_c0(&cs_t0_work, msecs_to_jiffies(10));
++	cs_mod_dwork_c0(&cs_t0_work, msecs_to_jiffies(200));
 +}
 +static DEFINE_IRQ_WORK(cs_t0_irq_work, cs_t0_irq_fn);
 +
@@ -436,28 +436,24 @@ index 0000000..d1ee90e
 +		cs_patch_cond_br(b, eq_pos[i], true_lbl, AARCH64_INSN_COND_EQ);
 +}
 +
++/* Protected by cs_lock: zero heap/slab churn on T0 stub resynthesis */
++static struct task_struct cs_test_dummy;
++
 +static bool cs_selftest_t0(chaos_synth_t0_fn_t fn, const u32 *tgids, unsigned int nr)
 +{
-+	struct task_struct *dummy;
 +	unsigned int i;
-+	bool ok = true;
 +
 +	if (fn(NULL) != false)
 +		return false;
-+	dummy = kzalloc(sizeof(*dummy), GFP_KERNEL);
-+	if (!dummy)
-+		return true; /* OOM during self-test: skip dummy allocation */
-+
-+	dummy->tgid = 0x7fff1234;
-+	if (fn(dummy) != false)
-+		ok = false;
-+	for (i = 0; ok && i < nr; i++) {
-+		dummy->tgid = (pid_t)tgids[i];
-+		if (fn(dummy) != true)
-+			ok = false;
++	cs_test_dummy.tgid = 0x7fff1234;
++	if (fn(&cs_test_dummy) != false)
++		return false;
++	for (i = 0; i < nr; i++) {
++		cs_test_dummy.tgid = (pid_t)tgids[i];
++		if (fn(&cs_test_dummy) != true)
++			return false;
 +	}
-+	kfree(dummy);
-+	return ok;
++	return true;
 +}
 +
 +static void cs_resynth_t0_locked(void)
@@ -496,6 +492,15 @@ index 0000000..d1ee90e
 +		}
 +	}
 +
++	/* Canonical ascending sort so slot order changes never trigger churn */
++	for (i = 1; i < nr; i++) {
++		u32 key = live[i];
++
++		for (j = i; j > 0 && live[j - 1] > key; j--)
++			live[j] = live[j - 1];
++		live[j] = key;
++	}
++
 +	cs_build_t0_stub(&b, live, nr);
 +	if (cs_targets[CHAOS_SYNTH_SLOT_T0].gen > 0 &&
 +	    rcu_access_pointer(chaos_synth_t0_fn) &&
@@ -503,7 +508,8 @@ index 0000000..d1ee90e
 +	    !memcmp(b.code, cs_targets[CHAOS_SYNTH_SLOT_T0].last_insns,
 +		    b.len * sizeof(u32))) {
 +		if (nr > 0 && max_until > now)
-+			cs_mod_dwork_c0(&cs_t0_work, nsecs_to_jiffies(max_until - now) + 2);
++			cs_mod_dwork_c0(&cs_t0_work,
++					nsecs_to_jiffies(max_until - now) + msecs_to_jiffies(150));
 +		return;
 +	}
 +	rx = cs_stage_rx(CHAOS_SYNTH_SLOT_T0, &b, &bank);
@@ -521,7 +527,7 @@ index 0000000..d1ee90e
 +	cs_commit_meta(CHAOS_SYNTH_SLOT_T0, bank, &b, t0_ns, true);
 +
 +	if (nr > 0 && max_until > now) {
-+		unsigned long delay = nsecs_to_jiffies(max_until - now) + 2;
++		unsigned long delay = nsecs_to_jiffies(max_until - now) + msecs_to_jiffies(150);
 +
 +		cs_mod_dwork_c0(&cs_t0_work, delay);
 +	}

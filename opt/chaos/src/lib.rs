@@ -21,22 +21,23 @@ use std::time::Duration;
 
 use abi::{
     chaos_ffi_attach_binder, chaos_ffi_attach_gpu, chaos_ffi_attach_lock, chaos_ffi_attach_ops,
-    chaos_ffi_attach_pmu, chaos_ffi_attach_vsync, chaos_ffi_destroy, chaos_ffi_frame_detach,
-    chaos_ffi_frame_open_attach, chaos_ffi_frame_read_hdr, chaos_ffi_link_destroy,
-    chaos_ffi_link_pin, chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat, chaos_ffi_map_update,
-    chaos_ffi_obj_get, chaos_ffi_open_load, chaos_ffi_pin_core_maps, chaos_ffi_read_states,
-    chaos_ffi_seed_cfg, chaos_ffi_stats_sum_compat, chaos_ffi_update_pmu_cpu, close, dup2, fork,
-    get_profile_preset, kill, nice, open, open_pmu_event, profile_name, reset_and_install_signals,
-    setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosFrameHdr, ChaosGpuState,
-    ChaosLockState, ChaosPmuState, ChaosVsyncState, ALL_PIN_FILES, CHAOS_MPC_F_ACTIVE,
-    CHAOS_MPC_F_BUS_GATE, CHAOS_MPC_F_C1_SANCTUARY, CHAOS_MPC_F_FRAME_LIVE, CHAOS_MPC_F_LAT_BOOST,
-    CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD, CHAOS_NR_CPUS,
-    decode_bus_policy_flags, CHAOS_PIN_BINDER, CHAOS_PIN_CFG, CHAOS_PIN_DIR,
-    CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC,
-    O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM, SIGTERM, STAT_DVFS_RATELIMIT,
-    STAT_DVFS_SET, STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
-    STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK, STAT_MPC_LUT_HIT, STAT_NAMES, STAT_NR,
-    STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3, TUNE_TABLE,
+    chaos_ffi_attach_pmu, chaos_ffi_attach_touch, chaos_ffi_attach_vsync, chaos_ffi_destroy,
+    chaos_ffi_frame_detach, chaos_ffi_frame_open_attach, chaos_ffi_frame_read_hdr,
+    chaos_ffi_link_destroy, chaos_ffi_link_pin, chaos_ffi_map_lookup, chaos_ffi_map_lookup_compat,
+    chaos_ffi_map_update, chaos_ffi_obj_get, chaos_ffi_open_load, chaos_ffi_pin_core_maps,
+    chaos_ffi_read_states, chaos_ffi_seed_cfg, chaos_ffi_stats_sum_compat, chaos_ffi_update_pmu_cpu,
+    close, dup2, fork, get_profile_preset, kill, nice, open, open_pmu_event, profile_name,
+    reset_and_install_signals, setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosFrameHdr,
+    ChaosGpuState, ChaosLockState, ChaosPmuState, ChaosTouchState, ChaosVsyncState, ALL_PIN_FILES,
+    CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_BUS_GATE, CHAOS_MPC_F_C1_SANCTUARY, CHAOS_MPC_F_FRAME_LIVE,
+    CHAOS_MPC_F_LAT_BOOST, CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD,
+    CHAOS_NR_CPUS, decode_bus_policy_flags, CHAOS_PIN_BINDER, CHAOS_PIN_CFG, CHAOS_PIN_DIR,
+    CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_TOUCH,
+    CHAOS_PIN_VSYNC, O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM, SIGTERM,
+    STAT_DVFS_RATELIMIT, STAT_DVFS_SET, STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200,
+    STAT_LAT_LT2M, STAT_LAT_LT50, STAT_LAT_LT500, STAT_LAT_LT8M, STAT_MPC_FALLBACK,
+    STAT_MPC_LUT_HIT, STAT_NAMES, STAT_NR, STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3,
+    TUNE_TABLE,
 };
 use bench::{cmd_bench_abba, set_mpc_paused, CHAOS_MPC_PAUSE_FILE};
 use gpu_surf::{
@@ -65,7 +66,7 @@ use frame::{
     FramePackedSummary, CHAOS_M12_PAUSE_FILE, M12_S_ACTIVE, M12_S_COMP, M12_S_ENABLED,
     M12_S_OBS_OK, M12_S_SDE_SRC, M12_S_WARMUP,
 };
-use mpc::{regime_name, MpcController};
+use mpc::{regime_name, MpcController, REGIME_GAME};
 use sensors::{
     monotonic_ns, read_battery_power, read_frame_hdr_pinned, read_mpc_lut_pinned, SensorHub,
 };
@@ -226,6 +227,10 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
     let vsync_tp = i32::from(!vlink.is_null());
     unsafe { chaos_ffi_link_destroy(vlink) };
 
+    let tlink = unsafe { chaos_ffi_attach_touch(skel, true) };
+    let touch_kp = i32::from(!tlink.is_null());
+    unsafe { chaos_ffi_link_destroy(tlink) };
+
     let mut lock_links = [ptr::null_mut::<c_void>(); 3];
     let lock_tp = unsafe { chaos_ffi_attach_lock(skel, lock_links.as_mut_ptr(), true) };
     for l in lock_links {
@@ -246,7 +251,7 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
 
     let state = read_sysfs("/sys/kernel/sched_ext/state").unwrap_or_else(|_| "unknown".into());
     println!(
-        "chaos: started (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, vsync_tp={vsync_tp}/1, lock_tp={lock_tp}/3, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, {})",
+        "chaos: started v11.0 (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, vsync_tp={vsync_tp}/1, touch_kp={touch_kp}/1, lock_tp={lock_tp}/3, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, {})",
         if native_gate { "native-gated" } else { "legacy-isolated" },
         profile_name(init_cfg.profile_id),
         topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
@@ -275,6 +280,8 @@ fn cmd_verify() -> i32 {
     let binder_tp = unsafe { chaos_ffi_attach_binder(skel, binder_links.as_mut_ptr(), false) };
     let vlink = unsafe { chaos_ffi_attach_vsync(skel, false) };
     let vsync_tp = i32::from(!vlink.is_null());
+    let tlink = unsafe { chaos_ffi_attach_touch(skel, false) };
+    let touch_kp = i32::from(!tlink.is_null());
     let lock_tp = unsafe { chaos_ffi_attach_lock(skel, lock_links.as_mut_ptr(), false) };
     let pmu_cpus = setup_pmu_events(skel);
     let plink = if pmu_cpus > 0 {
@@ -301,6 +308,7 @@ fn cmd_verify() -> i32 {
         chaos_ffi_read_states(skel, &mut gs, &mut ps, &mut bs, &mut vs, &mut ls);
         chaos_ffi_link_destroy(plink);
         for l in lock_links { chaos_ffi_link_destroy(l); }
+        chaos_ffi_link_destroy(tlink);
         chaos_ffi_link_destroy(vlink);
         for l in binder_links { chaos_ffi_link_destroy(l); }
         for l in gpu_links { chaos_ffi_link_destroy(l); }
@@ -308,7 +316,7 @@ fn cmd_verify() -> i32 {
     }
 
     println!(
-        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 lock_tp={lock_tp}/3 frame_tp={frame_tp}/5 eof_q={} eof_d={} sde_c={} underrun={} vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
+        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 touch_kp={touch_kp}/1 lock_tp={lock_tp}/3 frame_tp={frame_tp}/5 eof_q={} eof_d={} sde_c={} underrun={} vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
         fhdr.eof_queued, fhdr.eof_done, fhdr.sde_commits, fhdr.sde_underruns,
         vs.hz, vs.pulses, ls.kernel_boosts, ls.futex_boosts, ls.futex_handoffs,
         bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits,
@@ -455,7 +463,7 @@ fn cmd_guard(args: &[String]) -> i32 {
                 let _ = hub.write_lut(&lut);
                 let fsum = FramePackedSummary::from_lut(&lut);
                 let frame_active = (fsum.state_flags & M12_S_ACTIVE) != 0;
-                let is_game = lut.regime_id == 4;
+                let is_game = lut.regime_id == REGIME_GAME;
                 vrs_ctl.step(
                     tel.now_ns,
                     is_game,
@@ -1050,6 +1058,17 @@ fn cmd_status() -> i32 {
         unsafe { close(vfd) };
     }
 
+    let tfd = bpf_obj_get_path(CHAOS_PIN_TOUCH);
+    if tfd >= 0 {
+        let mut ts = ChaosTouchState::default();
+        if unsafe { chaos_ffi_map_lookup(tfd, &zero as *const u32 as *const c_void, &mut ts as *mut ChaosTouchState as *mut c_void) } == 0 {
+            let now = monotonic_ns();
+            let active = ts.touch_until_ns > 0 && now < ts.touch_until_ns;
+            println!("touch=on pulses={} active={}", ts.pulses, active);
+        }
+        unsafe { close(tfd) };
+    }
+
     let lfd = bpf_obj_get_path(CHAOS_PIN_LOCK);
     if lfd >= 0 {
         let mut ls = ChaosLockState::default();
@@ -1496,11 +1515,11 @@ mod tests {
     fn test_presets_and_tune_validation() {
         let mut cfg = get_profile_preset("auto").unwrap();
         assert_eq!(cfg.t3_uclamp_max, 384);
-        assert_eq!(cfg.headroom_pct, 106);
-
-        apply_tune_pairs(&mut cfg, &["headroom_pct=112".into(), "t3_uclamp_max=320".into()]).unwrap();
-        assert_eq!(cfg.profile_id, PROFILE_CUSTOM);
         assert_eq!(cfg.headroom_pct, 112);
+
+        apply_tune_pairs(&mut cfg, &["headroom_pct=116".into(), "t3_uclamp_max=320".into()]).unwrap();
+        assert_eq!(cfg.profile_id, PROFILE_CUSTOM);
+        assert_eq!(cfg.headroom_pct, 116);
         assert_eq!(cfg.t3_uclamp_max, 320);
 
         assert!(apply_tune_pairs(&mut cfg, &["headroom_pct=999".into()]).is_err());

@@ -10,7 +10,7 @@ use crate::energy::{
     bus_rail_power_mw, freq_elasticity, EnergyModel, RLS_STATE_PATH, SM8750_DDR_OPPS_MHZ,
     SM8750_LLCC_OPPS_MHZ,
 };
-use crate::frame::{Bottleneck, FrameClosedLoop, FrameInput};
+use crate::frame::{Bottleneck, FrameClosedLoop, FrameInput, FramePackedSummary};
 use crate::sensors::TickTelemetry;
 
 pub const MPC_LEASE_NS: u64 = 600_000_000; // 600 ms fail-safe lease
@@ -193,8 +193,10 @@ impl MpcController {
             d_sde_underruns: tel.d_sde_underruns,
             obs_attached: tel.frame_obs_attached,
             m12_enabled: tel.m12_enabled,
+            touch_active: tel.touch_active,
             samples: &tel.frame_samples,
         });
+        let f_target_fps = FramePackedSummary::unpack(fctl.packed).target_fps;
 
         // 1. Physical energy prediction + bounded online RLS calibration
         //    (strictly frozen on USB/charging, screen-off standby, suspend wakeup, or OLED step).
@@ -373,9 +375,15 @@ impl MpcController {
             let promo_drop = (40.0 * cpu_frame_boost).round() as u16;
             for s in 0..4 {
                 c1_promo_util[s][CHAOS_MCLASS_BALANCED] =
-                    c1_promo_util[s][CHAOS_MCLASS_BALANCED].saturating_sub(promo_drop).max(520);
+                    c1_promo_util[s][CHAOS_MCLASS_BALANCED].saturating_sub(promo_drop).max(500);
                 c1_promo_util[s][CHAOS_MCLASS_COMPUTE] =
                     c1_promo_util[s][CHAOS_MCLASS_COMPUTE].saturating_sub(promo_drop).max(460);
+            }
+        }
+        if tel.touch_active && self.dual_therm < 0.55 {
+            for s in 0..4 {
+                c1_promo_util[s][CHAOS_MCLASS_BALANCED] =
+                    c1_promo_util[s][CHAOS_MCLASS_BALANCED].saturating_sub(40).max(520);
             }
         }
 
@@ -384,15 +392,22 @@ impl MpcController {
         if cpu_frame_boost > 0.0 {
             let hr_bump = (4.0 * cpu_frame_boost).round() as u16;
             headroom_pct[CHAOS_MCLASS_BALANCED] =
-                (headroom_pct[CHAOS_MCLASS_BALANCED] + hr_bump).min(122);
+                (headroom_pct[CHAOS_MCLASS_BALANCED] + hr_bump).min(124);
             headroom_pct[CHAOS_MCLASS_COMPUTE] =
                 (headroom_pct[CHAOS_MCLASS_COMPUTE] + hr_bump).min(128);
-        } else if fctl.actuate && fctl.pareto_trim > 0.0 {
+        } else if fctl.actuate
+            && fctl.pareto_trim > 0.0
+            && !tel.touch_active
+            && f_target_fps >= 60
+        {
             let hr_trim = (2.0 * fctl.pareto_trim).round() as u16;
             headroom_pct[CHAOS_MCLASS_BALANCED] =
-                headroom_pct[CHAOS_MCLASS_BALANCED].saturating_sub(hr_trim).max(101);
+                headroom_pct[CHAOS_MCLASS_BALANCED].saturating_sub(hr_trim).max(108);
             headroom_pct[CHAOS_MCLASS_COMPUTE] =
-                headroom_pct[CHAOS_MCLASS_COMPUTE].saturating_sub(hr_trim).max(101);
+                headroom_pct[CHAOS_MCLASS_COMPUTE].saturating_sub(hr_trim).max(112);
+        }
+        if tel.touch_active && self.dual_therm < 0.55 {
+            headroom_pct[CHAOS_MCLASS_BALANCED] = headroom_pct[CHAOS_MCLASS_BALANCED].max(116);
         }
 
         // 7. Auxiliary continuous controls (T0 floor, C1 min, deadband, packing, DDR hint).
@@ -432,9 +447,17 @@ impl MpcController {
         };
         if cpu_frame_boost > 0.0 && self.dual_therm < 0.6 {
             raw_t0_floor = (raw_t0_floor.max(180.0) + 90.0 * cpu_frame_boost).min(380.0);
-        } else if fctl.actuate && fctl.pareto_trim > 0.0 && raw_t0_floor > 0.0 {
+        } else if fctl.actuate
+            && fctl.pareto_trim > 0.0
+            && raw_t0_floor > 0.0
+            && !tel.touch_active
+            && f_target_fps >= 60
+        {
             let min_f = if regime == REGIME_GAME { 140.0 } else { 0.0 };
             raw_t0_floor = (raw_t0_floor - 45.0 * fctl.pareto_trim).max(min_f);
+        }
+        if tel.touch_active && self.dual_therm < 0.55 {
+            raw_t0_floor = raw_t0_floor.max(240.0);
         }
 
         let raw_c1_min = if regime == REGIME_GAME
@@ -531,8 +554,13 @@ impl MpcController {
         };
         if fctl.actuate && fctl.bottleneck == Bottleneck::Gpu {
             raw_gpu_hr = (raw_gpu_hr + (6.0 * fctl.jank_severity).clamp(3.0, 10.0)).min(134.0);
-        } else if fctl.actuate && fctl.pareto_trim > 0.0 && regime != REGIME_IDLE {
-            raw_gpu_hr = (raw_gpu_hr - 3.0 * fctl.pareto_trim).max(105.0);
+        } else if fctl.actuate
+            && fctl.pareto_trim > 0.0
+            && regime != REGIME_IDLE
+            && !tel.touch_active
+            && f_target_fps >= 60
+        {
+            raw_gpu_hr = (raw_gpu_hr - 3.0 * fctl.pareto_trim).max(108.0);
         }
 
         // Work-driven floor: prevents idle dips without forcing light 2D/menu scenes to 420+ MHz.
@@ -723,17 +751,16 @@ impl MpcController {
                 }
 
                 // Enforce physical guardrails per microarch class.
-                // C0 saturated EWMA converges to ~770..810 (below theoretical 836), so:
-                // - solo(0-1) BALANCED stays at ~775 (moderate solo stays on C0; saturated breaks out to C1)
-                // - multi-sibling BALANCED drops aggressively (730/650/560) to prevent shared-rail inflation
-                // - COMPUTE gets <= 690 even when solo so high-IPC threads always reach 4.09 GHz C1
-                // - MEMWALL/GPU stay >= 840 to prevent wasteful C1 migration of stalled threads.
+                // v11.0: Unlock our 0-IRQ 4.09 GHz Prime cores (CPU 6-7) for crisp UI/app launches:
+                // - BALANCED drops from [775,730,660,580] -> [660,620,560,520] (~79%->62% of C0 cap)
+                // - COMPUTE drops to [600,560,520,520] so heavy foreground threads jump smoothly to C1
+                // - MEMWALL/GPU stay >= 800..840 to prevent wasteful C1 migration of stalled threads.
                 let (lo, hi) = match m_idx {
-                    CHAOS_MCLASS_COMPUTE => (480u16, if s_idx == 0 { 660 } else if s_idx == 1 { 620 } else { 560 }),
-                    CHAOS_MCLASS_BALANCED => (540u16, if s_idx == 0 { 775 } else if s_idx == 1 { 730 } else if s_idx == 2 { 660 } else { 580 }),
+                    CHAOS_MCLASS_COMPUTE => (480u16, if s_idx == 0 { 600 } else if s_idx == 1 { 560 } else { 520 }),
+                    CHAOS_MCLASS_BALANCED => (500u16, if s_idx == 0 { 660 } else if s_idx == 1 { 620 } else if s_idx == 2 { 560 } else { 520 }),
                     CHAOS_MCLASS_GPU => (800u16, 920u16),
                     CHAOS_MCLASS_MEMWALL => (840u16, 920u16),
-                    _ => (540u16, 775u16),
+                    _ => (500u16, 660u16),
                 };
                 mat[s_idx][m_idx] = chosen.clamp(lo, hi);
             }
@@ -750,11 +777,11 @@ impl MpcController {
             let alpha = freq_elasticity(m_ipc, m_stall);
             // Optimal headroom increases with frequency elasticity & latency dual, decreases with thermal dual.
             let base_hr = match m_idx {
-                CHAOS_MCLASS_COMPUTE => 111.0 + 4.5 * self.dual_lat - 2.5 * self.dual_therm,
-                CHAOS_MCLASS_BALANCED => 105.0 + 4.0 * self.dual_lat - 2.0 * self.dual_therm,
+                CHAOS_MCLASS_COMPUTE => 116.0 + 4.5 * self.dual_lat - 2.5 * self.dual_therm,
+                CHAOS_MCLASS_BALANCED => 112.0 + 4.0 * self.dual_lat - 2.0 * self.dual_therm,
                 CHAOS_MCLASS_MEMWALL => 101.0 + 1.5 * self.dual_lat - 1.0 * self.dual_therm,
                 CHAOS_MCLASS_GPU => 102.0 + 2.0 * self.dual_lat - 1.0 * self.dual_therm,
-                _ => 105.0,
+                _ => 112.0,
             };
             let hr = (base_hr * (0.95 + 0.06 * alpha)).round().clamp(100.0, 128.0) as u16;
             headroom[m_idx] = hr;
@@ -827,7 +854,7 @@ impl MpcController {
         let ddr_ceil_idx: usize = if !tel.screen_on {
             2 // 1555 MHz screen-off ceiling
         } else if regime == REGIME_IDLE {
-            3 // 1708 MHz idle ceiling
+            4 // 2092 MHz flat-floor idle ceiling (zero static mW delta vs 1708 MHz)
         } else if regime == REGIME_THERMAL {
             5 // 2736 MHz thermal guard ceiling
         } else if regime == REGIME_MEMWALL || mem_bn {
@@ -847,13 +874,15 @@ impl MpcController {
                 7 // 3686 MHz flat-floor edge
             }
         } else if regime == REGIME_COMPUTE || busy >= 3.0 {
-            6 // 3187 MHz multi-core burst ceiling
+            7 // 3686 MHz flat-floor multi-core burst ceiling
         } else {
-            // UI / MIXED: eliminates the 3187/3686 MHz light-scroll DDR spikes caught in live trace!
-            if self.dual_lat >= 0.35 || tel.mem_stall_frac >= 0.16 {
-                5 // 2736 MHz
+            // v11.0 UI / MIXED: SM8750 DDR 547..3686 MHz sits on a flat ~0 mW static rail
+            // (voltage cliff begins at 4224 MHz +75 mW). Unlock 3187 MHz normal / 3686 MHz
+            // touch-active for zero-lag bitmap/texture/scroll bandwidth without touching the cliff!
+            if tel.touch_active || self.dual_lat >= 0.25 || tel.mem_stall_frac >= 0.14 {
+                7 // 3686 MHz flat-floor edge
             } else {
-                4 // 2092 MHz
+                6 // 3187 MHz crisp UI ceiling
             }
         };
 
@@ -954,7 +983,16 @@ fn smooth_lut(prev: &ChaosMpcLut, next: &ChaosMpcLut) -> ChaosMpcLut {
         }
     }
     for m in 0..4 {
-        out.headroom_pct[m] = blend(prev.headroom_pct[m], next.headroom_pct[m], 2);
+        // v11.0 Asymmetric CPU headroom slew: +6% instant touch/jank attack, -2% smooth descent.
+        out.headroom_pct[m] = if prev.headroom_pct[m] == 0 || next.headroom_pct[m] == 0 {
+            next.headroom_pct[m]
+        } else if next.headroom_pct[m] > prev.headroom_pct[m] {
+            prev.headroom_pct[m]
+                .saturating_add((next.headroom_pct[m] - prev.headroom_pct[m]).min(6))
+        } else {
+            prev.headroom_pct[m]
+                .saturating_sub((prev.headroom_pct[m] - next.headroom_pct[m]).min(2))
+        };
         out.c0_perf_cap[m] = blend(prev.c0_perf_cap[m], next.c0_perf_cap[m], 30);
     }
     out.c1_perf_cap = blend(prev.c1_perf_cap, next.c1_perf_cap, 35);
@@ -1494,7 +1532,8 @@ mod tests {
         use crate::abi::{decode_bus_policy_flags, CHAOS_MPC_F_BUS_GATE, CHAOS_MPC_F_C1_SANCTUARY};
         let mut ctrl = MpcController::new(EnergyModel::load_or_default());
 
-        // 1) Light UI scroll: must cap DDR cleanly <= 2092 MHz (ceil_p1 <= 5) and keep floor at 0.
+        // 1) Calm UI scroll: v11.0 unlocks flat-floor 3187 MHz (ceil_p1 == 7), keeping floor at 0
+        //    and blocking the +75 mW 4224 MHz cliff; touch_active lifts cleanly to 3686 MHz (ceil_p1 == 8).
         let mut ui = base_tel();
         ui.c0_busy_cores = 1.0;
         ui.c1_busy_cores = 0.05;
@@ -1505,8 +1544,14 @@ mod tests {
         let (d_ui, l_ui, dc_ui, _lc_ui) = decode_bus_policy_flags(ui_lut.flags);
         assert_eq!(d_ui, 0, "UI should not force DDR floor");
         assert_eq!(l_ui, 0, "UI should not force LLCC floor");
-        assert!(dc_ui >= 1 && dc_ui <= 5, "UI DDR ceiling must block 3187/3686 spikes: ceil_p1={dc_ui}");
+        assert_eq!(dc_ui, 7, "Calm UI DDR ceiling must ride 3187MHz flat floor: ceil_p1={dc_ui}");
         assert_eq!(ui_lut.flags & CHAOS_MPC_F_C1_SANCTUARY, 0, "UI must keep C1 open for bursts");
+
+        ui.now_ns += 100_000_000;
+        ui.touch_active = true;
+        let ui_touch_lut = ctrl.step(&ui);
+        let (_, _, dc_touch, _) = decode_bus_policy_flags(ui_touch_lut.flags);
+        assert_eq!(dc_touch, 8, "Touch-active UI DDR ceiling must hit 3686MHz pre-cliff edge: ceil_p1={dc_touch}");
 
         // 2) Heavy game without memwall: must stay below 4224 MHz DDR cliff (ceil_p1 <= 8),
         //    park LLCC right on the 933 MHz pre-cliff sweet spot (idx=4, ceil_p1=5) avoiding the
@@ -1536,5 +1581,71 @@ mod tests {
         assert!(lm >= 4, "Severe memwall must boost LLCC target: idx={lm}");
         assert_eq!(dcm, 10, "Severe memwall must unlock full 4761 MHz DDR ceiling");
         assert_eq!(lcm, 7, "Severe memwall must unlock full 1211 MHz LLCC ceiling");
+    }
+
+    #[test]
+    fn test_v11_touch_boost_and_30fps_feed_pareto_immunity() {
+        use crate::abi::ChaosFrameSample;
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // 1. Calm UI baseline: BALANCED headroom >= 112%, solo promo <= 660.
+        let mut ui = base_tel();
+        let calm = mpc.step(&ui);
+        assert!(
+            calm.headroom_pct[CHAOS_MCLASS_BALANCED] >= 112,
+            "v11.0 BALANCED headroom must be >=112, got {}",
+            calm.headroom_pct[CHAOS_MCLASS_BALANCED]
+        );
+        assert!(
+            calm.c1_promo_util[0][CHAOS_MCLASS_BALANCED] <= 660,
+            "v11.0 solo BALANCED C1 promo must be <=660, got {}",
+            calm.c1_promo_util[0][CHAOS_MCLASS_BALANCED]
+        );
+
+        // 2. Touch-active pulse: instant >=116% headroom, T0 floor >= 40 (slewing to 240), lower C1 promo!
+        ui.now_ns += 100_000_000;
+        ui.touch_active = true;
+        let touch = mpc.step(&ui);
+        assert!(
+            touch.headroom_pct[CHAOS_MCLASS_BALANCED] >= 116,
+            "touch boost must snap BALANCED headroom to >=116 in 1 tick, got {}",
+            touch.headroom_pct[CHAOS_MCLASS_BALANCED]
+        );
+        assert!(touch.c0_t0_floor >= 240, "touch boost must lift c0_t0_floor >= 240, got {}", touch.c0_t0_floor);
+        assert!(
+            touch.c1_promo_util[0][CHAOS_MCLASS_BALANCED] < calm.c1_promo_util[0][CHAOS_MCLASS_BALANCED],
+            "touch boost must lower solo C1 promo threshold"
+        );
+
+        // 3. 30fps social feed (Twitter video) must NOT trim UI headroom below 112%.
+        let mut feed = base_tel();
+        feed.frame_obs_attached = true;
+        feed.m12_enabled = true;
+        let mut seq = 1u64;
+        let mut last = touch;
+        for _ in 0..35 {
+            feed.now_ns += 100_000_000;
+            feed.frame_samples = (0..3)
+                .map(|k| {
+                    seq += 1;
+                    ChaosFrameSample {
+                        seq,
+                        done_ns: feed.now_ns - (2 - k) * 33_333_000,
+                        dt_us: 33_333,
+                        gpu_e2e_us: 3_500,
+                        ctx_id: 88,
+                        tgid_flags: 8800u32 | (1u32 << 25),
+                    }
+                })
+                .collect();
+            last = mpc.step(&feed);
+        }
+        assert!(
+            last.headroom_pct[CHAOS_MCLASS_BALANCED] >= 112,
+            "30fps feed must never pareto-starve BALANCED headroom: got {}",
+            last.headroom_pct[CHAOS_MCLASS_BALANCED]
+        );
     }
 }
