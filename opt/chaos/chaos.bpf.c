@@ -966,7 +966,8 @@ static __always_inline bool task_is_gpu_bound(const struct task_ctx *tctx, u64 n
 	u32 tcap = CHAOS_READ_ONCE(g_gpu.therm_max_mhz);
 	bool fresh_submit;
 
-	if (!tctx || !lbt || now <= lbt || (now - lbt) >= 250000000ULL)
+	/* KGSL devfreq polls at ~1 Hz under steady high-clock load; match sensors.rs 1.35s window. */
+	if (!tctx || !lbt || now <= lbt || (now - lbt) >= 1350000000ULL)
 		return false;
 	if (gutil < 680U || (freq < 420U && tcap == 0))
 		return false;
@@ -1831,8 +1832,9 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	barrier_var(c1_cap);
 	barrier_var(cfg_deadband);
 
-	/* Respect MPC thermal/memwall/gpu caps: do not let legacy frame_hint override active caps. */
-	if (!(c0_cap | c1_cap) && c->profile_id == PROFILE_AUTO && c->use_vendor_hints &&
+	/* Respect thermal/C1 caps, but never let non-thermal c0_cap[MEMWALL/GPU] mask
+	 * vendor frame boost or sub-ms touch boost (c0_cap still clamps demand below). */
+	if (!c1_cap && c->profile_id == PROFILE_AUTO && c->use_vendor_hints &&
 	    tier != TIER_BACKGROUND && (frame_elig || demand >= 180)) {
 		u64 fhint = read_vendor_frame_hint(cpu, cctx, 0xffffffffU, now);
 		u32 factive = (u32)((fhint >> 16) & 0xffffU);
@@ -1863,8 +1865,9 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 		}
 	}
 
-	/* v11.0 sub-ms touch boost on running() (constant-folded out in tick() for verifier budget). */
-	if (do_touch && tier == TIER_INTERACTIVE && !(c0_cap | c1_cap) && is_touch_active(now)) {
+	/* v11.0 sub-ms touch boost on running() (constant-folded out in tick() for verifier budget).
+	 * Guard only against thermal C1 cap so MEMWALL/GPU C0 ceilings never block touch floor. */
+	if (do_touch && tier == TIER_INTERACTIVE && !c1_cap && is_touch_active(now)) {
 		if (headroom < 118U)
 			headroom = 118U;
 		if (c0 && c0_floor < 280U)

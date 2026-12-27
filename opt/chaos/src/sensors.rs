@@ -661,9 +661,12 @@ impl SensorHub {
                     ) == 0
                 };
                 if ok {
-                    let stale_snap = now_ns.saturating_sub(sn.update_ns) > 50_000_000;
-                    cpu_util[cpu] = if stale_snap { 0 } else { sn.util_ewma };
                     let bf = cpu_busy_frac[cpu];
+                    // nohz_full=6-7 suppresses 4ms scheduler ticks while 1 task runs uninterrupted;
+                    // allow up to 500ms snap age on actively busy CPUs so c1_avg_util never drops to 0.
+                    let stale_lim_ns = if bf > 0.25 { 500_000_000 } else { 50_000_000 };
+                    let stale_snap = now_ns.saturating_sub(sn.update_ns) > stale_lim_ns;
+                    cpu_util[cpu] = if stale_snap { 0 } else { sn.util_ewma };
                     if sn.ipc_x100 > 0 && bf > 0.02 {
                         ipc_sum += (sn.ipc_x100 as f64 / 100.0) * bf;
                         stall_sum += (sn.mem_stall_pct as f64 / 100.0) * bf;

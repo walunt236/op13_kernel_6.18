@@ -516,7 +516,13 @@ impl FrameClosedLoop {
         let severe_ratio = severe_n as f64 / n as f64;
         // Use P75 GPU e2e for bottleneck attribution so 1 stale outlier 300ms ago cannot
         // mask a live transition to Mem/CPU bottleneck (telemetry still exports P95).
-        let gpu_budget_ratio = (gpu_e2e_p75_us as f64) / budget_us;
+        // For Vulkan/SDE games (gpu_e2e_us == 0), estimate budget ratio conservatively from
+        // live GPU busy% so M12 Pareto trim & Race-to-Pace never mistake 0us for infinite margin.
+        let gpu_budget_ratio = if chosen_sde || gpu_e2e_p75_us == 0 {
+            (inp.gpu_busy_pct as f64 / 100.0).clamp(0.0, 1.0)
+        } else {
+            (gpu_e2e_p75_us as f64) / budget_us
+        };
         let fps_deficit = actual_fps < (self.target_fps.max(30) as f64) * 0.92;
         let clean_p95_ceil = (budget_us * 1.32).max(budget_us + 2_800.0);
 
@@ -556,7 +562,7 @@ impl FrameClosedLoop {
             .clamp(0.05, 1.5);
             // Guard GPU attribution with real gpu_busy >= 55% so Adreno HWSCHED GMU HW-fence
             // wait (~6ms in light 120Hz UI at 15% GPU load) is never misattributed as BN_GPU.
-            let bn = if (gpu_budget_ratio >= 0.72 && inp.gpu_busy_pct >= 55)
+            let bn = if (!chosen_sde && gpu_budget_ratio >= 0.72 && inp.gpu_busy_pct >= 55)
                 || inp.gpu_busy_pct >= 84
             {
                 Bottleneck::Gpu
@@ -960,5 +966,41 @@ mod tests {
             out = fc2.step(&inp);
         }
         assert_eq!(out.pareto_trim, 0.0, "active touch must clear Pareto trim");
+    }
+
+    #[test]
+    fn test_vulkan_sde_high_gpu_busy_never_fakes_zero_budget_or_pareto_trims() {
+        let mut fc = FrameClosedLoop::new();
+        let mut now = 100_000_000_000u64;
+        let mut out = FrameControlOut::default();
+
+        // Vulkan 60fps game (SDE CRTC retire samples -> gpu_e2e_us=0) running at 92% GPU busy:
+        // gpu_budget_ratio must reflect live gpu_busy_pct (~0.92), NOT 0.0, and pareto_trim must stay 0!
+        for t in 1..=35 {
+            now += 100_000_000;
+            let batch: Vec<_> = (0..6)
+                .map(|k| ChaosFrameSample {
+                    seq: t * 10 + k,
+                    done_ns: now - (5 - k) * 16_667_000,
+                    dt_us: 16_667,
+                    gpu_e2e_us: 0,
+                    ctx_id: 0,
+                    tgid_flags: 22367u32 | (1u32 << 25) | (1u32 << 26), // valid_dt | SDE CRTC bit
+                })
+                .collect();
+            let mut inp = base_inp(now, &batch);
+            inp.gpu_busy_pct = 92;
+            out = fc.step(&inp);
+        }
+        assert!(
+            out.gpu_budget_ratio >= 0.90,
+            "Vulkan SDE at 92% GPU must not fake 0.0 budget ratio: got {}",
+            out.gpu_budget_ratio
+        );
+        assert_eq!(
+            out.pareto_trim, 0.0,
+            "Vulkan SDE at 92% GPU must never accumulate Pareto trim: got {}",
+            out.pareto_trim
+        );
     }
 }

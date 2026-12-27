@@ -1849,4 +1849,25 @@ mod tests {
         assert_eq!(lut.gpu_max_mhz, 0, "active touch must not engage Race-to-Pace GPU cap");
         assert!(lut.gpu_headroom_pct >= 116, "touch game GPU headroom too low: {}", lut.gpu_headroom_pct);
     }
+
+    #[test]
+    fn test_cross_layer_bpf_and_mpc_contracts() {
+        // Static cross-layer invariant guard against regressions between chaos.bpf.c and Rust MPC:
+        // 1) BPF touch boost & vendor frame boost must NOT be masked by non-thermal c0_cap.
+        // 2) BPF task_is_gpu_bound() must tolerate 1Hz steady KGSL gpubusy updates (>= 1.0s).
+        let bpf = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/chaos.bpf.c"))
+            .expect("chaos.bpf.c must be readable for cross-layer contract audit");
+        assert!(
+            !bpf.contains("do_touch && tier == TIER_INTERACTIVE && !(c0_cap | c1_cap)"),
+            "REGRESSION: BPF touch boost must not be masked by c0_cap!"
+        );
+        assert!(
+            !bpf.contains("(now - lbt) >= 250000000ULL"),
+            "REGRESSION: BPF task_is_gpu_bound 250ms timeout breaks on 1Hz steady KGSL polling!"
+        );
+        assert!(
+            bpf.contains("(now - lbt) >= 1350000000ULL"),
+            "BPF task_is_gpu_bound must match sensors.rs 1.35s KGSL freshness window"
+        );
+    }
 }
