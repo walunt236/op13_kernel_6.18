@@ -790,6 +790,26 @@ FIXES = [
      "\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n"
      "#endif\n",
      "op13 M17: skip sched_statistics sleep_start"),
+    # M18: guard frame_group cpufreq_update_util_wrap against unlocked/remote rq_clock WARN_ON_ONCE without WALT
+    (_FG,
+     "static inline void cpufreq_update_util_wrap(struct rq *rq, unsigned int flags)\n"
+     "{\n"
+     "\tunsigned long lock_flags;\n\n"
+     "\traw_spin_lock_irqsave(&freq_protect_lock, lock_flags);\n"
+     "\tcpufreq_update_util(rq, flags);\n"
+     "\traw_spin_unlock_irqrestore(&freq_protect_lock, lock_flags);\n"
+     "}\n",
+     "static inline void cpufreq_update_util_wrap(struct rq *rq, unsigned int flags)\n"
+     "{\n"
+     "\tunsigned long lock_flags;\n\n"
+     "\t/* op13 M18: guard unlocked/remote rq against rq_clock WARN_ON_ONCE without WALT (opt/vendor_fix.py) */\n"
+     "\tif (rq != this_rq() || rq->clock_update_flags < RQCF_ACT_SKIP)\n"
+     "\t\treturn;\n"
+     "\traw_spin_lock_irqsave(&freq_protect_lock, lock_flags);\n"
+     "\tcpufreq_update_util(rq, flags);\n"
+     "\traw_spin_unlock_irqrestore(&freq_protect_lock, lock_flags);\n"
+     "}\n",
+     "op13 M18: guard unlocked/remote rq"),
 ]
 
 

@@ -34,6 +34,27 @@ pub const CHAOS_MPC_F_LAT_BOOST: u32 = 1 << 2;
 pub const CHAOS_MPC_F_RLS_LIVE: u32 = 1 << 3;
 pub const CHAOS_MPC_F_FRAME_LIVE: u32 = 1 << 4;
 pub const CHAOS_MPC_F_PARETO: u32 = 1 << 5;
+pub const CHAOS_MPC_F_BUS_GATE: u32 = 1 << 6;
+pub const CHAOS_MPC_F_C1_SANCTUARY: u32 = 1 << 7;
+
+#[inline]
+pub fn pack_bus_policy_flags(ddr_idx: u8, llcc_idx: u8, ddr_ceil_p1: u8, llcc_ceil_p1: u8) -> u32 {
+    CHAOS_MPC_F_BUS_GATE
+        | (((ddr_idx as u32) & 0xf) << 8)
+        | (((llcc_idx as u32) & 0xf) << 12)
+        | (((ddr_ceil_p1 as u32) & 0xf) << 16)
+        | (((llcc_ceil_p1 as u32) & 0xf) << 20)
+}
+
+#[inline]
+pub fn decode_bus_policy_flags(flags: u32) -> (u8, u8, u8, u8) {
+    (
+        ((flags >> 8) & 0xf) as u8,
+        ((flags >> 12) & 0xf) as u8,
+        ((flags >> 16) & 0xf) as u8,
+        ((flags >> 20) & 0xf) as u8,
+    )
+}
 
 pub const CHAOS_MCLASS_BALANCED: usize = 0;
 pub const CHAOS_MCLASS_COMPUTE: usize = 1;

@@ -1,0 +1,152 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] soc/sched_ext: M18 DCVS fast-path hook and memlat/bwmon gate bus
+
+Extends struct chaos_soc_ctrl and scx_bpf_chaos_soc_hint() with backward-compatible
+bit-31 packed discrete OPP + ceiling commands (CHAOS_DCVS_PACK_FLAG):
+- Adds atomic irq_work fast-path callback chaos_dcvs_fp_kick_fn(u32 packed) so
+  qcom-dcvs commits DDR + LLCC directly through DCVS_FAST_PATH (rpmh_update_fast_path)
+  in microseconds without kworker wakeup latency.
+- Suppresses redundant irq_work (IPI5 on nohz_full Prime cores) when packed command
+  is unchanged and >100ms remains on the 250ms fail-safe gate lease.
+- Exports dcvs_ddr_ceil_khz, dcvs_llcc_ceil_khz, dcvs_gate_until_ns and telemetry
+  counters (dcvs_fp_kicks, memlat_gated, bwmon_gated) in /proc/chaos_soc.
+
+diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
+--- a/include/linux/chaos_soc.h
++++ b/include/linux/chaos_soc.h
+@@ -17,6 +17,8 @@
+ #define CHAOS_SOC_EN_LLCC	(1U << 6)
+ #define CHAOS_SOC_EN_HANDOFF	(1U << 7)
+ #define CHAOS_SOC_EN_ALL	0xffU
++#define CHAOS_DCVS_PACK_FLAG	(1U << 31)
++#define CHAOS_DCVS_PACK_GATE	(1U << 16)
+ #define CHAOS_SOC_T0_SLOTS	8
+ 
+ struct chaos_soc_ctrl {
+@@ -51,6 +53,13 @@
+ 	atomic64_t llcc_kicks;
+ 	atomic64_t handoff_hits;
+ 	atomic64_t erofs_iopoll_hits;
++	u32 dcvs_last_packed;
++	u32 dcvs_ddr_ceil_khz;
++	u32 dcvs_llcc_ceil_khz;
++	u64 dcvs_gate_until_ns;
++	atomic64_t dcvs_fp_kicks;
++	atomic64_t memlat_gated;
++	atomic64_t bwmon_gated;
+ } ____cacheline_aligned;
+ 
+ enum chaos_tdma_kind {
+@@ -63,6 +72,7 @@
+ #ifdef CONFIG_SCHED_CLASS_EXT
+ extern struct chaos_soc_ctrl chaos_soc_ctrl;
+ extern void (*chaos_dcvs_kick_fn)(u32 ddr_boost_pct);
++extern void (*chaos_dcvs_fp_kick_fn)(u32 packed);
+ extern void (*chaos_llcc_kick_fn)(u32 level);
+ void chaos_llcc_unregister(void);
+ bool chaos_soc_task_is_t0(const struct task_struct *p);
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -67,20 +67,35 @@
+ void (*chaos_dcvs_kick_fn)(u32 ddr_boost_pct);
+ EXPORT_SYMBOL_GPL(chaos_dcvs_kick_fn);
+ 
++void (*chaos_dcvs_fp_kick_fn)(u32 packed);
++EXPORT_SYMBOL_GPL(chaos_dcvs_fp_kick_fn);
++
+ static atomic_t chaos_dcvs_pending_pct = ATOMIC_INIT(0);
+ 
+ static void chaos_dcvs_wq_fn(struct work_struct *work)
+ {
+ 	void (*fn)(u32) = READ_ONCE(chaos_dcvs_kick_fn);
+-	int pct = atomic_xchg(&chaos_dcvs_pending_pct, 0);
+-
+-	if (fn && pct > 0)
+-		fn((u32)pct);
++	u32 pct = (u32)atomic_xchg(&chaos_dcvs_pending_pct, 0);
++
++	if (fn && pct)
++		fn(pct);
+ }
+ static DECLARE_WORK(chaos_dcvs_work, chaos_dcvs_wq_fn);
+ 
+ static void chaos_dcvs_irq_fn(struct irq_work *iw)
+ {
++	void (*fp_fn)(u32) = READ_ONCE(chaos_dcvs_fp_kick_fn);
++	u32 packed = (u32)atomic_read(&chaos_dcvs_pending_pct);
++
++	if (fp_fn && (packed & CHAOS_DCVS_PACK_FLAG)) {
++		packed = (u32)atomic_xchg(&chaos_dcvs_pending_pct, 0);
++		if (packed & CHAOS_DCVS_PACK_FLAG) {
++			fp_fn(packed);
++			return;
++		}
++		if (!packed)
++			return;
++	}
+ 	schedule_work(&chaos_dcvs_work);
+ }
+ static DEFINE_IRQ_WORK(chaos_dcvs_irq_work, chaos_dcvs_irq_fn);
+@@ -222,7 +237,7 @@
+ static int chaos_soc_proc_show(struct seq_file *m, void *v)
+ {
+ 	u64 now = ktime_get_ns();
+-	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d frame_gate=%d tdma_yields=compact:%lld,gc:%lld,wb:%lld,kswapd:%lld iopoll=%lld spins=%lld gpu_smc_saved=%lld gpu_pace_saves=%lld llcc_kicks=%lld handoff=%lld erofs_iopoll=%lld\n",
++	seq_printf(m, "enable=%u adios_t0=%lld kgsl_boosts=%lld dcvs_kicks=%lld gpu_active=%d ddr_active=%d frame_gate=%d tdma_yields=compact:%lld,gc:%lld,wb:%lld,kswapd:%lld iopoll=%lld spins=%lld gpu_smc_saved=%lld gpu_pace_saves=%lld llcc_kicks=%lld handoff=%lld erofs_iopoll=%lld dcvs_fp=%lld memlat_gated=%lld bwmon_gated=%lld dcvs_gate=%d\n",
+ 		   READ_ONCE(chaos_soc_ctrl.enable_mask),
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.adios_t0_hits),
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.kgsl_boosts),
+@@ -240,7 +255,11 @@
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.gpu_pace_saves),
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.llcc_kicks),
+ 		   (long long)atomic64_read(&chaos_soc_ctrl.handoff_hits),
+-		   (long long)atomic64_read(&chaos_soc_ctrl.erofs_iopoll_hits));
++		   (long long)atomic64_read(&chaos_soc_ctrl.erofs_iopoll_hits),
++		   (long long)atomic64_read(&chaos_soc_ctrl.dcvs_fp_kicks),
++		   (long long)atomic64_read(&chaos_soc_ctrl.memlat_gated),
++		   (long long)atomic64_read(&chaos_soc_ctrl.bwmon_gated),
++		   now < READ_ONCE(chaos_soc_ctrl.dcvs_gate_until_ns));
+ 	return 0;
+ }
+ 
+@@ -7341,13 +7360,32 @@
+ 		WRITE_ONCE(chaos_soc_ctrl.gpu_boost_until_ns, now + 28000000ULL);
+ 	}
+ 	if ((flags & CHAOS_SOC_EN_DCVS) && (en & CHAOS_SOC_EN_DCVS) && ddr_pct) {
+-		if (ddr_pct > 85)
+-			ddr_pct = 85;
+-		WRITE_ONCE(chaos_soc_ctrl.ddr_boost_pct, ddr_pct);
+-		WRITE_ONCE(chaos_soc_ctrl.ddr_boost_until_ns, now + 45000000ULL);
+-		if (READ_ONCE(chaos_dcvs_kick_fn)) {
+-			atomic_set(&chaos_dcvs_pending_pct, (int)ddr_pct);
+-			irq_work_queue(&chaos_dcvs_irq_work);
++		if (ddr_pct & CHAOS_DCVS_PACK_FLAG) {
++			u32 prev = READ_ONCE(chaos_soc_ctrl.dcvs_last_packed);
++			u64 until = READ_ONCE(chaos_soc_ctrl.dcvs_gate_until_ns);
++
++			WRITE_ONCE(chaos_soc_ctrl.ddr_boost_pct, ddr_pct & 0xffU);
++			WRITE_ONCE(chaos_soc_ctrl.ddr_boost_until_ns, now + 250000000ULL);
++			if (ddr_pct == prev && now + 100000000ULL < until) {
++				WRITE_ONCE(chaos_soc_ctrl.dcvs_gate_until_ns, now + 250000000ULL);
++			} else {
++				WRITE_ONCE(chaos_soc_ctrl.dcvs_last_packed, ddr_pct);
++				WRITE_ONCE(chaos_soc_ctrl.dcvs_gate_until_ns, now + 250000000ULL);
++				if (READ_ONCE(chaos_dcvs_fp_kick_fn) ||
++				    READ_ONCE(chaos_dcvs_kick_fn)) {
++					atomic_set(&chaos_dcvs_pending_pct, (int)ddr_pct);
++					irq_work_queue(&chaos_dcvs_irq_work);
++				}
++			}
++		} else {
++			if (ddr_pct > 85)
++				ddr_pct = 85;
++			WRITE_ONCE(chaos_soc_ctrl.ddr_boost_pct, ddr_pct);
++			WRITE_ONCE(chaos_soc_ctrl.ddr_boost_until_ns, now + 45000000ULL);
++			if (READ_ONCE(chaos_dcvs_kick_fn)) {
++				atomic_set(&chaos_dcvs_pending_pct, (int)ddr_pct);
++				irq_work_queue(&chaos_dcvs_irq_work);
++			}
+ 		}
+ 	}
+ 	if ((flags & CHAOS_SOC_EN_FRAME_GATE) && (en & CHAOS_SOC_EN_FRAME_GATE)) {

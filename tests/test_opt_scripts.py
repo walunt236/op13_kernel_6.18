@@ -157,7 +157,66 @@ class TestSocFix(unittest.TestCase):
                 "#include <soc/qcom/dcvs.h>\n"
                 "static struct qcom_dcvs_data\t*dcvs_data;\n"
                 + v1 +
+                "\t\tlist_for_each_entry(voter, &path->voter_list, node) {\n"
+                "\t\t\tif (!strcmp(voter->name, name)) {\n"
+                "\t\t\t\tfound = true;\n"
+                "\t\t\t\tvoter->freq.ib = votes[i].ib;\n"
+                "\t\t\t\tvoter->freq.ab = votes[i].ab;\n"
+                "\t\t\t}\n"
+                "\t\t\tnew_freq.ib = max(voter->freq.ib, new_freq.ib);\n"
+                "\t\t\tnew_freq.ab += voter->freq.ab;\n"
+                "\t\t}\n"
+                "static int qcom_dcvs_fp_update(const char *name, struct dcvs_freq *votes,\n"
+                "\t\t\t\t\t\tu32 update_mask)\n"
+                "{\n"
+                "\tint i, ret = 0;\n"
+                "\tu32 commit_mask = 0;\n"
+                "\tstruct dcvs_voter *voter;\n"
+                "\tstruct dcvs_path *path;\n"
+                "\tstruct dcvs_freq new_freqs[NUM_DCVS_HW_TYPES];\n"
+                "\tenum dcvs_hw_type hw_type;\n\n"
+                "\tif (!name || !votes || !update_mask)\n"
+                "\t\treturn -EINVAL;\n\n"
+                "\tfor (i = 0; i < NUM_DCVS_HW_TYPES; i++) {\n"
+                "\t\tif (!(update_mask & BIT(i)))\n"
+                "\t\t\tcontinue;\n"
+                "\t\thw_type = votes[i].hw_type;\n"
+                "\t\tpath = get_dcvs_path(hw_type, DCVS_FAST_PATH);\n"
+                "\t\t/* fast path requires votes be passed in correct order */\n"
+                "\t\tif (!path || i != hw_type)\n"
+                "\t\t\treturn -EINVAL;\n\n"
+                "\t\t/* should match one and only voter in list */\n"
+                "\t\tvoter = list_first_entry(&path->voter_list, struct dcvs_voter,\n"
+                "\t\t\t\t\t\t\t\t\tnode);\n"
+                "\t\tif (!voter || strcmp(voter->name, name))\n"
+                "\t\t\treturn -EINVAL;\n\n"
+                "\t\t/* no aggregation required since only single client allowed */\n"
+                "\t\tnew_freqs[i].ib = get_target_freq(path, votes[i].ib);\n"
+                "\t\tif (new_freqs[i].ib != path->cur_freq.ib)\n"
+                "\t\t\tcommit_mask |= BIT(i);\n"
+                "\t\ttrace_qcom_dcvs_update(name, hw_type, path->type, votes[i].ib,\n"
+                "\t\t\t\t\tnew_freqs[i].ib, 0, 0, 0);\n"
+                "\t}\n\n"
+                "\tif (commit_mask)\n"
+                "\t\tret = path->commit_dcvs_freqs(path, new_freqs, commit_mask);\n\n"
+                "\treturn ret;\n"
+                "}\n"
                 "int init(void) {\n\tdcvs_data->inited = true;\n\treturn 0;\n}\n"
+            ),
+            "drivers/hwtracing/coresight/coresight-funnel.c": (
+                "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+                "\tif (IS_ERR(drvdata->pclk))\n"
+                "\t\treturn -ENODEV;\n"
+            ),
+            "drivers/hwtracing/coresight/coresight-replicator.c": (
+                "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+                "\tif (IS_ERR(drvdata->pclk))\n"
+                "\t\treturn -ENODEV;\n"
+            ),
+            "drivers/regulator/rpmh-regulator.c": (
+                "static struct platform_driver rpmh_regulator_driver = {\n"
+                "\t\t.sync_state\t= regulator_proxy_consumer_sync_state,\n"
+                "};\n"
             ),
             "drivers/soc/qcom/llcc_heuristics.c": (
                 "#include <linux/of.h>\n"
@@ -191,13 +250,16 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 13 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 19 edits applied", r1.stdout)
                 self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
                 self.assertIn("WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);", (root / "drivers/soc/qcom/llcc_heuristics.c").read_text())
                 dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()
-                self.assertIn("chaos-soc dcvs v2", dcvs)
+                self.assertIn("chaos-soc dcvs v3 M18", dcvs)
                 self.assertNotIn("proactive DDR/LLCC boost", dcvs)
-                self.assertIn("WRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);", dcvs)
+                self.assertIn("WRITE_ONCE(chaos_dcvs_fp_kick_fn, chaos_dcvs_fp_apply);", dcvs)
+                self.assertIn("op13 M18: cap bwmon secondary DDR spike", dcvs)
+                self.assertIn("AMBA bus already manages pcdev->pclk", (root / "drivers/hwtracing/coresight/coresight-funnel.c").read_text())
+                self.assertIn("op13_rpmh_regulator_sync_state", (root / "drivers/regulator/rpmh-regulator.c").read_text())
                 self.assertIn("GENPD_FLAG_NO_STAY_ON", (root / "drivers/clk/qcom/gdsc.c").read_text())
                 self.assertIn("of_device_is_available(node)", (root / "drivers/remoteproc/qcom_q6v5_pas.c").read_text())
                 self.assertIn("dev_dbg(chip->dev,", (root / "drivers/input/misc/qcom-hv-haptics.c").read_text())
@@ -357,6 +419,11 @@ class TestCommonFix(unittest.TestCase):
                 "\t\telse\n\t\t\t*utime += vtime->utime + delta;\n"
                 "\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn ret;\n}\n"
             ),
+            "drivers/nvmem/core.c": (
+                "\t\t\tif (info.bit_offset >= BITS_PER_BYTE * info.bytes ||\n"
+                "\t\t\t    info.nbits < 1 ||\n"
+                "\t\t\t    info.bit_offset + info.nbits > BITS_PER_BYTE * info.bytes) {\n"
+            ),
         })
 
     def test_all_edits_and_idempotency(self):
@@ -364,7 +431,8 @@ class TestCommonFix(unittest.TestCase):
             root = pathlib.Path(td)
             self._fixture(root)
             r1 = run_opt("common_fix.py", root)
-            self.assertIn("common_fix: 23 changes", r1.stdout)
+            self.assertIn("common_fix: 24 changes", r1.stdout)
+            self.assertIn("op13: bits past reg", (root / "drivers/nvmem/core.c").read_text())
             cputime = (root / "kernel/sched/cputime.c").read_text()
             self.assertIn("EXPORT_SYMBOL_GPL(task_cputime);", cputime)
             self.assertIn("EXPORT_SYMBOL_GPL(task_gtime);", cputime)
@@ -456,6 +524,9 @@ class TestVendorFix(unittest.TestCase):
                 "\tpr_info(\"cpufreq bouncing exit\\n\");\n}\n"
             ),
             "vendor/oplus/kernel/cpu/sched/frame_boost/frame_group.c": (
+                "static inline void cpufreq_update_util_wrap(struct rq *rq, unsigned int flags)\n"
+                "{\n\tunsigned long lock_flags;\n\n\traw_spin_lock_irqsave(&freq_protect_lock, lock_flags);\n"
+                "\tcpufreq_update_util(rq, flags);\n\traw_spin_unlock_irqrestore(&freq_protect_lock, lock_flags);\n}\n"
                 "\tint sf_freq_gpu = 0, sf_freq_nongpu = 0, sf_migr_gpu = 0, sf_migr_nongpu = 0;\n\n"
                 "\tif (!__frame_boost_enabled())\n\t\treturn false;\n\n#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_CFBT)\n"
                 "\trcu_read_lock();\n\tif (need_update_prev_freq) {\n\t\trq = cpu_rq(prev_cpu);\n"
@@ -553,7 +624,7 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 44 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 45 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
 
@@ -562,7 +633,7 @@ class TestVendorFix(unittest.TestCase):
             self._fixture(root_skip)
             hfi_before = (root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text()
             r_skip = run_opt("vendor_fix.py", "--skip", "graphics-kernel", root_skip)
-            self.assertIn("vendor_fix: 32 fixes applied", r_skip.stdout)
+            self.assertIn("vendor_fix: 33 fixes applied", r_skip.stdout)
             self.assertEqual((root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text(), hfi_before)
 
         with tempfile.TemporaryDirectory() as empty:

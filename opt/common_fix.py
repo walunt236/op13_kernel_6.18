@@ -214,4 +214,15 @@ edit("kernel/sched/cputime.c",
      "\t\tif (vtime->state == VTIME_SYS)\n\t\t\t*stime += vtime->stime + delta;\n\t\telse\n\t\t\t*utime += vtime->utime + delta;\n\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn ret;\n}\nEXPORT_SYMBOL_GPL(task_cputime);\t/* op13 fork: NO_HZ_FULL msm_sysstats export (opt/common_fix.py) */\n",
      done="EXPORT_SYMBOL_GPL(task_cputime);")
 
+# upstream/dev e554cce: accept nvmem cells whose bits widen past reg (SM8750 sm1510_present@5d)
+# so sdam@7000 & qcom,regulator-ocp-notifier bind and PMIC rails release boot votes for deep sleep
+edit("drivers/nvmem/core.c",
+     "\t\t\tif (info.bit_offset >= BITS_PER_BYTE * info.bytes ||\n"
+     "\t\t\t    info.nbits < 1 ||\n"
+     "\t\t\t    info.bit_offset + info.nbits > BITS_PER_BYTE * info.bytes) {\n",
+     "\t\t\t/* op13: bits past reg widen the cell, as on 6.6 (opt/common_fix.py) */\n"
+     "\t\t\tif (info.bit_offset >= BITS_PER_BYTE * info.bytes ||\n"
+     "\t\t\t    info.nbits < 1) {\n",
+     done="op13: bits past reg")
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))

@@ -54,6 +54,8 @@ extern void scx_bpf_chaos_gpu_ctrl(u32 min_mhz, u32 max_mhz,
 #define CHAOS_SOC_EN_FRAME_GATE	(1U << 3)
 #define CHAOS_SOC_EN_GPU_GOV	(1U << 5)
 #define CHAOS_SOC_EN_LLCC	(1U << 6)
+#define CHAOS_DCVS_PACK_FLAG	(1U << 31)
+#define CHAOS_DCVS_PACK_GATE	(1U << 16)
 #define CHAOS_SOC_HINT_MIN_NS	(8000000ULL)
 
 /* Per-CPU cpufreq & hardware thermal pressure symbols for Stage 3A. */
@@ -2881,7 +2883,12 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 	u32 seq = cctx->disp_seq++;
 
 	if (is_c1_cpu(cpu)) {
-		if ((seq & 7) == 0 && dsq_try_consume(DSQ_FALLBACK_BG, now))
+		const struct chaos_mpc_lut *dlut = get_mpc_lut(now);
+		bool c1_sanc = is_game_active(now) ||
+			       (dlut && (dlut->flags & CHAOS_MPC_F_C1_SANCTUARY));
+
+		/* M18: Dynamic C1 sanctuary skips periodic BG pull while game/T0 pressure active. */
+		if (!c1_sanc && (seq & 7) == 0 && dsq_try_consume(DSQ_FALLBACK_BG, now))
 			return;
 		if ((seq & 7) == 4 && dsq_try_consume(DSQ_C1_NORM, now))
 			return;
@@ -2906,12 +2913,12 @@ void BPF_STRUCT_OPS(chaos_dispatch, s32 cpu, struct task_struct *prev)
 
 			if (dhint & (1U << DSQ_C0_NORM)) {
 				s32 c0_norm_nr = scx_bpf_dsq_nr_queued(DSQ_C0_NORM);
-				s32 steal_min = 2;
+				s32 steal_min = c1_sanc ? 4 : 2;
 
 				if (c0_norm_nr > 0) {
-					if (is_game_active(now)) {
-						/* Keep C1 12 MiB L2 clean for game threads. */
-						steal_min = 2;
+					if (c1_sanc) {
+						/* Keep C1 12 MiB L2 & tickless Prime pure for game/T0 threads. */
+						steal_min = 4;
 					} else if (c->profile_id == PROFILE_AUTO) {
 						if (c->use_vendor_hints) {
 							u64 fhint1 = read_vendor_frame_hint(cpu, cctx, 1,
@@ -3002,7 +3009,7 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 
 	{
 		const struct chaos_mpc_lut *lut = get_mpc_lut(now);
-		u32 mpc_ddr = 0U, mpc_llcc = 0U;
+		u32 mpc_ddr = 0U, mpc_llcc = 0U, bus_flags = 0U;
 		bool vsync_urgent = c->vsync_synergy &&
 				    (tctx->tier == TIER_INTERACTIVE || tctx->vendor_heavy) &&
 				    vsync_deadline_urgent(now);
@@ -3013,6 +3020,7 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 
 			mpc_ddr = d <= 90U ? d : 0U;
 			mpc_llcc = l <= 2U ? l : 0U;
+			bus_flags = lut->flags;
 			if (emit_gpu_ctrl && bpf_ksym_exists(scx_bpf_chaos_gpu_ctrl)) {
 				cctx->last_soc_ts = now;
 				scx_bpf_chaos_gpu_ctrl(lut->gpu_min_mhz, lut->gpu_max_mhz,
@@ -3023,8 +3031,10 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 		}
 		/* Pure zero-branch bit-twiddling (BPF ISA lacks cmov/cset): 1 verifier path! */
 		u32 mc = mclass & 3U;
-		u32 is_t0_tier = ((u32)(tctx->tier & 3U) - 1U) >> 31;
+		u32 tier_u = (u32)(tctx->tier & 3U);
+		u32 is_t0_tier = (tier_u - 1U) >> 31;
 		u32 is_t0 = is_t0_tier & (u32)(tctx->t0_direct & 1U);
+		u32 not_bg = (((tier_u ^ TIER_BACKGROUND) + 3U) >> 2);
 		u32 v_hot = (u32)(tctx->vendor_hot & 1U);
 		u32 v_hvy = (u32)(tctx->vendor_heavy & 1U);
 		u32 uw = tctx->util_ewma & 0xfffU;
@@ -3036,8 +3046,9 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 		u32 l2b = (u32)(tctx->l2_bully & 1U) & is_t0_tier;
 		u32 d_50 = (49U - mpc_ddr) >> 31;
 		u32 l_nz = (0U - mpc_llcc) >> 31;
+		u32 bus_gate = (bus_flags >> 6) & 1U;
 		u32 need_kgsl = gb | vu | (v_hvy & u_520);
-		u32 need_dcvs = mw | vu | d_50;
+		u32 need_dcvs = bus_gate | mw | vu | d_50;
 		u32 need_fgate = vu | (is_t0 & (v_hot | v_hvy | gb));
 		u32 need_llcc = mw | l_nz | l2b;
 		u32 flags = (-(is_t0) & CHAOS_SOC_EN_ADIOS) |
@@ -3053,14 +3064,36 @@ static __always_inline void maybe_emit_soc_hint(const struct task_struct *p,
 			u32 llcc_lvl = mpc_llcc | (l_nz ^ 1U);
 			u32 gpu_boost = (-(need_kgsl) & kgsl_lvl) |
 					(-((need_kgsl ^ 1U) & need_llcc) & llcc_lvl);
-			u32 ddr_base = 60U + (-(u_760 | vu) & 20U);
+			/* M18: when MPC publishes 4-rail bus gate, send packed discrete OPP + ceiling word
+			 * (ext.c suppresses redundant irq_work when unchanged, keeping C1 IPI5 quiet). */
+			u32 ddr_idx = (bus_flags >> 8) & 0xfU;
+			u32 llcc_idx = (bus_flags >> 12) & 0xfU;
+			u32 ddr_ceil = (bus_flags >> 16) & 0xfU;
+			u32 llcc_ceil = (bus_flags >> 20) & 0xfU;
+			u32 react_bump = not_bg & (mw | vu);
+			u32 di_eff = (-(not_bg) & ddr_idx) + react_bump;
+			u32 li_eff = (-(not_bg) & llcc_idx) + react_bump;
+			u32 di_hi = (7U - di_eff) >> 31;
+			u32 li_hi = (5U - li_eff) >> 31;
+			di_eff = (-(di_hi) & 8U) | (-(di_hi ^ 1U) & di_eff);
+			li_eff = (-(li_hi) & 6U) | (-(li_hi ^ 1U) & li_eff);
+			/* Ensure ceiling never sits below fast-path reactive boost target. */
+			u32 ceil_lt = ((ddr_ceil - 1U) >> 31) ^ 1U;
+			u32 need_lift = ceil_lt & ((ddr_ceil - (di_eff + 1U)) >> 31);
+			u32 dc_eff = (-(need_lift) & (di_eff + 1U)) | (-(need_lift ^ 1U) & ddr_ceil);
+			u32 packed_bus = CHAOS_DCVS_PACK_FLAG | CHAOS_DCVS_PACK_GATE |
+					 (di_eff & 0xfU) | ((li_eff & 0xfU) << 4) |
+					 ((dc_eff & 0xfU) << 8) | ((llcc_ceil & 0xfU) << 12);
+
+			u32 ddr_base = 35U + (-(u_760 | vu) & 15U);
 			u32 m_gt_b = (ddr_base - mpc_ddr) >> 31;
 			u32 ddr_max = (-(m_gt_b) & mpc_ddr) | (-(m_gt_b ^ 1U) & ddr_base);
-			u32 ddr_pct = -(need_dcvs) & ddr_max;
+			u32 ddr_legacy = -(need_dcvs) & ddr_max;
+			u32 ddr_arg = (-(bus_gate) & packed_bus) | (-(bus_gate ^ 1U) & ddr_legacy);
 			u32 t0_tgid = -(is_t0) & (u32)p->tgid;
 
 			cctx->last_soc_ts = now;
-			scx_bpf_chaos_soc_hint(flags, gpu_boost, ddr_pct, t0_tgid);
+			scx_bpf_chaos_soc_hint(flags, gpu_boost, ddr_arg, t0_tgid);
 		}
 	}
 }

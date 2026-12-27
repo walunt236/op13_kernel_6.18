@@ -1,11 +1,15 @@
 //! 3-step receding-horizon constrained MPC optimizer + coupled-rail C0<->C1 LUT synthesizer.
 
 use crate::abi::{
-    ChaosMpcLut, CHAOS_MCLASS_BALANCED, CHAOS_MCLASS_COMPUTE, CHAOS_MCLASS_GPU,
-    CHAOS_MCLASS_MEMWALL, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_FRAME_LIVE, CHAOS_MPC_F_LAT_BOOST,
-    CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD,
+    pack_bus_policy_flags, ChaosMpcLut, CHAOS_MCLASS_BALANCED, CHAOS_MCLASS_COMPUTE,
+    CHAOS_MCLASS_GPU, CHAOS_MCLASS_MEMWALL, CHAOS_MPC_F_ACTIVE, CHAOS_MPC_F_C1_SANCTUARY,
+    CHAOS_MPC_F_FRAME_LIVE, CHAOS_MPC_F_LAT_BOOST, CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE,
+    CHAOS_MPC_F_THERM_GUARD,
 };
-use crate::energy::{freq_elasticity, EnergyModel, RLS_STATE_PATH};
+use crate::energy::{
+    bus_rail_power_mw, freq_elasticity, EnergyModel, RLS_STATE_PATH, SM8750_DDR_OPPS_MHZ,
+    SM8750_LLCC_OPPS_MHZ,
+};
 use crate::frame::{Bottleneck, FrameClosedLoop, FrameInput};
 use crate::sensors::TickTelemetry;
 
@@ -84,6 +88,8 @@ pub struct MpcController {
     gpu_pace_streak: u8,
     // M12 Frame-Time Closed-Loop Full-SoC Pareto controller.
     pub frame: FrameClosedLoop,
+    // M18 kernel capability: true only when /proc/chaos_soc exposes dcvs_fp= (safe on M17 kernels).
+    pub has_dcvs_fp: bool,
 }
 
 impl MpcController {
@@ -117,6 +123,7 @@ impl MpcController {
             gpu_work_ewma_mhz: 0.0,
             gpu_pace_streak: 0,
             frame: FrameClosedLoop::new(),
+            has_dcvs_fp: true,
         }
     }
 
@@ -577,12 +584,24 @@ impl MpcController {
             0
         };
 
+        // M18: 4-rail Lagrangian DDR + LLCC solver (explicit discrete OPPs + memlat/bwmon cliff ceiling)
+        // and dynamic Prime C1 sanctuary flag (active under heavy game / frame jank pressure).
+        let (ddr_idx, llcc_idx, ddr_ceil_p1, llcc_ceil_p1) = self.solve_bus_rails(tel, regime, &fctl);
+        let c1_sanctuary = (regime == REGIME_GAME && (tel.gpu_busy_pct >= 45 || fctl.active))
+            || (fctl.actuate && fctl.jank_severity >= 0.25);
+
         // Smooth slew-rate damping (w_S control effort regularizer) against previous LUT to eliminate oscillation.
         let lease_ns = if tel.screen_on { MPC_LEASE_NS } else { 2_000_000_000 };
         let mut lut = ChaosMpcLut {
             lease_expire_ns: tel.now_ns.saturating_add(lease_ns),
             seq: self.solve_seq,
             flags: CHAOS_MPC_F_ACTIVE
+                | if self.has_dcvs_fp {
+                    pack_bus_policy_flags(ddr_idx, llcc_idx, ddr_ceil_p1, llcc_ceil_p1)
+                } else {
+                    0
+                }
+                | if c1_sanctuary { CHAOS_MPC_F_C1_SANCTUARY } else { 0 }
                 | if self.dual_therm >= 0.35 { CHAOS_MPC_F_THERM_GUARD } else { 0 }
                 | if self.dual_lat >= 0.35 { CHAOS_MPC_F_LAT_BOOST } else { 0 }
                 | if self.em.rls_updates >= 10 { CHAOS_MPC_F_RLS_LIVE } else { 0 }
@@ -775,6 +794,108 @@ impl MpcController {
         };
 
         (headroom, c0_cap, c1_cap)
+    }
+
+    /// M18 4-rail Lagrangian solver for discrete SM8750 DDR (0..9) + LLCC (0..6) OPPs and
+    /// memlat/bwmon ceilings (`ceil_p1`: 0=uncapped, 1..N = max OPP index + 1).
+    /// Exploits live-calibrated SM8750 physics: LLCC 350..1211 MHz is cheap while DDR crosses
+    /// a +700..1100 mW 2S voltage cliff above 3686 MHz (idx 7).
+    fn solve_bus_rails(
+        &self,
+        tel: &TickTelemetry,
+        regime: u16,
+        fctl: &crate::frame::FrameControlOut,
+    ) -> (u8, u8, u8, u8) {
+        let busy = (tel.c0_busy_cores + tel.c1_busy_cores).clamp(0.0, 8.0);
+        let mem_bn = fctl.actuate && fctl.bottleneck == Bottleneck::Mem;
+        let mem_drive = (tel.mem_stall_frac * 2.2
+            + (tel.avg_l2_mpki as f64 / 32.0).min(0.8)
+            + if mem_bn { 0.45 + 0.35 * fctl.jank_severity } else { 0.0 }
+            + if regime == REGIME_MEMWALL { 0.35 } else { 0.0 })
+            .clamp(0.0, 1.8);
+        let traffic = (0.12 * busy + 0.35 * tel.mem_stall_frac + (tel.gpu_busy_pct as f64 / 200.0))
+            .clamp(0.05, 1.0);
+
+        // Shadow price of bus power (mW -> utility units): rises under thermal pressure & clean Pareto trim.
+        let pareto_pen = if fctl.actuate && !mem_bn { 0.45 * fctl.pareto_trim } else { 0.0 };
+        let lambda_mw = (0.0014 + 0.0016 * self.dual_therm + 0.0009 * pareto_pen
+            - 0.0007 * self.dual_lat.min(1.0))
+            .clamp(0.00045, 0.0045);
+
+        // Determine regime ceiling first so memlat/bwmon cannot jump the 4224/4761 MHz cliff needlessly.
+        let ddr_ceil_idx: usize = if !tel.screen_on {
+            2 // 1555 MHz screen-off ceiling
+        } else if regime == REGIME_IDLE {
+            3 // 1708 MHz idle ceiling
+        } else if regime == REGIME_THERMAL {
+            5 // 2736 MHz thermal guard ceiling
+        } else if regime == REGIME_MEMWALL || mem_bn {
+            if tel.mem_stall_frac >= 0.34 || self.dual_lat >= 0.45 || (mem_bn && fctl.jank_severity >= 0.35) {
+                9 // 4761 MHz unlocked for genuine heavy memwall / mem-jank
+            } else {
+                7 // 3686 MHz cliff edge
+            }
+        } else if regime == REGIME_GAME {
+            if fctl.actuate && fctl.pareto_trim >= 0.30 && tel.mem_stall_frac < 0.14 {
+                6 // 3187 MHz clean GPU-paced Pareto cap
+            } else {
+                7 // 3686 MHz (blocks wasteful 4224/4761 MHz +700..1100 mW cliff)
+            }
+        } else if regime == REGIME_COMPUTE || busy >= 3.0 {
+            6 // 3187 MHz multi-core burst ceiling
+        } else {
+            // UI / MIXED: eliminates the 3187/3686 MHz light-scroll DDR spikes caught in live trace!
+            if self.dual_lat >= 0.35 || tel.mem_stall_frac >= 0.16 {
+                5 // 2736 MHz
+            } else {
+                4 // 2092 MHz
+            }
+        };
+
+        let llcc_ceil_idx: usize = if !tel.screen_on {
+            2 // 600 MHz
+        } else if regime == REGIME_IDLE {
+            3 // 806 MHz
+        } else if regime == REGIME_MEMWALL || regime == REGIME_GAME || mem_bn {
+            6 // 1211 MHz (cheap latency shield)
+        } else if regime == REGIME_THERMAL {
+            4 // 933 MHz
+        } else {
+            4 // 933 MHz for UI/MIXED/COMPUTE
+        };
+
+        // Solve discrete Lagrangian floor target (only raise floor when demand justifies mW cost;
+        // light UI/idle keeps floor at idx 0 so memlat_fp scales smoothly within [547, ddr_ceil]).
+        let mut best_ddr = 0usize;
+        let mut best_llcc = 0usize;
+        if regime == REGIME_MEMWALL || regime == REGIME_GAME || mem_bn || tel.mem_stall_frac >= 0.18 {
+            let mut best_obj = f64::NEG_INFINITY;
+            let u_scale = (0.55 + 0.95 * mem_drive + 0.45 * self.dual_lat).min(2.6);
+            let llcc_w = 0.52 + 0.28 * (tel.gpu_busy_pct as f64 / 100.0).clamp(0.0, 1.0);
+            for di in 0..=ddr_ceil_idx {
+                let f_ddr = SM8750_DDR_OPPS_MHZ[di] as f64 / 4761.0;
+                // Diminishing throughput return vs DDR frequency (sqrt-like latency curve).
+                let u_ddr = f_ddr.powf(0.55) * (0.70 + 0.30 * if regime == REGIME_GAME { 1.0 } else { 0.0 });
+                for li in 0..=llcc_ceil_idx {
+                    let f_llcc = SM8750_LLCC_OPPS_MHZ[li] as f64 / 1211.0;
+                    let u_llcc = llcc_w * f_llcc.powf(0.60);
+                    let p_mw = bus_rail_power_mw(di, li, traffic);
+                    let obj = u_scale * (u_ddr + u_llcc) - lambda_mw * p_mw;
+                    if obj > best_obj {
+                        best_obj = obj;
+                        best_ddr = di;
+                        best_llcc = li;
+                    }
+                }
+            }
+        }
+
+        (
+            best_ddr as u8,
+            best_llcc as u8,
+            (ddr_ceil_idx + 1) as u8,
+            (llcc_ceil_idx + 1) as u8,
+        )
     }
 }
 
@@ -1350,5 +1471,51 @@ mod tests {
         assert_eq!(snap_gpu_bin2_cliff(855.0), 832);
         assert_eq!(snap_gpu_bin2_cliff(990.0), 967);
         assert_eq!(snap_gpu_bin2_cliff(734.0), 734);
+    }
+
+    #[test]
+    fn test_m18_4rail_bus_cliff_and_c1_sanctuary() {
+        use crate::abi::{decode_bus_policy_flags, CHAOS_MPC_F_BUS_GATE, CHAOS_MPC_F_C1_SANCTUARY};
+        let mut ctrl = MpcController::new(EnergyModel::load_or_default());
+
+        // 1) Light UI scroll: must cap DDR cleanly <= 2092 MHz (ceil_p1 <= 5) and keep floor at 0.
+        let mut ui = base_tel();
+        ui.c0_busy_cores = 1.0;
+        ui.c1_busy_cores = 0.05;
+        ui.mem_stall_frac = 0.03;
+        ui.gpu_busy_pct = 15;
+        let ui_lut = ctrl.step(&ui);
+        assert_ne!(ui_lut.flags & CHAOS_MPC_F_BUS_GATE, 0);
+        let (d_ui, l_ui, dc_ui, _lc_ui) = decode_bus_policy_flags(ui_lut.flags);
+        assert_eq!(d_ui, 0, "UI should not force DDR floor");
+        assert_eq!(l_ui, 0, "UI should not force LLCC floor");
+        assert!(dc_ui >= 1 && dc_ui <= 5, "UI DDR ceiling must block 3187/3686 spikes: ceil_p1={dc_ui}");
+        assert_eq!(ui_lut.flags & CHAOS_MPC_F_C1_SANCTUARY, 0, "UI must keep C1 open for bursts");
+
+        // 2) Heavy game without memwall: must stay below 4224 MHz cliff (ceil_p1 <= 8) and activate C1 sanctuary.
+        let mut game = base_tel();
+        game.c0_busy_cores = 2.8;
+        game.c1_busy_cores = 1.1;
+        game.gpu_busy_pct = 72;
+        game.gpu_freq_mhz = 832;
+        game.mem_stall_frac = 0.12;
+        let g_lut = ctrl.step(&game);
+        let (_dg, lg, dcg, lcg) = decode_bus_policy_flags(g_lut.flags);
+        assert!(dcg >= 1 && dcg <= 8, "Game without memwall must avoid +700mW 4224MHz cliff: ceil_p1={dcg}");
+        assert!(lg >= 2 && lcg == 7, "Game should leverage cheap LLCC shield: llcc={lg} ceil_p1={lcg}");
+        assert_ne!(g_lut.flags & CHAOS_MPC_F_C1_SANCTUARY, 0, "Heavy game must activate dynamic C1 sanctuary");
+
+        // 3) Severe memwall: must unlock high DDR/LLCC while C0 stays capped below its cliff.
+        let mut mw = base_tel();
+        mw.c0_busy_cores = 3.2;
+        mw.c1_busy_cores = 0.5;
+        mw.ipc = 0.72;
+        mw.mem_stall_frac = 0.42;
+        mw.avg_l2_mpki = 38;
+        let mw_lut = ctrl.step(&mw);
+        let (dm, lm, dcm, _lcm) = decode_bus_policy_flags(mw_lut.flags);
+        assert!(dm >= 4, "Severe memwall must boost DDR target: idx={dm}");
+        assert!(lm >= 4, "Severe memwall must boost LLCC target: idx={lm}");
+        assert_eq!(dcm, 10, "Severe memwall must unlock full 4761 MHz ceiling");
     }
 }

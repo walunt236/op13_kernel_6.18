@@ -249,7 +249,7 @@ _OP13_FIX_CHECKS = "\n".join(
         (_VO + "cpu/sched/sched_assist/sa_fair.c",
          tuple(f"chaos-gate: sa_fair {k}" for k in ("replace_next", "check_preempt", "can_migrate"))),
         (_VO + "cpu/sched/sched_assist/sched_assist.c", ("chaos-sensor: sched_assist task hint", "chaos-sensor: sched_assist register")),
-        (_VO + "cpu/sched/frame_boost/frame_group.c", ("chaos-sensor: frame_group hint", "chaos-sensor: frame_group register")),
+        (_VO + "cpu/sched/frame_boost/frame_group.c", ("chaos-sensor: frame_group hint", "chaos-sensor: frame_group register", "op13 M18: guard unlocked/remote rq")),
         (_VO + "synchronize/sched_assist_locking.c", ("chaos-gate: sched_assist_locking header", "chaos-gate: sched_assist_locking time")),
         (_VO + "synchronize/futex.c", ("op13 M17: CONFIG_SCHEDSTATS=n", "op13 M17: skip sched_statistics sleep_start")),
         (_VQ + "wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h", ("wdev->wiphy fallback",)),
@@ -329,7 +329,7 @@ CONFIG_CMDLINE_FREEZE = r'''
 _OP13_RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
 _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
-_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on nohz_full=6-7"
+_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7"
 if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
 _OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
@@ -553,17 +553,23 @@ def patch_build_vendor():
 
 def patch_build_bootimg():
     rel, s = "scripts/build_bootimg.sh", read("scripts/build_bootimg.sh")
-    if "nohz_full=6-7" not in s:
+    if "isolcpus=managed_irq,6-7" not in s:
         a = 'BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"\n'
+        a_no_bl = 'BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"\n'
         old_fw = 'BASE="$BASE fw_devlink=on"\n'
-        new_fw = 'BASE="$BASE fw_devlink=on nohz_full=6-7"\n'
-        if old_fw in s:
+        old_m17 = 'BASE="$BASE fw_devlink=on nohz_full=6-7"\n'
+        new_fw = 'BASE="$BASE fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7"\n'
+        if a in s:
+            s = s.replace(a, a_no_bl, 1)
+        if old_m17 in s:
+            s = s.replace(old_m17, new_fw, 1)
+        elif old_fw in s:
             s = s.replace(old_fw, new_fw, 1)
-        elif s.count(a) == 1:
-            s = s.replace(a, a + new_fw, 1)
+        elif s.count(a_no_bl) == 1:
+            s = s.replace(a_no_bl, a_no_bl + new_fw, 1)
         else:
             raise SystemExit("[opt] build_bootimg.sh: BASE cmdline anchor count != 1")
-        print("[opt] build_bootimg.sh: 注入 fw_devlink=on + nohz_full=6-7（待机功耗 + M17 Prime 无滴答）")
+        print("[opt] build_bootimg.sh: 去除 geni_serial 黑名单 + 注入 fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7")
     drop = mods_drop()
     if "OP13_MODS_DROP" not in s and drop:
         a = 'for d in $DROP; do rm -f "$K/$d.ko"; done\n'

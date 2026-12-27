@@ -25,14 +25,64 @@ def edit_file(rel, old, new, done):
 
 MARK = "/* op13 fork: chaos-soc dcvs proactive DDR/LLCC boost (opt/soc_fix.py) */"
 MARK_V2 = "/* op13 fork: chaos-soc dcvs v2 (opt/soc_fix.py) */"
+MARK_V3 = "/* op13 fork: chaos-soc dcvs v3 M18 fast-path + gate (opt/soc_fix.py) */"
 DCVS_BODY = f"""
-{MARK_V2}
+{MARK_V3}
 static const char *const chaos_dcvs_voter = "chaos_soc";
 static bool chaos_dcvs_reg;
 static u32 chaos_ddr_min, chaos_ddr_max;
 static u32 chaos_llcc_min, chaos_llcc_max;
 static u64 chaos_dcvs_last_ns;
 static DEFINE_MUTEX(chaos_dcvs_lock);
+static DEFINE_RAW_SPINLOCK(chaos_fp_lock);
+static u32 chaos_fp_target[NUM_DCVS_HW_TYPES];
+static u32 chaos_memlat_last[NUM_DCVS_HW_TYPES];
+static bool chaos_fp_gate_en;
+static bool chaos_fp_slow_cleared;
+
+static inline bool chaos_dcvs_gate_active(void)
+{{
+\treturn READ_ONCE(chaos_fp_gate_en) &&
+\t       ktime_get_ns() < READ_ONCE(chaos_soc_ctrl.dcvs_gate_until_ns);
+}}
+
+static u32 chaos_dcvs_opp_khz(enum dcvs_hw_type hw_type, u32 idx)
+{{
+\tstruct dcvs_hw *hw;
+
+\tif (!dcvs_data || hw_type >= NUM_DCVS_HW_TYPES)
+\t\treturn 0;
+\thw = dcvs_data->hw_devs[hw_type];
+\tif (!hw || !hw->freq_table || !hw->table_len)
+\t\treturn 0;
+\tif (idx >= hw->table_len)
+\t\tidx = hw->table_len - 1;
+\treturn hw->freq_table[idx];
+}}
+
+static inline u32 chaos_dcvs_fp_filter(enum dcvs_hw_type hw_type, u32 memlat_ib)
+{{
+\tu32 eff = memlat_ib;
+
+\tif (hw_type < NUM_DCVS_HW_TYPES)
+\t\tchaos_memlat_last[hw_type] = memlat_ib;
+\tif (!chaos_dcvs_gate_active())
+\t\treturn eff;
+\tif (hw_type == DCVS_DDR || hw_type == DCVS_LLCC) {{
+\t\tu32 ceil = (hw_type == DCVS_DDR)
+\t\t\t? READ_ONCE(chaos_soc_ctrl.dcvs_ddr_ceil_khz)
+\t\t\t: READ_ONCE(chaos_soc_ctrl.dcvs_llcc_ceil_khz);
+\t\tu32 floor = chaos_fp_target[hw_type];
+
+\t\tif (ceil && eff > ceil) {{
+\t\t\teff = ceil;
+\t\t\tatomic64_inc(&chaos_soc_ctrl.memlat_gated);
+\t\t}}
+\t\tif (floor > eff)
+\t\t\teff = floor;
+\t}}
+\treturn eff;
+}}
 
 static void chaos_dcvs_decay_fn(struct work_struct *work)
 {{
@@ -49,6 +99,82 @@ static void chaos_dcvs_decay_fn(struct work_struct *work)
 }}
 static DECLARE_DELAYED_WORK(chaos_dcvs_decay_work, chaos_dcvs_decay_fn);
 
+static u32 get_target_freq(struct dcvs_path *path, u32 freq);
+static struct dcvs_path *get_dcvs_path(enum dcvs_hw_type hw_type,
+\t\t\t\t       enum dcvs_path_type path_type);
+
+static void chaos_dcvs_fp_apply(u32 packed)
+{{
+\tstruct dcvs_path *p_ddr, *p_llcc, *commit_p = NULL;
+\tstruct dcvs_freq new_freqs[NUM_DCVS_HW_TYPES] = {{}};
+\tu32 ddr_idx, llcc_idx, ddr_ceil_idx, llcc_ceil_idx;
+\tu32 ddr_tgt, llcc_tgt, ddr_ceil, llcc_ceil;
+\tu32 eff_ddr, eff_llcc, commit_mask = 0;
+\tunsigned long flags;
+\tbool gate_en;
+
+\tif (!dcvs_data || !dcvs_data->inited || !(packed & CHAOS_DCVS_PACK_FLAG))
+\t\treturn;
+
+\tddr_idx = packed & 0xfU;
+\tllcc_idx = (packed >> 4) & 0xfU;
+\tddr_ceil_idx = (packed >> 8) & 0xfU;
+\tllcc_ceil_idx = (packed >> 12) & 0xfU;
+\tgate_en = !!(packed & CHAOS_DCVS_PACK_GATE);
+
+\tddr_tgt = chaos_dcvs_opp_khz(DCVS_DDR, ddr_idx);
+\tllcc_tgt = chaos_dcvs_opp_khz(DCVS_LLCC, llcc_idx);
+\tddr_ceil = ddr_ceil_idx ? chaos_dcvs_opp_khz(DCVS_DDR, ddr_ceil_idx - 1U) : 0U;
+\tllcc_ceil = llcc_ceil_idx ? chaos_dcvs_opp_khz(DCVS_LLCC, llcc_ceil_idx - 1U) : 0U;
+
+\traw_spin_lock_irqsave(&chaos_fp_lock, flags);
+\tchaos_fp_target[DCVS_DDR] = ddr_tgt;
+\tchaos_fp_target[DCVS_LLCC] = llcc_tgt;
+\tWRITE_ONCE(chaos_soc_ctrl.dcvs_ddr_ceil_khz, ddr_ceil);
+\tWRITE_ONCE(chaos_soc_ctrl.dcvs_llcc_ceil_khz, llcc_ceil);
+\tWRITE_ONCE(chaos_fp_gate_en, gate_en);
+
+\tp_ddr = get_dcvs_path(DCVS_DDR, DCVS_FAST_PATH);
+\tp_llcc = get_dcvs_path(DCVS_LLCC, DCVS_FAST_PATH);
+\tif (p_ddr && p_ddr->commit_dcvs_freqs) {{
+\t\teff_ddr = chaos_memlat_last[DCVS_DDR];
+\t\tif (gate_en && ddr_ceil && eff_ddr > ddr_ceil)
+\t\t\teff_ddr = ddr_ceil;
+\t\tif (ddr_tgt > eff_ddr)
+\t\t\teff_ddr = ddr_tgt;
+\t\tnew_freqs[DCVS_DDR].hw_type = DCVS_DDR;
+\t\tnew_freqs[DCVS_DDR].ib = get_target_freq(p_ddr, eff_ddr);
+\t\tif (new_freqs[DCVS_DDR].ib != p_ddr->cur_freq.ib) {{
+\t\t\tcommit_mask |= BIT(DCVS_DDR);
+\t\t\tcommit_p = p_ddr;
+\t\t}}
+\t}}
+\tif (p_llcc && p_llcc->commit_dcvs_freqs) {{
+\t\teff_llcc = chaos_memlat_last[DCVS_LLCC];
+\t\tif (gate_en && llcc_ceil && eff_llcc > llcc_ceil)
+\t\t\teff_llcc = llcc_ceil;
+\t\tif (llcc_tgt > eff_llcc)
+\t\t\teff_llcc = llcc_tgt;
+\t\tnew_freqs[DCVS_LLCC].hw_type = DCVS_LLCC;
+\t\tnew_freqs[DCVS_LLCC].ib = get_target_freq(p_llcc, eff_llcc);
+\t\tif (new_freqs[DCVS_LLCC].ib != p_llcc->cur_freq.ib) {{
+\t\t\tcommit_mask |= BIT(DCVS_LLCC);
+\t\t\tif (!commit_p)
+\t\t\t\tcommit_p = p_llcc;
+\t\t}}
+\t}}
+\tif (commit_mask && commit_p) {{
+\t\tif (commit_p->commit_dcvs_freqs(commit_p, new_freqs, commit_mask) == 0)
+\t\t\tatomic64_inc(&chaos_soc_ctrl.dcvs_fp_kicks);
+\t}}
+\traw_spin_unlock_irqrestore(&chaos_fp_lock, flags);
+
+\tif (READ_ONCE(chaos_dcvs_reg) && !READ_ONCE(chaos_fp_slow_cleared)) {{
+\t\tWRITE_ONCE(chaos_fp_slow_cleared, true);
+\t\tmod_delayed_work(system_wq, &chaos_dcvs_decay_work, 0);
+\t}}
+}}
+
 static void chaos_dcvs_apply_boost(u32 pct)
 {{
 \tstruct dcvs_freq votes[NUM_DCVS_HW_TYPES] = {{}};
@@ -57,6 +183,10 @@ static void chaos_dcvs_apply_boost(u32 pct)
 
 \tif (!dcvs_data || !dcvs_data->inited || !pct)
 \t\treturn;
+\tif (pct & CHAOS_DCVS_PACK_FLAG) {{
+\t\tchaos_dcvs_fp_apply(pct);
+\t\treturn;
+\t}}
 \tmutex_lock(&chaos_dcvs_lock);
 \tif (now - chaos_dcvs_last_ns < 16000000ULL) {{
 \t\tmutex_unlock(&chaos_dcvs_lock);
@@ -69,6 +199,7 @@ static void chaos_dcvs_apply_boost(u32 pct)
 \t\t\tqcom_dcvs_hw_minmax_get(DCVS_LLCC, &chaos_llcc_min, &chaos_llcc_max);
 \t\tchaos_dcvs_reg = true;
 \t}}
+\tWRITE_ONCE(chaos_fp_slow_cleared, false);
 \tif (pct > 85)
 \t\tpct = 85;
 \tif (chaos_ddr_max > chaos_ddr_min) {{
@@ -93,17 +224,19 @@ static void chaos_dcvs_apply_boost(u32 pct)
 }}
 """
 
-# Self-heal legacy v1 DCVS injection if src/soc was not reset
+# Self-heal legacy v1/v2 DCVS injection if src/soc was not reset
 _dcvs_p = os.path.join(S, "drivers/soc/qcom/dcvs/dcvs.c")
 if os.path.exists(_dcvs_p):
     with open(_dcvs_p, encoding="utf-8", errors="surrogateescape", newline="") as _f:
         _ds = _f.read()
-    if MARK in _ds and MARK_V2 not in _ds:
-        _i0 = _ds.index(MARK)
-        _end = "\t\tmod_delayed_work(system_wq, &chaos_dcvs_decay_work, msecs_to_jiffies(45));\n\t}\n\tmutex_unlock(&chaos_dcvs_lock);\n}\n"
-        _ds = _ds[:_i0] + _ds[_ds.index(_end, _i0) + len(_end):]
-        with open(_dcvs_p, "w", encoding="utf-8", errors="surrogateescape", newline="") as _f:
-            _f.write(_ds)
+    for _old_mark in (MARK, MARK_V2):
+        if _old_mark in _ds and MARK_V3 not in _ds:
+            _i0 = _ds.index(_old_mark)
+            _end = "\t\tmod_delayed_work(system_wq, &chaos_dcvs_decay_work, msecs_to_jiffies(45));\n\t}\n\tmutex_unlock(&chaos_dcvs_lock);\n}\n"
+            _ds = _ds[:_i0] + _ds[_ds.index(_end, _i0) + len(_end):]
+            with open(_dcvs_p, "w", encoding="utf-8", errors="surrogateescape", newline="") as _f:
+                _f.write(_ds)
+            break
 
 _PAS_HEAD = '\t\tif (!node) {\n\t\t\tdev_err(adsp->dev, "missing shareable memory-region %d\\n", offset);\n\t\t\treturn -EINVAL;\n\t\t}\n\n'
 _PAS_TAIL = "\t\tret = of_address_to_resource(node, 0, &r);\n"
@@ -177,10 +310,125 @@ for _edit in (
      "#include <soc/qcom/dcvs.h>\n#include <linux/workqueue.h>\n#include <linux/jiffies.h>\n#include <linux/chaos_soc.h>\n",
      "#include <linux/chaos_soc.h>"),
     ("drivers/soc/qcom/dcvs/dcvs.c", "static struct qcom_dcvs_data\t*dcvs_data;\n",
-     "static struct qcom_dcvs_data\t*dcvs_data;\n" + DCVS_BODY, MARK_V2),
+     "static struct qcom_dcvs_data\t*dcvs_data;\n" + DCVS_BODY, MARK_V3),
+    ("drivers/soc/qcom/dcvs/dcvs.c",
+     "\t\tlist_for_each_entry(voter, &path->voter_list, node) {\n"
+     "\t\t\tif (!strcmp(voter->name, name)) {\n"
+     "\t\t\t\tfound = true;\n"
+     "\t\t\t\tvoter->freq.ib = votes[i].ib;\n"
+     "\t\t\t\tvoter->freq.ab = votes[i].ab;\n"
+     "\t\t\t}\n"
+     "\t\t\tnew_freq.ib = max(voter->freq.ib, new_freq.ib);\n"
+     "\t\t\tnew_freq.ab += voter->freq.ab;\n"
+     "\t\t}\n",
+     "\t\tlist_for_each_entry(voter, &path->voter_list, node) {\n"
+     "\t\t\tu32 vib;\n\n"
+     "\t\t\tif (!strcmp(voter->name, name)) {\n"
+     "\t\t\t\tfound = true;\n"
+     "\t\t\t\tvoter->freq.ib = votes[i].ib;\n"
+     "\t\t\t\tvoter->freq.ab = votes[i].ab;\n"
+     "\t\t\t}\n"
+     "\t\t\tvib = voter->freq.ib;\n"
+     "\t\t\t/* op13 M18: cap bwmon secondary DDR spike under chaos 4-rail gate (opt/soc_fix.py) */\n"
+     "\t\t\tif (hw_type == DCVS_DDR && chaos_dcvs_gate_active() &&\n"
+     "\t\t\t    strstr(voter->name, \"bwmon\")) {\n"
+     "\t\t\t\tu32 ceil = READ_ONCE(chaos_soc_ctrl.dcvs_ddr_ceil_khz);\n\n"
+     "\t\t\t\tif (ceil && vib > ceil) {\n"
+     "\t\t\t\t\tvib = ceil;\n"
+     "\t\t\t\t\tatomic64_inc(&chaos_soc_ctrl.bwmon_gated);\n"
+     "\t\t\t\t}\n"
+     "\t\t\t}\n"
+     "\t\t\tnew_freq.ib = max(vib, new_freq.ib);\n"
+     "\t\t\tnew_freq.ab += voter->freq.ab;\n"
+     "\t\t}\n",
+     "op13 M18: cap bwmon secondary DDR spike"),
+    ("drivers/soc/qcom/dcvs/dcvs.c",
+     "static int qcom_dcvs_fp_update(const char *name, struct dcvs_freq *votes,\n"
+     "\t\t\t\t\t\tu32 update_mask)\n"
+     "{\n"
+     "\tint i, ret = 0;\n"
+     "\tu32 commit_mask = 0;\n"
+     "\tstruct dcvs_voter *voter;\n"
+     "\tstruct dcvs_path *path;\n"
+     "\tstruct dcvs_freq new_freqs[NUM_DCVS_HW_TYPES];\n"
+     "\tenum dcvs_hw_type hw_type;\n\n"
+     "\tif (!name || !votes || !update_mask)\n"
+     "\t\treturn -EINVAL;\n\n"
+     "\tfor (i = 0; i < NUM_DCVS_HW_TYPES; i++) {\n"
+     "\t\tif (!(update_mask & BIT(i)))\n"
+     "\t\t\tcontinue;\n"
+     "\t\thw_type = votes[i].hw_type;\n"
+     "\t\tpath = get_dcvs_path(hw_type, DCVS_FAST_PATH);\n"
+     "\t\t/* fast path requires votes be passed in correct order */\n"
+     "\t\tif (!path || i != hw_type)\n"
+     "\t\t\treturn -EINVAL;\n\n"
+     "\t\t/* should match one and only voter in list */\n"
+     "\t\tvoter = list_first_entry(&path->voter_list, struct dcvs_voter,\n"
+     "\t\t\t\t\t\t\t\t\tnode);\n"
+     "\t\tif (!voter || strcmp(voter->name, name))\n"
+     "\t\t\treturn -EINVAL;\n\n"
+     "\t\t/* no aggregation required since only single client allowed */\n"
+     "\t\tnew_freqs[i].ib = get_target_freq(path, votes[i].ib);\n"
+     "\t\tif (new_freqs[i].ib != path->cur_freq.ib)\n"
+     "\t\t\tcommit_mask |= BIT(i);\n"
+     "\t\ttrace_qcom_dcvs_update(name, hw_type, path->type, votes[i].ib,\n"
+     "\t\t\t\t\tnew_freqs[i].ib, 0, 0, 0);\n"
+     "\t}\n\n"
+     "\tif (commit_mask)\n"
+     "\t\tret = path->commit_dcvs_freqs(path, new_freqs, commit_mask);\n\n"
+     "\treturn ret;\n"
+     "}\n",
+     "static int qcom_dcvs_fp_update(const char *name, struct dcvs_freq *votes,\n"
+     "\t\t\t\t\t\tu32 update_mask)\n"
+     "{\n"
+     "\tint i, ret = 0;\n"
+     "\tu32 commit_mask = 0;\n"
+     "\tstruct dcvs_voter *voter;\n"
+     "\tstruct dcvs_path *path = NULL;\n"
+     "\tstruct dcvs_freq new_freqs[NUM_DCVS_HW_TYPES];\n"
+     "\tenum dcvs_hw_type hw_type;\n"
+     "\tunsigned long fp_flags;\n\n"
+     "\tif (!name || !votes || !update_mask)\n"
+     "\t\treturn -EINVAL;\n\n"
+     "\t/* op13 M18: serialize DCVS_FAST_PATH + chaos 4-rail memlat gate (opt/soc_fix.py) */\n"
+     "\traw_spin_lock_irqsave(&chaos_fp_lock, fp_flags);\n"
+     "\tfor (i = 0; i < NUM_DCVS_HW_TYPES; i++) {\n"
+     "\t\tu32 eff_ib;\n\n"
+     "\t\tif (!(update_mask & BIT(i)))\n"
+     "\t\t\tcontinue;\n"
+     "\t\thw_type = votes[i].hw_type;\n"
+     "\t\tpath = get_dcvs_path(hw_type, DCVS_FAST_PATH);\n"
+     "\t\t/* fast path requires votes be passed in correct order */\n"
+     "\t\tif (!path || i != hw_type) {\n"
+     "\t\t\traw_spin_unlock_irqrestore(&chaos_fp_lock, fp_flags);\n"
+     "\t\t\treturn -EINVAL;\n"
+     "\t\t}\n\n"
+     "\t\t/* should match one and only voter in list */\n"
+     "\t\tvoter = list_first_entry(&path->voter_list, struct dcvs_voter,\n"
+     "\t\t\t\t\t\t\t\t\tnode);\n"
+     "\t\tif (!voter || strcmp(voter->name, name)) {\n"
+     "\t\t\traw_spin_unlock_irqrestore(&chaos_fp_lock, fp_flags);\n"
+     "\t\t\treturn -EINVAL;\n"
+     "\t\t}\n\n"
+     "\t\t/* no aggregation required since only single client allowed */\n"
+     "\t\teff_ib = chaos_dcvs_fp_filter(hw_type, votes[i].ib);\n"
+     "\t\tnew_freqs[i].ib = get_target_freq(path, eff_ib);\n"
+     "\t\tif (new_freqs[i].ib != path->cur_freq.ib)\n"
+     "\t\t\tcommit_mask |= BIT(i);\n"
+     "\t\ttrace_qcom_dcvs_update(name, hw_type, path->type, eff_ib,\n"
+     "\t\t\t\t\tnew_freqs[i].ib, 0, 0, 0);\n"
+     "\t}\n\n"
+     "\tif (commit_mask && path)\n"
+     "\t\tret = path->commit_dcvs_freqs(path, new_freqs, commit_mask);\n"
+     "\traw_spin_unlock_irqrestore(&chaos_fp_lock, fp_flags);\n\n"
+     "\treturn ret;\n"
+     "}\n",
+     "op13 M18: serialize DCVS_FAST_PATH"),
     ("drivers/soc/qcom/dcvs/dcvs.c", "\tdcvs_data->inited = true;\n",
-     "\tdcvs_data->inited = true;\n\tWRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);\n",
-     "WRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);"),
+     "\tdcvs_data->inited = true;\n"
+     "\tWRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);\n"
+     "\tWRITE_ONCE(chaos_dcvs_fp_kick_fn, chaos_dcvs_fp_apply);\n",
+     "WRITE_ONCE(chaos_dcvs_fp_kick_fn, chaos_dcvs_fp_apply);"),
     ("drivers/soc/qcom/llcc_heuristics.c", "#include <linux/of.h>\n",
      "#include <linux/of.h>\n#include <linux/mutex.h>\n#include <linux/workqueue.h>\n#include <linux/jiffies.h>\n#include <linux/ktime.h>\n#include <linux/chaos_soc.h>\n",
      "#include <linux/chaos_soc.h>"),
@@ -211,6 +459,46 @@ for _edit in (
     ("drivers/clk/qcom/gdsc.c", _GDSC,
      "\tsc->pd.flags |= GENPD_FLAG_NO_STAY_ON;\t/* op13: 6.18 stay_on fix */\n" + _GDSC,
      "GENPD_FLAG_NO_STAY_ON"),
+    # upstream/dev 219eae2: avoid double qdss clock disable on AMBA CoreSight funnel/replicator
+    ("drivers/hwtracing/coresight/coresight-funnel.c",
+     "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\tif (IS_ERR(drvdata->pclk))\n"
+     "\t\treturn -ENODEV;\n",
+     "\tif (dev_is_platform(dev)) {\t/* op13: AMBA bus already manages pcdev->pclk (qdss) */\n"
+     "\t\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\t\tif (IS_ERR(drvdata->pclk))\n"
+     "\t\t\treturn -ENODEV;\n"
+     "\t}\n",
+     "AMBA bus already manages pcdev->pclk"),
+    ("drivers/hwtracing/coresight/coresight-replicator.c",
+     "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\tif (IS_ERR(drvdata->pclk))\n"
+     "\t\treturn -ENODEV;\n",
+     "\tif (dev_is_platform(dev)) {\t/* op13: AMBA bus already manages pcdev->pclk (qdss) */\n"
+     "\t\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\t\tif (IS_ERR(drvdata->pclk))\n"
+     "\t\t\treturn -ENODEV;\n"
+     "\t}\n",
+     "AMBA bus already manages pcdev->pclk"),
+    # upstream/dev e554cce: release PMIC rail boot votes (except gfx.lvl, mxc.lvl, ldob11)
+    ("drivers/regulator/rpmh-regulator.c",
+     "static struct platform_driver rpmh_regulator_driver = {\n",
+     "/* op13: three rails keep their boot vote (opt/soc_fix.py) */\n"
+     "static void op13_rpmh_regulator_sync_state(struct device *dev)\n"
+     "{\n"
+     "\tstatic const char * const keep[] = { \"gfx.lvl\", \"mxc.lvl\", \"ldob11\" };\n"
+     "\tconst char *name;\n\n"
+     "\tif (!of_property_read_string(dev->of_node, \"qcom,resource-name\", &name) &&\n"
+     "\t    match_string(keep, ARRAY_SIZE(keep), name) >= 0)\n"
+     "\t\treturn;\n\n"
+     "\tregulator_proxy_consumer_sync_state(dev);\n"
+     "}\n\n"
+     "static struct platform_driver rpmh_regulator_driver = {\n",
+     "op13_rpmh_regulator_sync_state"),
+    ("drivers/regulator/rpmh-regulator.c",
+     "\t\t.sync_state\t= regulator_proxy_consumer_sync_state,\n",
+     "\t\t.sync_state\t= op13_rpmh_regulator_sync_state,\n",
+     ".sync_state\t= op13_rpmh_regulator_sync_state"),
     ("drivers/remoteproc/qcom_q6v5_pas.c", _PAS_HEAD + _PAS_TAIL,
      _PAS_HEAD + "\t\tif (!of_device_is_available(node)) {\n\t\t\tof_node_put(node);\n\t\t\tcontinue;\n\t\t}\n\n" + _PAS_TAIL,
      "of_device_is_available(node)"),

@@ -55,6 +55,11 @@
 #define CHAOS_MPC_F_RLS_LIVE	(1U << 3)
 #define CHAOS_MPC_F_FRAME_LIVE	(1U << 4)
 #define CHAOS_MPC_F_PARETO	(1U << 5)
+#define CHAOS_MPC_F_BUS_GATE	(1U << 6)	/* M18: authoritative 4-rail DDR/LLCC fast-path + gate */
+#define CHAOS_MPC_F_C1_SANCTUARY (1U << 7)	/* M18: dynamic Prime C1 sanctuary under game/frame pressure */
+/* M18 packed 4-rail bus policy in lut.flags[8..23]:
+ * [8..11]=ddr_idx(0..9) [12..15]=llcc_idx(0..6) [16..19]=ddr_ceil+1(0=uncapped) [20..23]=llcc_ceil+1
+ */
 
 #define CHAOS_MCLASS_BALANCED	0U
 #define CHAOS_MCLASS_COMPUTE	1U

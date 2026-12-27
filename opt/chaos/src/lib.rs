@@ -28,8 +28,9 @@ use abi::{
     get_profile_preset, kill, nice, open, open_pmu_event, profile_name, reset_and_install_signals,
     setsid, stop_requested, ChaosBinderState, ChaosCfg, ChaosFrameHdr, ChaosGpuState,
     ChaosLockState, ChaosPmuState, ChaosVsyncState, ALL_PIN_FILES, CHAOS_MPC_F_ACTIVE,
-    CHAOS_MPC_F_FRAME_LIVE, CHAOS_MPC_F_LAT_BOOST, CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE,
-    CHAOS_MPC_F_THERM_GUARD, CHAOS_NR_CPUS, CHAOS_PIN_BINDER, CHAOS_PIN_CFG, CHAOS_PIN_DIR,
+    CHAOS_MPC_F_BUS_GATE, CHAOS_MPC_F_C1_SANCTUARY, CHAOS_MPC_F_FRAME_LIVE, CHAOS_MPC_F_LAT_BOOST,
+    CHAOS_MPC_F_PARETO, CHAOS_MPC_F_RLS_LIVE, CHAOS_MPC_F_THERM_GUARD, CHAOS_NR_CPUS,
+    decode_bus_policy_flags, CHAOS_PIN_BINDER, CHAOS_PIN_CFG, CHAOS_PIN_DIR,
     CHAOS_PIN_GPU, CHAOS_PIN_LINK, CHAOS_PIN_LOCK, CHAOS_PIN_PMU, CHAOS_PIN_STATS, CHAOS_PIN_VSYNC,
     O_RDWR, PERF_TYPE_RAW, PRESET_AUTO, PROFILE_CUSTOM, SIGTERM, STAT_DVFS_RATELIMIT,
     STAT_DVFS_SET, STAT_DVFS_SKIP, STAT_LAT_GE8M, STAT_LAT_LT200, STAT_LAT_LT2M, STAT_LAT_LT50,
@@ -390,6 +391,9 @@ fn cmd_guard(args: &[String]) -> i32 {
     let mut fast_cycles = 5u32;
     let mut hub = SensorHub::open();
     let mut mpc_ctl = MpcController::new(EnergyModel::load_or_default());
+    mpc_ctl.has_dcvs_fp = fs::read_to_string("/proc/chaos_soc")
+        .map(|s| s.contains("dcvs_fp="))
+        .unwrap_or(false);
     let mut vrs_ctl = VrsController::new();
     let mut wakeup_gov = WakeupGovernor::new();
     let mut tick_idx = 0u64;
@@ -532,6 +536,29 @@ fn cmd_mpc(args: &[String]) -> i32 {
                 lut.c1_perf_cap, lut.c0_t0_floor, lut.c1_min_perf,
                 lut.dvfs_deadband, lut.pack_util_thresh, lut.soc_ddr_floor_pct,
             );
+            if (lut.flags & CHAOS_MPC_F_BUS_GATE) != 0 {
+                let (di, li, dc, lc) = decode_bus_policy_flags(lut.flags);
+                let ddr_t = energy::SM8750_DDR_OPPS_MHZ.get(di as usize).copied().unwrap_or(547);
+                let llcc_t = energy::SM8750_LLCC_OPPS_MHZ.get(li as usize).copied().unwrap_or(350);
+                let ddr_c = if dc == 0 {
+                    0
+                } else {
+                    energy::SM8750_DDR_OPPS_MHZ.get((dc - 1) as usize).copied().unwrap_or(4761)
+                };
+                let llcc_c = if lc == 0 {
+                    0
+                } else {
+                    energy::SM8750_LLCC_OPPS_MHZ.get((lc - 1) as usize).copied().unwrap_or(1211)
+                };
+                println!(
+                    "bus4r: gate=on ddr={}MHz(ceil={}MHz) llcc={}MHz(ceil={}MHz) c1_sanctuary={}",
+                    ddr_t,
+                    ddr_c,
+                    llcc_t,
+                    llcc_c,
+                    (lut.flags & CHAOS_MPC_F_C1_SANCTUARY) != 0,
+                );
+            }
             let gpu_max_str = if lut.gpu_max_mhz == 0 {
                 "0MHz".to_string()
             } else if (lut.gpu_max_mhz & 1) != 0 {
