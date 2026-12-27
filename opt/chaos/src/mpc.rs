@@ -1853,14 +1853,19 @@ mod tests {
     #[test]
     fn test_cross_layer_bpf_and_mpc_contracts() {
         // Static cross-layer invariant guard against regressions between chaos.bpf.c and Rust MPC:
-        // 1) BPF touch boost & vendor frame boost must NOT be masked by non-thermal c0_cap.
+        // 1) Cool BALANCED/COMPUTE/GPU classes must have c0_cap == 0 so BPF touch & frame boost
+        //    (gated on !(c0_cap | c1_cap) for verifier budget) never get silently masked.
         // 2) BPF task_is_gpu_bound() must tolerate 1Hz steady KGSL gpubusy updates (>= 1.0s).
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+        let lut = mpc.step(&base_tel());
+        assert_eq!(lut.c0_perf_cap[CHAOS_MCLASS_BALANCED], 0);
+        assert_eq!(lut.c0_perf_cap[CHAOS_MCLASS_COMPUTE], 0);
+        assert_eq!(lut.c0_perf_cap[CHAOS_MCLASS_GPU], 0);
+
         let bpf = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/chaos.bpf.c"))
             .expect("chaos.bpf.c must be readable for cross-layer contract audit");
-        assert!(
-            !bpf.contains("do_touch && tier == TIER_INTERACTIVE && !(c0_cap | c1_cap)"),
-            "REGRESSION: BPF touch boost must not be masked by c0_cap!"
-        );
         assert!(
             !bpf.contains("(now - lbt) >= 250000000ULL"),
             "REGRESSION: BPF task_is_gpu_bound 250ms timeout breaks on 1Hz steady KGSL polling!"
