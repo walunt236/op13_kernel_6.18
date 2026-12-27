@@ -469,6 +469,12 @@ class TestVendorFix(unittest.TestCase):
                 "\t\tvlvl_tbl[i] = pwr->pwrlevels[pwr->num_pwrlevels - i].voltage_level;\n"
                 "\t\tcx_vlvl_tbl[i] = pwr->pwrlevels[pwr->num_pwrlevels - i].cx_level;\n"
                 "\t}\n"
+                "\t/* Populate DCVS table with all the votes */\n"
+                "\tfor (i = 1; i < table->gpu_level_num; i++) {\n"
+                "\t\ttable->gx_votes[i].freq = pwr->pwrlevels[pwr->num_pwrlevels - i].gpu_freq / 1000;\n"
+                "\t\ttable->gx_votes[i].vote = gx_votes[i];\n"
+                "\t\ttable->gx_votes[i].dep_vote = dep_votes[i];\n"
+                "\t}\n"
                 "\tret = build_bw_table(adreno_dev);\n"
                 "\tif (ret)\n"
                 "\t\tdev_err(adreno_dev->dev.dev, \"Failed to build bw table\\n\");\n\n"
@@ -479,13 +485,38 @@ class TestVendorFix(unittest.TestCase):
                 "int gen8_hfi_send_gpu_perf_table(struct adreno_device *adreno_dev)\n{\n"
                 "\t/* Already setup, so just send cmd */\n"
                 "\tif (cmd->hdr)\n"
+                "\tresult = gen8_hfi_send_gpu_perf_table(adreno_dev);\n"
+                "\tif (result)\n"
+                "\t\tgoto err;\n"
             ),
             "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched.c": (
+                "\treq.freq = gmu->dcvs_table.gpu_level_num - pwr->default_pwrlevel - 1;\n"
+                "\tif (gpu_pwrlevel < table->gpu_level_num - 1)\n"
+                "\t\treq.freq = table->gpu_level_num - gpu_pwrlevel - 1;\n"
                 "\t/*\n"
                 "\t * When we reset, we want to coldboot incase any scratch corruption\n"
                 "\t * has occurred before we faulted.\n"
                 "\t */\n"
                 "\tgmu_core_mark_for_coldboot(KGSL_DEVICE(adreno_dev));\n"
+            ),
+            "vendor/qcom/opensource/graphics-kernel/adreno_gen8_gmu.c": (
+                "\tint perf_idx = gmu->dcvs_table.gpu_level_num -\n"
+                "\t\t\tpwr->default_pwrlevel - 1;\n"
+                "\tif (gpu_pwrlevel < table->gpu_level_num - 1)\n"
+                "\t\treq.freq = table->gpu_level_num - gpu_pwrlevel - 1;\n"
+            ),
+            "vendor/qcom/opensource/graphics-kernel/kgsl.c": (
+                "#include \"kgsl_pool.h\"\n"
+                "\ttype = _process_command_input(device, param->flags, param->numcmds,\n"
+                "\t\t\tparam->numobjs, param->numsyncs);\n"
+                "\tif (!type)\n"
+                "\t\treturn -EINVAL;\n\n"
+                "\tcontext = kgsl_context_get_owner(dev_priv, param->context_id);\n"
+                "\tif (context == NULL)\n"
+                "\t\treturn -EINVAL;\n\n"
+                "\tif (type & SYNCOBJ_TYPE) {\n"
+                "\tINIT_WORK(&device->work_period_ws, _log_gpu_work_events);\n"
+                "void kgsl_device_platform_remove(struct kgsl_device *device)\n{\n"
             ),
             "vendor/qcom/opensource/graphics-kernel/adreno_sysfs.c": (
                 "static DEVICE_ATTR_RO(gpufault_procs);\n"
@@ -624,9 +655,16 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 45 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 55 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
+            rpmh_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_rpmh.c").read_text()
+            self.assertIn("chaos_uv_rebuild_acd_table", rpmh_txt)
+            self.assertIn("chaos_gpu_pwrlevel_to_gmu_idx", rpmh_txt)
+            self.assertIn("shadow_strict ", rpmh_txt)
+            kgsl_txt = (root / "vendor/qcom/opensource/graphics-kernel/kgsl.c").read_text()
+            self.assertIn("chaos_causal_on_gpu_submit", kgsl_txt)
+            self.assertIn("chaos_kgsl_prewake_fn", kgsl_txt)
 
         with tempfile.TemporaryDirectory() as td_skip:
             root_skip = pathlib.Path(td_skip)

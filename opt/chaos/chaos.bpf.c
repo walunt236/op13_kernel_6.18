@@ -47,6 +47,7 @@ extern void scx_bpf_chaos_soc_hint(u32 flags, u32 gpu_boost,
 extern void scx_bpf_chaos_gpu_ctrl(u32 min_mhz, u32 max_mhz,
 				   u32 headroom_pct, u64 vsync_period_ns,
 				   u64 vsync_last_ns) __ksym __weak;
+extern u64 scx_bpf_chaos_causal_hint(u32 tgid) __ksym __weak;
 
 #define CHAOS_SOC_EN_ADIOS	(1U << 0)
 #define CHAOS_SOC_EN_KGSL	(1U << 1)
@@ -2414,6 +2415,24 @@ s32 BPF_STRUCT_OPS(chaos_select_cpu, struct task_struct *p, s32 prev_cpu, u64 wa
 				if (w_c1 == is_c1_cpu(prev_cpu))
 					stat_inc(st, STAT_L2_HIT);
 				goto done;
+			}
+		}
+	}
+
+	/* M20 (Peak B) Causal-DAG same-L2-cluster pre-alignment for predicted downstream Binder/UI. */
+	if (tier != TIER_BACKGROUND && bpf_ksym_exists(scx_bpf_chaos_causal_hint)) {
+		u64 ch = scx_bpf_chaos_causal_hint((u32)p->tgid);
+
+		if (ch & 1ULL) {
+			bool pref_c1 = ((ch >> 1) & 1ULL) != 0;
+			u32 pref_idle = idle_avail & (pref_c1 ? topo_c1_mask : topo_c0_mask);
+
+			if (pref_idle) {
+				cpu = claim_prev_or_mask(prev_cpu, pref_idle);
+				if (cpu >= 0) {
+					stat_inc(st, STAT_L2_HIT);
+					goto done;
+				}
 			}
 		}
 	}

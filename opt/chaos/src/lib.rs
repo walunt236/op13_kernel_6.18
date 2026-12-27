@@ -2,6 +2,7 @@ mod abi;
 mod bench;
 mod energy;
 mod frame;
+mod gpu_surf;
 mod mpc;
 mod sensors;
 mod sysfs;
@@ -38,6 +39,24 @@ use abi::{
     STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3, TUNE_TABLE,
 };
 use bench::{cmd_bench_abba, set_mpc_paused, CHAOS_MPC_PAUSE_FILE};
+use gpu_surf::{ShadowGpuSurfer, CHAOS_GPU_UV_PATH};
+
+/// RAII temporary kernel wake_lock guard preventing Doze autosleep freezer from
+/// interrupting BPF verifier with -EAGAIN (kernel/bpf/verifier.c:20672).
+struct WakeLockGuard(&'static str);
+
+impl WakeLockGuard {
+    fn acquire(name: &'static str) -> Self {
+        let _ = fs::write("/sys/power/wake_lock", format!("{name}\n"));
+        Self(name)
+    }
+}
+
+impl Drop for WakeLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::write("/sys/power/wake_unlock", format!("{}\n", self.0));
+    }
+}
 use energy::EnergyModel;
 use frame::{
     FramePackedSummary, CHAOS_M12_PAUSE_FILE, M12_S_ACTIVE, M12_S_COMP, M12_S_ENABLED,
@@ -140,7 +159,10 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
 
     let topo = detect_soc_topology();
     let mut err_code = 0i32;
-    let skel = unsafe { chaos_ffi_open_load(&topo, &mut err_code) };
+    let skel = {
+        let _wl = WakeLockGuard::acquire("chaos_bpf_load");
+        unsafe { chaos_ffi_open_load(&topo, &mut err_code) }
+    };
     if skel.is_null() {
         eprintln!("chaos: failed to open/load BPF skeleton: {}", io::Error::from_raw_os_error(err_code));
         restore_walt_bug_original();
@@ -234,7 +256,10 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
 fn cmd_verify() -> i32 {
     let topo = detect_soc_topology();
     let mut err_code = 0i32;
-    let skel = unsafe { chaos_ffi_open_load(&topo, &mut err_code) };
+    let skel = {
+        let _wl = WakeLockGuard::acquire("chaos_bpf_load");
+        unsafe { chaos_ffi_open_load(&topo, &mut err_code) }
+    };
     if skel.is_null() {
         eprintln!("chaos verify: bpf load failed: {}", io::Error::from_raw_os_error(err_code));
         return 1;
@@ -396,6 +421,7 @@ fn cmd_guard(args: &[String]) -> i32 {
         .unwrap_or(false);
     let mut vrs_ctl = VrsController::new();
     let mut wakeup_gov = WakeupGovernor::new();
+    let mut gpu_surfer = ShadowGpuSurfer::new();
     let mut tick_idx = 0u64;
 
     write_guard_status(0, &per_knob);
@@ -445,6 +471,7 @@ fn cmd_guard(args: &[String]) -> i32 {
                     is_game,
                     tel.c0_busy_cores + tel.c1_busy_cores,
                 );
+                gpu_surfer.step(tel.now_ns, tel.therm.gpu_c, tel.gpu_busy_pct, tel.screen_on);
                 if tick_idx % 100 == 0 {
                     mpc_ctl.maybe_persist_rls();
                 }
@@ -1043,6 +1070,24 @@ fn cmd_status() -> i32 {
             lut.dual_lat_x1000 as f64 / 1000.0,
             lut.dual_therm_x1000 as f64 / 1000.0,
         );
+    }
+
+    if let Ok(s) = fs::read_to_string("/proc/chaos_synth") {
+        if let Some(first) = s.lines().next() {
+            println!("synth={first}");
+        }
+    }
+    if let Ok(s) = fs::read_to_string("/proc/chaos_causal") {
+        if let Some(first) = s.lines().next() {
+            println!("causal={first}");
+        }
+    }
+    if let Ok(s) = fs::read_to_string(CHAOS_GPU_UV_PATH) {
+        if let Some(first) = s.lines().next() {
+            if first.contains("shadow=") {
+                println!("gpu_uv={first}");
+            }
+        }
     }
 
     let fd = bpf_obj_get_path(CHAOS_PIN_STATS);

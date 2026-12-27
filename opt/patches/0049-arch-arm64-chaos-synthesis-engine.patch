@@ -1,0 +1,1074 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] arm64/sched_ext: M19 Synthesis-ARM64 runtime kernel code specializer
+
+Implements a W^X-compliant, BTI-safe, RCU-retired in-kernel ARM64 runtime
+native code synthesis engine (arch/arm64/kernel/chaos_synth.c) specializing
+chaos_soc_task_is_t0(), scx find_user_dsq(), and Peak B causal lookups into
+constant-folded immediate-baked machine code with built-in opcode verification,
+shadow equivalence self-testing, and /proc/chaos_synth control/benchmarking.
+
+diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/chaos_synth.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_CHAOS_SYNTH_H
++#define _LINUX_CHAOS_SYNTH_H
++
++#include <linux/types.h>
++#include <linux/rcupdate.h>
++
++struct task_struct;
++struct scx_sched;
++struct scx_dispatch_q;
++
++typedef bool (*chaos_synth_t0_fn_t)(const struct task_struct *p);
++typedef struct scx_dispatch_q *(*chaos_synth_dsq_fn_t)(struct scx_sched *sch,
++						       u64 dsq_id);
++typedef int (*chaos_synth_causal_fn_t)(u32 tgid);
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_SCHED_CLASS_EXT)
++
++extern chaos_synth_t0_fn_t __rcu chaos_synth_t0_fn;
++extern chaos_synth_dsq_fn_t __rcu chaos_synth_dsq_fn;
++extern chaos_synth_causal_fn_t __rcu chaos_synth_causal_fn;
++
++void chaos_synth_notify_t0(void);
++void chaos_synth_notify_dsq(struct scx_sched *sch,
++			    struct scx_dispatch_q * const *fast_dsqs,
++			    unsigned int nr_dsqs);
++void chaos_synth_invalidate_dsq(void);
++void chaos_synth_publish_causal(const u32 *tgids, const u8 *edge_idxs,
++				unsigned int nr_entries);
++void chaos_synth_record_hit(unsigned int slot_id);
++void chaos_synth_record_fallback(unsigned int slot_id);
++
++#define CHAOS_SYNTH_SLOT_T0	0U
++#define CHAOS_SYNTH_SLOT_DSQ	1U
++#define CHAOS_SYNTH_SLOT_CAUSAL	2U
++
++#else
++
++static inline void chaos_synth_notify_t0(void) {}
++static inline void chaos_synth_notify_dsq(struct scx_sched *sch,
++					  struct scx_dispatch_q * const *fast_dsqs,
++					  unsigned int nr_dsqs) {}
++static inline void chaos_synth_invalidate_dsq(void) {}
++static inline void chaos_synth_publish_causal(const u32 *tgids,
++					      const u8 *edge_idxs,
++					      unsigned int nr_entries) {}
++static inline void chaos_synth_record_hit(unsigned int slot_id) {}
++static inline void chaos_synth_record_fallback(unsigned int slot_id) {}
++
++#endif /* CONFIG_ARM64 && CONFIG_SCHED_CLASS_EXT */
++#endif /* _LINUX_CHAOS_SYNTH_H */
+diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/kernel/chaos_synth.c
+@@ -0,0 +1,885 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * M19 Synthesis-ARM64: Live Runtime Kernel Native Code Specialization Engine.
++ *
++ * Inspired by Henry Massalin's Synthesis OS (1992), ported to modern SMP ARM64
++ * Linux 6.18 under STRICT_KERNEL_RWX (W^X) and ARM64_BTI:
++ *  - Allocates one EXECMEM_BPF page, fills it with AARCH64_BREAK_FAULT, and
++ *    locks it permanently RO+X via set_memory_rox().
++ *  - Divides the page into 3 targets x 2 ping-pong 512B slots (128 insns/slot).
++ *  - Emits constant-folded, loop-free, immediate-baked ARM64 machine code using
++ *    arch/arm64's native aarch64_insn_gen_* encoders.
++ *  - Runs a strict opcode verifier + C-equivalence shadow self-test BEFORE
++ *    publishing via aarch64_insn_copy() (__text_poke + flush_icache_range) and
++ *    rcu_assign_pointer(), retiring superseded slots after RCU grace periods.
++ *
++ * Targets specialized live at runtime:
++ *   0) chaos_soc_task_is_t0(p):  0-loop, 0-ktime_get_ns(), imm-baked live tgids
++ *   1) find_user_dsq(sch, id):   0-load, imm-baked live sch & scx_dispatch_q*
++ *   2) chaos_causal_lookup(tgid): 0-hash, imm-baked hot causal trigger edges
++ *
++ * Runtime control & observability: /proc/chaos_synth (0/1/bench).
++ */
++#include <linux/atomic.h>
++#include <linux/chaos_soc.h>
++#include <linux/chaos_synth.h>
++#include <linux/execmem.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/set_memory.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#include <asm/arch_timer.h>
++#include <asm/barrier.h>
++#include <asm/insn.h>
++#include <asm/text-patching.h>
++
++#define CS_NR_SLOTS		3U
++#define CS_SLOT_BYTES		512U
++#define CS_SLOT_INSNS		(CS_SLOT_BYTES / AARCH64_INSN_SIZE) /* 128 */
++#define CS_MAX_EMIT_INSNS	120U
++#define CS_MAX_DSQ_SNAP		16U
++#define CS_MAX_CAUSAL_SNAP	8U
++
++chaos_synth_t0_fn_t __rcu chaos_synth_t0_fn;
++EXPORT_SYMBOL_GPL(chaos_synth_t0_fn);
++
++chaos_synth_dsq_fn_t __rcu chaos_synth_dsq_fn;
++EXPORT_SYMBOL_GPL(chaos_synth_dsq_fn);
++
++chaos_synth_causal_fn_t __rcu chaos_synth_causal_fn;
++EXPORT_SYMBOL_GPL(chaos_synth_causal_fn);
++
++struct cs_target_state {
++	const char *name;
++	u8 active_bank;		/* 0 or 1 ping-pong RX half-slot */
++	u32 nr_insns;
++	u32 last_insns[CS_MAX_EMIT_INSNS];
++	u64 gen;
++	u64 last_swap_ns;
++	bool self_test_ok;
++	atomic64_t hits;
++	atomic64_t fallbacks;
++	atomic64_t verify_fails;
++};
++
++struct cs_dsq_snapshot {
++	struct scx_sched *sch;
++	u64 ids[CS_MAX_DSQ_SNAP];
++	void *ptrs[CS_MAX_DSQ_SNAP];
++	unsigned int nr;
++};
++
++struct cs_causal_snapshot {
++	u32 tgids[CS_MAX_CAUSAL_SNAP];
++	u8 idxs[CS_MAX_CAUSAL_SNAP];
++	unsigned int nr;
++};
++
++static DEFINE_MUTEX(cs_lock);
++static DEFINE_SPINLOCK(cs_snap_lock);
++static void *cs_rx_page;
++static atomic_t cs_enabled = ATOMIC_INIT(1);
++static bool cs_ready;
++
++static struct cs_target_state cs_targets[CS_NR_SLOTS] = {
++	[CHAOS_SYNTH_SLOT_T0]     = { .name = "t0_pred" },
++	[CHAOS_SYNTH_SLOT_DSQ]    = { .name = "fast_dsq" },
++	[CHAOS_SYNTH_SLOT_CAUSAL] = { .name = "causal_lk" },
++};
++
++static struct cs_dsq_snapshot cs_dsq_snap;
++static struct cs_causal_snapshot cs_causal_snap;
++
++/* Last on-demand cntvct_el0 A/B benchmark result (/proc/chaos_synth "bench") */
++static u64 cs_bench_synth_ticks;
++static u64 cs_bench_c_ticks;
++static u32 cs_bench_iters;
++
++static void cs_t0_work_fn(struct work_struct *w);
++static void cs_dsq_work_fn(struct work_struct *w);
++static void cs_causal_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(cs_t0_work, cs_t0_work_fn);
++static DECLARE_WORK(cs_dsq_work, cs_dsq_work_fn);
++static DECLARE_WORK(cs_causal_work, cs_causal_work_fn);
++
++void chaos_synth_record_hit(unsigned int slot_id)
++{
++	if (slot_id < CS_NR_SLOTS)
++		atomic64_inc(&cs_targets[slot_id].hits);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_record_hit);
++
++void chaos_synth_record_fallback(unsigned int slot_id)
++{
++	if (slot_id < CS_NR_SLOTS)
++		atomic64_inc(&cs_targets[slot_id].fallbacks);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_record_fallback);
++
++/* ---- Minimal ARM64 code emission buffer ---- */
++
++struct cs_buf {
++	u32 code[CS_MAX_EMIT_INSNS];
++	u32 len;
++	bool err;
++};
++
++static inline void cs_emit(struct cs_buf *b, u32 insn)
++{
++	if (b->err || b->len >= CS_MAX_EMIT_INSNS || insn == AARCH64_BREAK_FAULT) {
++		b->err = true;
++		return;
++	}
++	b->code[b->len++] = insn;
++}
++
++static void cs_emit_mov_u32(struct cs_buf *b, enum aarch64_insn_register rd, u32 val)
++{
++	cs_emit(b, aarch64_insn_gen_movewide(rd, (u16)(val & 0xffffU), 0,
++					     AARCH64_INSN_VARIANT_32BIT,
++					     AARCH64_INSN_MOVEWIDE_ZERO));
++	if (val >> 16)
++		cs_emit(b, aarch64_insn_gen_movewide(rd, (u16)(val >> 16), 16,
++						     AARCH64_INSN_VARIANT_32BIT,
++						     AARCH64_INSN_MOVEWIDE_KEEP));
++}
++
++static void cs_emit_mov_u64(struct cs_buf *b, enum aarch64_insn_register rd, u64 val)
++{
++	cs_emit(b, aarch64_insn_gen_movewide(rd, (u16)(val & 0xffffULL), 0,
++					     AARCH64_INSN_VARIANT_64BIT,
++					     AARCH64_INSN_MOVEWIDE_ZERO));
++	if ((val >> 16) & 0xffffULL)
++		cs_emit(b, aarch64_insn_gen_movewide(rd, (u16)((val >> 16) & 0xffffULL), 16,
++						     AARCH64_INSN_VARIANT_64BIT,
++						     AARCH64_INSN_MOVEWIDE_KEEP));
++	if ((val >> 32) & 0xffffULL)
++		cs_emit(b, aarch64_insn_gen_movewide(rd, (u16)((val >> 32) & 0xffffULL), 32,
++						     AARCH64_INSN_VARIANT_64BIT,
++						     AARCH64_INSN_MOVEWIDE_KEEP));
++	if ((val >> 48) & 0xffffULL)
++		cs_emit(b, aarch64_insn_gen_movewide(rd, (u16)((val >> 48) & 0xffffULL), 48,
++						     AARCH64_INSN_VARIANT_64BIT,
++						     AARCH64_INSN_MOVEWIDE_KEEP));
++}
++
++static void cs_emit_ret(struct cs_buf *b)
++{
++	cs_emit(b, aarch64_insn_gen_branch_reg(AARCH64_INSN_REG_LR,
++					       AARCH64_INSN_BRANCH_RETURN));
++}
++
++static void cs_patch_cond_br(struct cs_buf *b, u32 at_idx, u32 dst_idx,
++			     enum aarch64_insn_condition cond)
++{
++	u32 insn;
++
++	if (b->err || at_idx >= b->len || dst_idx >= b->len) {
++		b->err = true;
++		return;
++	}
++	insn = aarch64_insn_gen_cond_branch_imm((unsigned long)at_idx * 4UL,
++						(unsigned long)dst_idx * 4UL,
++						cond);
++	if (insn == AARCH64_BREAK_FAULT) {
++		b->err = true;
++		return;
++	}
++	b->code[at_idx] = insn;
++}
++
++static void cs_patch_cbz64(struct cs_buf *b, u32 at_idx, u32 dst_idx,
++			   enum aarch64_insn_register reg)
++{
++	u32 insn;
++
++	if (b->err || at_idx >= b->len || dst_idx >= b->len) {
++		b->err = true;
++		return;
++	}
++	insn = aarch64_insn_gen_comp_branch_imm((unsigned long)at_idx * 4UL,
++						(unsigned long)dst_idx * 4UL,
++						reg, AARCH64_INSN_VARIANT_64BIT,
++						AARCH64_INSN_BRANCH_COMP_ZERO);
++	if (insn == AARCH64_BREAK_FAULT) {
++		b->err = true;
++		return;
++	}
++	b->code[at_idx] = insn;
++}
++
++/*
++ * Built-in ARM64 opcode verifier: refuses to publish any synthesized buffer
++ * unless entry is BTI c, terminator is RET, zero invalid opcodes exist, and
++ * total length fits cleanly inside the 512B RX slot.
++ */
++static bool cs_verify_buf(const struct cs_buf *b)
++{
++	u32 bti_c = aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC);
++	u32 ret_op = aarch64_insn_gen_branch_reg(AARCH64_INSN_REG_LR,
++						 AARCH64_INSN_BRANCH_RETURN);
++	u32 i;
++
++	if (b->err || b->len < 3U || b->len > CS_MAX_EMIT_INSNS)
++		return false;
++	if (b->code[0] != bti_c || b->code[b->len - 1] != ret_op)
++		return false;
++	for (i = 0; i < b->len; i++) {
++		if (b->code[i] == AARCH64_BREAK_FAULT)
++			return false;
++	}
++	return true;
++}
++
++static void *cs_slot_addr(unsigned int slot_id, u8 bank)
++{
++	return (u8 *)cs_rx_page + (slot_id * 2U + (bank & 1U)) * CS_SLOT_BYTES;
++}
++
++/*
++ * Copy verified machine code into the inactive RX ping-pong slot via
++ * aarch64_insn_copy() (__text_poke + flush_icache_range), padding remaining
++ * words with AARCH64_BREAK_FAULT. Caller holds cs_lock.
++ */
++static void *cs_stage_rx(unsigned int slot_id, const struct cs_buf *b, u8 *out_bank)
++{
++	struct cs_target_state *st = &cs_targets[slot_id];
++	u8 next_bank = st->active_bank ^ 1U;
++	void *dst = cs_slot_addr(slot_id, next_bank);
++	u32 padded[CS_SLOT_INSNS];
++	u32 i;
++
++	if (!cs_ready || !cs_rx_page || !cs_verify_buf(b)) {
++		atomic64_inc(&st->verify_fails);
++		return NULL;
++	}
++	for (i = 0; i < b->len; i++)
++		padded[i] = b->code[i];
++	for (; i < CS_SLOT_INSNS; i++)
++		padded[i] = AARCH64_BREAK_FAULT;
++
++	/*
++	 * Ensure any reader that could still be executing from next_bank
++	 * (two swaps ago) has completed its RCU read-side critical section.
++	 */
++	if (st->gen >= 2)
++		synchronize_rcu_expedited();
++
++	if (!aarch64_insn_copy(dst, padded, CS_SLOT_BYTES)) {
++		atomic64_inc(&st->verify_fails);
++		return NULL;
++	}
++	*out_bank = next_bank;
++	return dst;
++}
++
++static void cs_commit_meta(unsigned int slot_id, u8 bank, const struct cs_buf *b,
++			   u64 t0_ns, bool self_ok)
++{
++	struct cs_target_state *st = &cs_targets[slot_id];
++
++	st->active_bank = bank;
++	st->nr_insns = b->len;
++	memcpy(st->last_insns, b->code, b->len * sizeof(u32));
++	st->gen++;
++	st->last_swap_ns = ktime_get_ns() - t0_ns;
++	st->self_test_ok = self_ok;
++}
++
++/* ============================================================================
++ * Target 0: Synthesize chaos_soc_task_is_t0(const struct task_struct *p)
++ * ============================================================================ */
++
++static void cs_build_t0_stub(struct cs_buf *b, const u32 *tgids, unsigned int nr)
++{
++	unsigned int i;
++	u32 cbz_pos, eq_pos[CHAOS_SOC_T0_SLOTS], false_lbl, true_lbl;
++	unsigned int tgid_off = (unsigned int)offsetof(struct task_struct, tgid);
++
++	memset(b, 0, sizeof(*b));
++	cs_emit(b, aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC));
++
++	if (nr == 0) {
++		cs_emit_mov_u32(b, AARCH64_INSN_REG_0, 0);
++		cs_emit_ret(b);
++		return;
++	}
++
++	/* if (!p) goto .Lfalse */
++	cbz_pos = b->len;
++	cs_emit(b, aarch64_insn_gen_nop());
++
++	/* w1 = p->tgid */
++	if (tgid_off < 16380U && !(tgid_off & 3U)) {
++		cs_emit(b, aarch64_insn_gen_load_store_imm(
++				AARCH64_INSN_REG_1, AARCH64_INSN_REG_0,
++				tgid_off, AARCH64_INSN_SIZE_32,
++				AARCH64_INSN_LDST_LOAD_IMM_OFFSET));
++	} else {
++		cs_emit_mov_u32(b, AARCH64_INSN_REG_9, tgid_off);
++		cs_emit(b, aarch64_insn_gen_load_store_reg(
++				AARCH64_INSN_REG_1, AARCH64_INSN_REG_0,
++				AARCH64_INSN_REG_9, AARCH64_INSN_SIZE_32,
++				AARCH64_INSN_LDST_LOAD_REG_OFFSET));
++	}
++
++	for (i = 0; i < nr && i < CHAOS_SOC_T0_SLOTS; i++) {
++		cs_emit_mov_u32(b, AARCH64_INSN_REG_2, tgids[i]);
++		cs_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_1,
++				AARCH64_INSN_REG_2, 0,
++				AARCH64_INSN_VARIANT_32BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		eq_pos[i] = b->len;
++		cs_emit(b, aarch64_insn_gen_nop());
++	}
++
++	false_lbl = b->len;
++	cs_emit_mov_u32(b, AARCH64_INSN_REG_0, 0);
++	cs_emit_ret(b);
++
++	true_lbl = b->len;
++	cs_emit_mov_u32(b, AARCH64_INSN_REG_0, 1);
++	cs_emit_ret(b);
++
++	cs_patch_cbz64(b, cbz_pos, false_lbl, AARCH64_INSN_REG_0);
++	for (i = 0; i < nr && i < CHAOS_SOC_T0_SLOTS; i++)
++		cs_patch_cond_br(b, eq_pos[i], true_lbl, AARCH64_INSN_COND_EQ);
++}
++
++static bool cs_selftest_t0(chaos_synth_t0_fn_t fn, const u32 *tgids, unsigned int nr)
++{
++	struct task_struct *dummy;
++	unsigned int i;
++	bool ok = true;
++
++	if (fn(NULL) != false)
++		return false;
++	dummy = kzalloc(sizeof(*dummy), GFP_KERNEL);
++	if (!dummy)
++		return true; /* OOM during self-test: skip dummy allocation */
++
++	dummy->tgid = 0x7fff1234;
++	if (fn(dummy) != false)
++		ok = false;
++	for (i = 0; ok && i < nr; i++) {
++		dummy->tgid = (pid_t)tgids[i];
++		if (fn(dummy) != true)
++			ok = false;
++	}
++	kfree(dummy);
++	return ok;
++}
++
++static void cs_resynth_t0_locked(void)
++{
++	u32 live[CHAOS_SOC_T0_SLOTS];
++	unsigned int nr = 0, i, j;
++	u64 now = ktime_get_ns(), max_until = 0, t0_ns = now;
++	u32 en = READ_ONCE(chaos_soc_ctrl.enable_mask);
++	struct cs_buf b;
++	u8 bank = 0;
++	void *rx;
++
++	if (!cs_ready || !atomic_read(&cs_enabled)) {
++		rcu_assign_pointer(chaos_synth_t0_fn, NULL);
++		return;
++	}
++
++	if (en & CHAOS_SOC_EN_ADIOS) {
++		for (i = 0; i < CHAOS_SOC_T0_SLOTS; i++) {
++			u32 tg = READ_ONCE(chaos_soc_ctrl.t0_tgids[i]);
++			u64 until = READ_ONCE(chaos_soc_ctrl.t0_until_ns[i]);
++			bool dup = false;
++
++			if (!tg || until <= now)
++				continue;
++			for (j = 0; j < nr; j++) {
++				if (live[j] == tg) {
++					dup = true;
++					break;
++				}
++			}
++			if (!dup)
++				live[nr++] = tg;
++			if (until > max_until)
++				max_until = until;
++		}
++	}
++
++	cs_build_t0_stub(&b, live, nr);
++	rx = cs_stage_rx(CHAOS_SYNTH_SLOT_T0, &b, &bank);
++	if (!rx)
++		return;
++
++	if (!cs_selftest_t0((chaos_synth_t0_fn_t)rx, live, nr)) {
++		atomic64_inc(&cs_targets[CHAOS_SYNTH_SLOT_T0].verify_fails);
++		rcu_assign_pointer(chaos_synth_t0_fn, NULL);
++		pr_warn_ratelimited("chaos_synth: t0 self-test failed, falling back to C\n");
++		return;
++	}
++
++	rcu_assign_pointer(chaos_synth_t0_fn, (chaos_synth_t0_fn_t)rx);
++	cs_commit_meta(CHAOS_SYNTH_SLOT_T0, bank, &b, t0_ns, true);
++
++	if (nr > 0 && max_until > now) {
++		unsigned long delay = nsecs_to_jiffies(max_until - now) + 2;
++
++		mod_delayed_work(system_wq, &cs_t0_work, delay);
++	}
++}
++
++static void cs_t0_work_fn(struct work_struct *w)
++{
++	mutex_lock(&cs_lock);
++	cs_resynth_t0_locked();
++	mutex_unlock(&cs_lock);
++}
++
++void chaos_synth_notify_t0(void)
++{
++	if (!cs_ready || !atomic_read(&cs_enabled))
++		return;
++	mod_delayed_work(system_wq, &cs_t0_work, 0);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_notify_t0);
++
++/* ============================================================================
++ * Target 1: Synthesize find_user_dsq(struct scx_sched *sch, u64 dsq_id)
++ * ============================================================================ */
++
++static void cs_build_dsq_stub(struct cs_buf *b, const struct cs_dsq_snapshot *snap)
++{
++	unsigned int i;
++	u32 sch_ne_pos, miss_lbl;
++	u32 ne_pos[CS_MAX_DSQ_SNAP], next_lbl[CS_MAX_DSQ_SNAP];
++	unsigned int count = min_t(unsigned int, snap->nr, CS_MAX_DSQ_SNAP);
++
++	memset(b, 0, sizeof(*b));
++	cs_emit(b, aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC));
++
++	if (!snap->sch || count == 0) {
++		cs_emit_mov_u64(b, AARCH64_INSN_REG_0, 0);
++		cs_emit_ret(b);
++		return;
++	}
++
++	/* Verify X0 == baked_sch so stale scheduler instances never match */
++	cs_emit_mov_u64(b, AARCH64_INSN_REG_9, (u64)(uintptr_t)snap->sch);
++	cs_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++			AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_0,
++			AARCH64_INSN_REG_9, 0,
++			AARCH64_INSN_VARIANT_64BIT,
++			AARCH64_INSN_ADSB_SUB_SETFLAGS));
++	sch_ne_pos = b->len;
++	cs_emit(b, aarch64_insn_gen_nop());
++
++	for (i = 0; i < count; i++) {
++		/* Fast DSQ IDs are < 16 -> fits in 12-bit CMP immediate */
++		cs_emit(b, aarch64_insn_gen_add_sub_imm(
++				AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_1,
++				(int)(snap->ids[i] & 0xfffULL),
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		ne_pos[i] = b->len;
++		cs_emit(b, aarch64_insn_gen_nop());
++
++		cs_emit_mov_u64(b, AARCH64_INSN_REG_0, (u64)(uintptr_t)snap->ptrs[i]);
++		cs_emit_ret(b);
++		next_lbl[i] = b->len;
++	}
++
++	miss_lbl = b->len;
++	cs_emit_mov_u64(b, AARCH64_INSN_REG_0, 0);
++	cs_emit_ret(b);
++
++	cs_patch_cond_br(b, sch_ne_pos, miss_lbl, AARCH64_INSN_COND_NE);
++	for (i = 0; i < count; i++)
++		cs_patch_cond_br(b, ne_pos[i], next_lbl[i], AARCH64_INSN_COND_NE);
++}
++
++static bool cs_selftest_dsq(chaos_synth_dsq_fn_t fn, const struct cs_dsq_snapshot *snap)
++{
++	unsigned int i;
++
++	if (fn(NULL, 0) != NULL)
++		return false;
++	if (fn((struct scx_sched *)0x1234UL, 0) != NULL)
++		return false;
++	if (snap->sch && fn(snap->sch, 9999ULL) != NULL)
++		return false;
++	for (i = 0; i < snap->nr; i++) {
++		if (fn(snap->sch, snap->ids[i]) != snap->ptrs[i])
++			return false;
++	}
++	return true;
++}
++
++static void cs_dsq_work_fn(struct work_struct *w)
++{
++	struct cs_dsq_snapshot snap;
++	unsigned long flags;
++	struct cs_buf b;
++	u64 t0_ns = ktime_get_ns();
++	u8 bank = 0;
++	void *rx;
++
++	mutex_lock(&cs_lock);
++	if (!cs_ready || !atomic_read(&cs_enabled)) {
++		rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
++		mutex_unlock(&cs_lock);
++		return;
++	}
++	spin_lock_irqsave(&cs_snap_lock, flags);
++	snap = cs_dsq_snap;
++	spin_unlock_irqrestore(&cs_snap_lock, flags);
++
++	if (!snap.sch || snap.nr == 0) {
++		rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
++		mutex_unlock(&cs_lock);
++		return;
++	}
++
++	cs_build_dsq_stub(&b, &snap);
++	rx = cs_stage_rx(CHAOS_SYNTH_SLOT_DSQ, &b, &bank);
++	if (!rx) {
++		mutex_unlock(&cs_lock);
++		return;
++	}
++	if (!cs_selftest_dsq((chaos_synth_dsq_fn_t)rx, &snap)) {
++		atomic64_inc(&cs_targets[CHAOS_SYNTH_SLOT_DSQ].verify_fails);
++		rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
++		pr_warn_ratelimited("chaos_synth: dsq self-test failed, falling back to C\n");
++		mutex_unlock(&cs_lock);
++		return;
++	}
++
++	rcu_assign_pointer(chaos_synth_dsq_fn, (chaos_synth_dsq_fn_t)rx);
++	cs_commit_meta(CHAOS_SYNTH_SLOT_DSQ, bank, &b, t0_ns, true);
++	mutex_unlock(&cs_lock);
++}
++
++void chaos_synth_notify_dsq(struct scx_sched *sch,
++			    struct scx_dispatch_q * const *fast_dsqs,
++			    unsigned int nr_dsqs)
++{
++	unsigned long flags;
++	unsigned int i, out = 0;
++
++	if (!cs_ready || !atomic_read(&cs_enabled))
++		return;
++	if (nr_dsqs > CS_MAX_DSQ_SNAP)
++		nr_dsqs = CS_MAX_DSQ_SNAP;
++
++	spin_lock_irqsave(&cs_snap_lock, flags);
++	cs_dsq_snap.sch = sch;
++	for (i = 0; i < nr_dsqs; i++) {
++		void *p = fast_dsqs[i];
++
++		if (p) {
++			cs_dsq_snap.ids[out] = i;
++			cs_dsq_snap.ptrs[out] = p;
++			out++;
++		}
++	}
++	cs_dsq_snap.nr = out;
++	spin_unlock_irqrestore(&cs_snap_lock, flags);
++	schedule_work(&cs_dsq_work);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_notify_dsq);
++
++void chaos_synth_invalidate_dsq(void)
++{
++	unsigned long flags;
++
++	rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
++	spin_lock_irqsave(&cs_snap_lock, flags);
++	cs_dsq_snap.sch = NULL;
++	cs_dsq_snap.nr = 0;
++	spin_unlock_irqrestore(&cs_snap_lock, flags);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_invalidate_dsq);
++
++/* ============================================================================
++ * Target 2: Synthesize chaos_causal_hot_lookup(u32 tgid) -> edge_idx or -1
++ * ============================================================================ */
++
++static void cs_build_causal_stub(struct cs_buf *b,
++				 const struct cs_causal_snapshot *snap)
++{
++	unsigned int i;
++	u32 ne_idx[CS_MAX_CAUSAL_SNAP], next_idx[CS_MAX_CAUSAL_SNAP];
++
++	memset(b, 0, sizeof(*b));
++	cs_emit(b, aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC));
++
++	for (i = 0; i < snap->nr && i < CS_MAX_CAUSAL_SNAP; i++) {
++		cs_emit_mov_u32(b, AARCH64_INSN_REG_1, snap->tgids[i]);
++		cs_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_0,
++				AARCH64_INSN_REG_1, 0,
++				AARCH64_INSN_VARIANT_32BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		ne_idx[i] = b->len;
++		cs_emit(b, aarch64_insn_gen_nop());
++
++		cs_emit_mov_u32(b, AARCH64_INSN_REG_0, snap->idxs[i]);
++		cs_emit_ret(b);
++		next_idx[i] = b->len;
++	}
++
++	/* Return -1 (MOVN W0, #0) on miss */
++	cs_emit(b, aarch64_insn_gen_movewide(AARCH64_INSN_REG_0, 0, 0,
++					     AARCH64_INSN_VARIANT_32BIT,
++					     AARCH64_INSN_MOVEWIDE_INVERSE));
++	cs_emit_ret(b);
++
++	for (i = 0; i < snap->nr && i < CS_MAX_CAUSAL_SNAP; i++)
++		cs_patch_cond_br(b, ne_idx[i], next_idx[i], AARCH64_INSN_COND_NE);
++}
++
++static bool cs_selftest_causal(chaos_synth_causal_fn_t fn,
++			       const struct cs_causal_snapshot *snap)
++{
++	unsigned int i;
++
++	if (fn(0x7fff9876U) != -1)
++		return false;
++	for (i = 0; i < snap->nr; i++) {
++		if (fn(snap->tgids[i]) != (int)snap->idxs[i])
++			return false;
++	}
++	return true;
++}
++
++static void cs_causal_work_fn(struct work_struct *w)
++{
++	struct cs_causal_snapshot snap;
++	unsigned long flags;
++	struct cs_buf b;
++	u64 t0_ns = ktime_get_ns();
++	u8 bank = 0;
++	void *rx;
++
++	mutex_lock(&cs_lock);
++	if (!cs_ready || !atomic_read(&cs_enabled)) {
++		rcu_assign_pointer(chaos_synth_causal_fn, NULL);
++		mutex_unlock(&cs_lock);
++		return;
++	}
++	spin_lock_irqsave(&cs_snap_lock, flags);
++	snap = cs_causal_snap;
++	spin_unlock_irqrestore(&cs_snap_lock, flags);
++
++	cs_build_causal_stub(&b, &snap);
++	rx = cs_stage_rx(CHAOS_SYNTH_SLOT_CAUSAL, &b, &bank);
++	if (!rx) {
++		mutex_unlock(&cs_lock);
++		return;
++	}
++	if (!cs_selftest_causal((chaos_synth_causal_fn_t)rx, &snap)) {
++		atomic64_inc(&cs_targets[CHAOS_SYNTH_SLOT_CAUSAL].verify_fails);
++		rcu_assign_pointer(chaos_synth_causal_fn, NULL);
++		mutex_unlock(&cs_lock);
++		return;
++	}
++
++	rcu_assign_pointer(chaos_synth_causal_fn, (chaos_synth_causal_fn_t)rx);
++	cs_commit_meta(CHAOS_SYNTH_SLOT_CAUSAL, bank, &b, t0_ns, true);
++	mutex_unlock(&cs_lock);
++}
++
++void chaos_synth_publish_causal(const u32 *tgids, const u8 *edge_idxs,
++				unsigned int nr_entries)
++{
++	unsigned long flags;
++	unsigned int n = min_t(unsigned int, nr_entries, CS_MAX_CAUSAL_SNAP);
++
++	if (!cs_ready || !atomic_read(&cs_enabled))
++		return;
++	spin_lock_irqsave(&cs_snap_lock, flags);
++	if (n) {
++		memcpy(cs_causal_snap.tgids, tgids, n * sizeof(u32));
++		memcpy(cs_causal_snap.idxs, edge_idxs, n * sizeof(u8));
++	}
++	cs_causal_snap.nr = n;
++	spin_unlock_irqrestore(&cs_snap_lock, flags);
++	schedule_work(&cs_causal_work);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_publish_causal);
++
++/* ---- On-demand cntvct_el0 A/B microbenchmark ---- */
++
++static noinline bool cs_ref_t0_c(const struct task_struct *p)
++{
++	u32 tgid;
++	u64 now;
++	int i;
++
++	if (!p)
++		return false;
++	tgid = (u32)p->tgid;
++	if (!tgid)
++		return false;
++	now = ktime_get_ns();
++	for (i = 0; i < CHAOS_SOC_T0_SLOTS; i++) {
++		if (READ_ONCE(chaos_soc_ctrl.t0_tgids[i]) == tgid &&
++		    now < READ_ONCE(chaos_soc_ctrl.t0_until_ns[i]))
++			return true;
++	}
++	return false;
++}
++
++static void cs_run_bench(void)
++{
++	const u32 iters = 100000U;
++	struct task_struct *p = current;
++	chaos_synth_t0_fn_t fn;
++	u64 t0, t1, t2;
++	u32 i, acc = 0;
++
++	rcu_read_lock();
++	fn = rcu_dereference(chaos_synth_t0_fn);
++	if (!fn) {
++		rcu_read_unlock();
++		return;
++	}
++	isb();
++	t0 = __arch_counter_get_cntvct();
++	for (i = 0; i < iters; i++)
++		acc += fn(p) ? 1U : 0U;
++	isb();
++	t1 = __arch_counter_get_cntvct();
++	for (i = 0; i < iters; i++)
++		acc += cs_ref_t0_c(p) ? 1U : 0U;
++	isb();
++	t2 = __arch_counter_get_cntvct();
++	rcu_read_unlock();
++
++	barrier_data(&acc);
++	cs_bench_synth_ticks = t1 - t0;
++	cs_bench_c_ticks = t2 - t1;
++	cs_bench_iters = iters;
++}
++
++/* ---- /proc/chaos_synth ---- */
++
++static int cs_proc_show(struct seq_file *m, void *v)
++{
++	unsigned int s, i;
++
++	seq_printf(m, "enable=%d ready=%d rx_page=%s bti=yes w_xor_x=strict\n",
++		   atomic_read(&cs_enabled), cs_ready ? 1 : 0,
++		   cs_rx_page ? "ok" : "none");
++
++	mutex_lock(&cs_lock);
++	for (s = 0; s < CS_NR_SLOTS; s++) {
++		struct cs_target_state *st = &cs_targets[s];
++
++		seq_printf(m, "slot[%u] %-9s gen=%llu bank=%u insns=%u swap_us=%llu self_test=%s hits=%lld fallbacks=%lld vfails=%lld",
++			   s, st->name, st->gen, st->active_bank, st->nr_insns,
++			   st->last_swap_ns / 1000ULL,
++			   st->self_test_ok ? "PASS" : "IDLE",
++			   (long long)atomic64_read(&st->hits),
++			   (long long)atomic64_read(&st->fallbacks),
++			   (long long)atomic64_read(&st->verify_fails));
++		if (st->nr_insns > 0) {
++			u32 show = min_t(u32, st->nr_insns, 8U);
++
++			seq_puts(m, " hex=");
++			for (i = 0; i < show; i++)
++				seq_printf(m, "%08x%s", st->last_insns[i],
++					   i + 1 < show ? "," : "");
++		}
++		seq_putc(m, '\n');
++	}
++	mutex_unlock(&cs_lock);
++
++	if (cs_bench_iters) {
++		seq_printf(m, "bench iters=%u synth_ticks=%llu c_ticks=%llu speedup_x100=%llu\n",
++			   cs_bench_iters, cs_bench_synth_ticks, cs_bench_c_ticks,
++			   cs_bench_synth_ticks ?
++				(cs_bench_c_ticks * 100ULL) / cs_bench_synth_ticks : 0ULL);
++	}
++	return 0;
++}
++
++static int cs_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, cs_proc_show, NULL);
++}
++
++static ssize_t cs_proc_write(struct file *file, const char __user *ubuf,
++			     size_t count, loff_t *ppos)
++{
++	char buf[32];
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (!strncmp(buf, "0", 1)) {
++		atomic_set(&cs_enabled, 0);
++		rcu_assign_pointer(chaos_synth_t0_fn, NULL);
++		rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
++		rcu_assign_pointer(chaos_synth_causal_fn, NULL);
++	} else if (!strncmp(buf, "1", 1)) {
++		atomic_set(&cs_enabled, 1);
++		chaos_synth_notify_t0();
++		schedule_work(&cs_causal_work);
++	} else if (!strncmp(buf, "bench", 5)) {
++		cs_run_bench();
++	} else {
++		return -EINVAL;
++	}
++	return count;
++}
++
++static const struct proc_ops cs_proc_ops = {
++	.proc_open    = cs_proc_open,
++	.proc_read    = seq_read,
++	.proc_write   = cs_proc_write,
++	.proc_lseek   = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init chaos_synth_init(void)
++{
++	int err;
++
++	cs_rx_page = execmem_alloc(EXECMEM_BPF, PAGE_SIZE);
++	if (!cs_rx_page) {
++		pr_warn("chaos_synth: execmem_alloc failed; running in C fallback\n");
++		return 0;
++	}
++	memset32(cs_rx_page, AARCH64_BREAK_FAULT, PAGE_SIZE / AARCH64_INSN_SIZE);
++	err = set_memory_rox((unsigned long)cs_rx_page, 1);
++	if (err) {
++		pr_warn("chaos_synth: set_memory_rox failed (%d); disabling\n", err);
++		execmem_free(cs_rx_page);
++		cs_rx_page = NULL;
++		return 0;
++	}
++
++	cs_ready = true;
++	mutex_lock(&cs_lock);
++	cs_resynth_t0_locked();
++	mutex_unlock(&cs_lock);
++
++	proc_create("chaos_synth", 0644, NULL, &cs_proc_ops);
++	pr_info("chaos_synth: M19 ARM64 runtime code specializer active (W^X RO+X, BTI c, 3x2 ping-pong slots)\n");
++	return 0;
++}
++late_initcall(chaos_synth_init);
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -71,6 +71,7 @@
+ obj-$(CONFIG_ARM_SDE_INTERFACE)		+= sdei.o
+ obj-$(CONFIG_ARM64_PTR_AUTH)		+= pointer_auth.o
+ obj-$(CONFIG_ARM64_MTE)			+= mte.o
++obj-$(CONFIG_SCHED_CLASS_EXT)		+= chaos_synth.o
+ obj-y					+= vdso-wrap.o
+ obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
+ 
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -54,6 +54,7 @@
+ EXPORT_SYMBOL_GPL(chaos_vendor_frame_hint_fn);
+ 
+ #include <linux/chaos_soc.h>
++#include <linux/chaos_synth.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/pid_namespace.h>
+@@ -137,6 +138,23 @@
+ 
+ 	if (!static_branch_unlikely(&__scx_enabled) || !p)
+ 		return false;
++#ifdef CONFIG_ARM64
++	{
++		chaos_synth_t0_fn_t sfn;
++
++		rcu_read_lock();
++		sfn = rcu_dereference(chaos_synth_t0_fn);
++		if (likely(sfn)) {
++			bool res = sfn(p);
++
++			rcu_read_unlock();
++			chaos_synth_record_hit(CHAOS_SYNTH_SLOT_T0);
++			return res;
++		}
++		rcu_read_unlock();
++		chaos_synth_record_fallback(CHAOS_SYNTH_SLOT_T0);
++	}
++#endif
+ 	if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_ADIOS))
+ 		return false;
+ 	tgid = (u32)p->tgid;
+@@ -277,6 +295,7 @@
+ 	if (ret)
+ 		return ret;
+ 	WRITE_ONCE(chaos_soc_ctrl.enable_mask, val & CHAOS_SOC_EN_ALL);
++	chaos_synth_notify_t0();
+ 	return count;
+ }
+ 
+@@ -466,6 +485,20 @@
+ struct scx_dispatch_q *find_user_dsq(struct scx_sched *sch, u64 dsq_id)
+ {
+ 	if (likely(dsq_id < SCX_FAST_DSQ_MAX)) {
++#ifdef CONFIG_ARM64
++		chaos_synth_dsq_fn_t sfn = rcu_dereference_check(chaos_synth_dsq_fn,
++			rcu_read_lock_held() || rcu_read_lock_sched_held());
++
++		if (likely(sfn)) {
++			struct scx_dispatch_q *sdsq = sfn(sch, dsq_id);
++
++			if (likely(sdsq)) {
++				chaos_synth_record_hit(CHAOS_SYNTH_SLOT_DSQ);
++				return sdsq;
++			}
++		}
++		chaos_synth_record_fallback(CHAOS_SYNTH_SLOT_DSQ);
++#endif
+ 		struct scx_dispatch_q *dsq = rcu_dereference_check(sch->fast_dsqs[dsq_id],
+ 			rcu_read_lock_held() || rcu_read_lock_sched_held());
+ 
+@@ -3948,9 +3981,11 @@
+ 	if (rhashtable_remove_fast(&sch->dsq_hash, &dsq->hash_node,
+ 				   dsq_hash_params))
+ 		goto out_unlock_dsq;
+-	if (dsq_id < SCX_FAST_DSQ_MAX)
++	if (dsq_id < SCX_FAST_DSQ_MAX) {
++		chaos_synth_invalidate_dsq();
+ 		cmpxchg((struct scx_dispatch_q __force **)&sch->fast_dsqs[dsq_id],
+ 			dsq, NULL);
++	}
+ 
+ 	/*
+ 	 * Mark dead by invalidating ->id to prevent dispatch_enqueue() from
+@@ -6661,8 +6696,15 @@
+ 	if (sch) {
+ 		ret = rhashtable_lookup_insert_fast(&sch->dsq_hash, &dsq->hash_node,
+ 						    dsq_hash_params);
+-		if (!ret && dsq_id < SCX_FAST_DSQ_MAX)
++		if (!ret && dsq_id < SCX_FAST_DSQ_MAX) {
++			struct scx_dispatch_q *snap[SCX_FAST_DSQ_MAX];
++			unsigned int _i;
++
+ 			rcu_assign_pointer(sch->fast_dsqs[dsq_id], dsq);
++			for (_i = 0; _i < SCX_FAST_DSQ_MAX; _i++)
++				snap[_i] = rcu_dereference(sch->fast_dsqs[_i]);
++			chaos_synth_notify_dsq(sch, snap, SCX_FAST_DSQ_MAX);
++		}
+ 	} else {
+ 		ret = -ENODEV;
+ 	}
+@@ -7350,8 +7392,13 @@
+ 	if ((flags & CHAOS_SOC_EN_ADIOS) &&
+ 	    (en & (CHAOS_SOC_EN_ADIOS | CHAOS_SOC_EN_IOPOLL)) && t0_tgid) {
+ 		u32 slot = t0_tgid & (CHAOS_SOC_T0_SLOTS - 1);
++		u32 prev_tg = READ_ONCE(chaos_soc_ctrl.t0_tgids[slot]);
++		u64 prev_until = READ_ONCE(chaos_soc_ctrl.t0_until_ns[slot]);
++
+ 		WRITE_ONCE(chaos_soc_ctrl.t0_tgids[slot], t0_tgid);
+ 		WRITE_ONCE(chaos_soc_ctrl.t0_until_ns[slot], now + 80000000ULL);
++		if (prev_tg != t0_tgid || prev_until <= now)
++			chaos_synth_notify_t0();
+ 	}
+ 	if ((flags & CHAOS_SOC_EN_KGSL) && (en & CHAOS_SOC_EN_KGSL) && gpu_boost) {
+ 		if (gpu_boost > 2)

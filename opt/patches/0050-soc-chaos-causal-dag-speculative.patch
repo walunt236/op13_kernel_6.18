@@ -1,0 +1,959 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] soc/mm/binder/input: M20 Causal-DAG cross-subsystem speculative engine
+
+Adds kernel/chaos_causal.c (0-byte task_struct ABI, lock-free lineage ring,
+64-edge causal DAG learner accelerated by Peak A Synthesis-ARM64, and
+self-verifying rolling hit-rate damping in /proc/chaos_causal) wired across
+touch input, VSync, Rust Binder, Markov 64KB ContPTE prefault, memcomp swap,
+sched_ext L2 cluster pre-align, and KGSL/Peak C pre-wake & di/dt hooks.
+
+diff --git a/include/linux/chaos_causal.h b/include/linux/chaos_causal.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/chaos_causal.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_CHAOS_CAUSAL_H
++#define _LINUX_CHAOS_CAUSAL_H
++
++#include <linux/types.h>
++
++struct task_struct;
++
++enum chaos_causal_trigger {
++	CHAOS_CAUSAL_TOUCH = 1,
++	CHAOS_CAUSAL_VSYNC = 2,
++	CHAOS_CAUSAL_BINDER = 3,
++};
++
++#ifdef CONFIG_SCHED_CLASS_EXT
++
++extern void (*chaos_kgsl_prewake_fn)(void);
++extern void (*chaos_gpu_didt_prearm_fn)(u32 burst_us);
++
++void chaos_causal_on_trigger(u32 root_tgid, u8 kind);
++void chaos_causal_on_binder(struct task_struct *src, struct task_struct *dst,
++			    u32 flags);
++void chaos_causal_on_fault(u32 tgid, dev_t dev, unsigned long ino,
++			   u32 cluster, bool is_swap);
++void chaos_causal_on_gpu_submit(u32 tgid);
++int chaos_causal_hot_lookup(u32 tgid);
++
++#else
++
++static inline void chaos_causal_on_trigger(u32 root_tgid, u8 kind) {}
++static inline void chaos_causal_on_binder(struct task_struct *src,
++					  struct task_struct *dst,
++					  u32 flags) {}
++static inline void chaos_causal_on_fault(u32 tgid, dev_t dev,
++					 unsigned long ino, u32 cluster,
++					 bool is_swap) {}
++static inline void chaos_causal_on_gpu_submit(u32 tgid) {}
++static inline int chaos_causal_hot_lookup(u32 tgid) { return -1; }
++
++#endif /* CONFIG_SCHED_CLASS_EXT */
++#endif /* _LINUX_CHAOS_CAUSAL_H */
+diff --git a/kernel/chaos_causal.c b/kernel/chaos_causal.c
+new file mode 100644
+--- /dev/null
++++ b/kernel/chaos_causal.c
+@@ -0,0 +1,638 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * M20 Causal-DAG Cross-Subsystem Speculative Pre-Execution Engine.
++ *
++ * Unifies Input/VSync, Rust Binder, MM/Markov-ContPTE, KGSL/GMU, DCVS_FAST_PATH,
++ * and sched_ext without adding a single byte to struct task_struct:
++ *  - Tracks lock-free causal lineage in a 256-slot pid hash ring.
++ *  - Learns repeating directed causal edges (root_tgid -> Binder target, 64KB
++ *    file cluster, GPU_SUBMIT delay) in a 64-entry table accelerated by Peak A
++ *    (Synthesis-ARM64 chaos_synth_causal_fn).
++ *  - Fires parallel t=0 speculative actions when confidence >= threshold:
++ *      B1) Non-touch KGSL SLUMBER trylock pre-wake (VSync/Binder triggers)
++ *      B2) C0-only TDMA-gated 64KB ContPTE file prefetch
++ *      B3) Same-L2-cluster scx Binder pre-align + free 933MHz LLCC pre-arm
++ *      B4) Peak C Shadow-Dual-Voltage di/dt SAFE pre-arm before GPU spikes
++ *  - Self-verifying closed-loop damping: raises confidence bar (65% -> 85%) or
++ *    pauses speculation if rolling confirmation hit-rate falls below 55%.
++ */
++#include <linux/atomic.h>
++#include <linux/chaos_causal.h>
++#include <linux/chaos_soc.h>
++#include <linux/chaos_synth.h>
++#include <linux/cpumask.h>
++#include <linux/irq_work.h>
++#include <linux/kstrtox.h>
++#include <linux/ktime.h>
++#include <linux/markov_prefault.h>
++#include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/smp.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#define CC_LINEAGE_SLOTS	256U
++#define CC_EDGE_SLOTS		64U
++#define CC_WINDOW_NS		15000000ULL	/* 15 ms causal correlation window */
++#define CC_PREWAKE_MIN_GAP_NS	15000000ULL	/* Rate-limit non-touch GPU prewake */
++#define CC_ROLL_WIN		64U
++
++void (*chaos_kgsl_prewake_fn)(void);
++EXPORT_SYMBOL_GPL(chaos_kgsl_prewake_fn);
++
++void (*chaos_gpu_didt_prearm_fn)(u32 burst_us);
++EXPORT_SYMBOL_GPL(chaos_gpu_didt_prearm_fn);
++
++struct cc_lineage {
++	u32 tgid;
++	u32 epoch;
++	u64 trigger_ns;
++	u8 trigger_kind;
++	u8 src_cluster;		/* 0=C0 (0..5), 1=C1 (6..7) */
++};
++
++struct cc_edge {
++	u32 root_tgid;
++	u32 pred_binder_tgid;
++	dev_t file_dev;
++	unsigned long file_ino;
++	u32 file_cluster;
++	u32 gpu_delay_us;
++	u32 triggers;
++	u32 gpu_hits;
++	u32 binder_hits;
++	u32 file_hits;
++	u32 swap_hits;
++	u64 last_ns;
++	u64 spec_pending_until_ns;
++	u8 spec_pending_flags;	/* bit0=gpu, bit1=binder, bit2=file */
++};
++
++static struct cc_lineage cc_lineage[CC_LINEAGE_SLOTS];
++static struct cc_edge cc_edges[CC_EDGE_SLOTS];
++static DEFINE_SPINLOCK(cc_edge_lock);
++
++static atomic_t cc_enabled = ATOMIC_INIT(1);
++static atomic_t cc_epoch = ATOMIC_INIT(1);
++static u64 cc_last_prewake_ns;
++
++/* Telemetry & rolling hit-rate self-damping */
++static atomic64_t cc_stat_triggers = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_binder = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_gpu_submits = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_faults = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_spec_issued = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_spec_confirmed = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_gpu_prewakes = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_mm_prefetches = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_l2_aligns = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_didt_prearms = ATOMIC64_INIT(0);
++static atomic64_t cc_stat_damped_skips = ATOMIC64_INIT(0);
++
++static atomic_t cc_roll_issued = ATOMIC_INIT(0);
++static atomic_t cc_roll_confirmed = ATOMIC_INIT(0);
++static atomic_t cc_eff_conf_pct = ATOMIC_INIT(65);
++
++/* Deferred C0-only async pre-exec work (never runs inside IRQ/foreign locks) */
++struct cc_spec_req {
++	u32 tgid;
++	dev_t dev;
++	unsigned long ino;
++	u32 cluster;
++	u32 didt_us;
++	bool do_prewake;
++	bool do_mm;
++	bool do_didt;
++};
++
++static DEFINE_SPINLOCK(cc_req_lock);
++static struct cc_spec_req cc_pending_req;
++static atomic_t cc_req_queued = ATOMIC_INIT(0);
++
++static void cc_spec_wq_fn(struct work_struct *w)
++{
++	struct cc_spec_req req;
++	unsigned long flags;
++	void (*pw_fn)(void);
++	void (*da_fn)(u32);
++
++	spin_lock_irqsave(&cc_req_lock, flags);
++	req = cc_pending_req;
++	memset(&cc_pending_req, 0, sizeof(cc_pending_req));
++	atomic_set(&cc_req_queued, 0);
++	spin_unlock_irqrestore(&cc_req_lock, flags);
++
++	if (!atomic_read(&cc_enabled))
++		return;
++
++	if (req.do_prewake) {
++		pw_fn = READ_ONCE(chaos_kgsl_prewake_fn);
++		if (pw_fn) {
++			pw_fn();
++			atomic64_inc(&cc_stat_gpu_prewakes);
++		}
++	}
++	if (req.do_didt) {
++		da_fn = READ_ONCE(chaos_gpu_didt_prearm_fn);
++		if (da_fn) {
++			da_fn(req.didt_us);
++			atomic64_inc(&cc_stat_didt_prearms);
++		}
++	}
++	if (req.do_mm && req.tgid && req.ino) {
++		if (!chaos_soc_tdma_yield(CHAOS_TDMA_KSWAPD)) {
++			markov_causal_spec_prefetch((pid_t)req.tgid, req.dev,
++						    req.ino, req.cluster);
++			atomic64_inc(&cc_stat_mm_prefetches);
++		}
++	}
++}
++static DECLARE_WORK(cc_spec_work, cc_spec_wq_fn);
++
++static void cc_spec_irq_fn(struct irq_work *iw)
++{
++	/* Pin speculative work onto C0 (CPU 0..5), never touching C1 sanctuary 6..7 */
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			queue_work_on(c, system_wq, &cc_spec_work);
++			return;
++		}
++	}
++	schedule_work(&cc_spec_work);
++}
++static DEFINE_IRQ_WORK(cc_spec_irq_work, cc_spec_irq_fn);
++
++static inline u8 cc_cpu_cluster(int cpu)
++{
++	return (cpu >= 6) ? 1U : 0U;
++}
++
++static inline u32 cc_lineage_slot(u32 tgid)
++{
++	return (tgid * 2654435761U) >> 24;
++}
++
++static u32 cc_pick_active_t0_tgid(u64 now)
++{
++	u32 best = 0;
++	u64 best_until = now;
++	int i;
++
++	for (i = 0; i < CHAOS_SOC_T0_SLOTS; i++) {
++		u32 tg = READ_ONCE(chaos_soc_ctrl.t0_tgids[i]);
++		u64 u = READ_ONCE(chaos_soc_ctrl.t0_until_ns[i]);
++
++		if (tg && u > best_until) {
++			best_until = u;
++			best = tg;
++		}
++	}
++	return best;
++}
++
++/* Refresh Peak A Synthesis-ARM64 causal lookup table with top <= 8 hot edges */
++static void cc_publish_hot_synth(void)
++{
++	u32 tgids[8];
++	u8 idxs[8];
++	u32 scores[8];
++	unsigned int nr = 0, i, j;
++	unsigned long flags;
++
++	spin_lock_irqsave(&cc_edge_lock, flags);
++	for (i = 0; i < CC_EDGE_SLOTS; i++) {
++		u32 tg = cc_edges[i].root_tgid;
++		u32 sc = cc_edges[i].triggers;
++
++		if (!tg || sc < 3U)
++			continue;
++		if (nr < 8U) {
++			tgids[nr] = tg;
++			idxs[nr] = (u8)i;
++			scores[nr] = sc;
++			nr++;
++		} else {
++			unsigned int min_j = 0;
++
++			for (j = 1; j < 8U; j++) {
++				if (scores[j] < scores[min_j])
++					min_j = j;
++			}
++			if (sc > scores[min_j]) {
++				tgids[min_j] = tg;
++				idxs[min_j] = (u8)i;
++				scores[min_j] = sc;
++			}
++		}
++	}
++	spin_unlock_irqrestore(&cc_edge_lock, flags);
++	chaos_synth_publish_causal(tgids, idxs, nr);
++}
++
++static void cc_update_damping(void)
++{
++	int iss = atomic_read(&cc_roll_issued);
++
++	if (iss >= (int)CC_ROLL_WIN) {
++		int conf = atomic_xchg(&cc_roll_confirmed, 0);
++		int tot = atomic_xchg(&cc_roll_issued, 0);
++
++		if (tot > 0) {
++			int pct = (conf * 100) / tot;
++
++			if (pct < 55)
++				atomic_set(&cc_eff_conf_pct, 85);
++			else if (pct >= 70)
++				atomic_set(&cc_eff_conf_pct, 65);
++		}
++	}
++}
++
++/* Accelerated by Peak A Synthesis-ARM64 when available */
++int chaos_causal_hot_lookup(u32 tgid)
++{
++	u32 i;
++
++	if (!tgid)
++		return -1;
++#ifdef CONFIG_ARM64
++	{
++		chaos_synth_causal_fn_t sfn;
++
++		rcu_read_lock();
++		sfn = rcu_dereference(chaos_synth_causal_fn);
++		if (likely(sfn)) {
++			int idx = sfn(tgid);
++
++			rcu_read_unlock();
++			chaos_synth_record_hit(CHAOS_SYNTH_SLOT_CAUSAL);
++			if (idx >= 0 && idx < (int)CC_EDGE_SLOTS &&
++			    READ_ONCE(cc_edges[idx].root_tgid) == tgid)
++				return idx;
++			return -1;
++		}
++		rcu_read_unlock();
++		chaos_synth_record_fallback(CHAOS_SYNTH_SLOT_CAUSAL);
++	}
++#endif
++	for (i = 0; i < CC_EDGE_SLOTS; i++) {
++		if (READ_ONCE(cc_edges[i].root_tgid) == tgid)
++			return (int)i;
++	}
++	return -1;
++}
++EXPORT_SYMBOL_GPL(chaos_causal_hot_lookup);
++
++static int cc_find_or_alloc_edge_locked(u32 tgid, u64 now, bool *created)
++{
++	int i, free_i = -1, oldest_i = 0;
++	u64 oldest_ns = U64_MAX;
++
++	*created = false;
++	for (i = 0; i < (int)CC_EDGE_SLOTS; i++) {
++		if (cc_edges[i].root_tgid == tgid)
++			return i;
++		if (!cc_edges[i].root_tgid && free_i < 0)
++			free_i = i;
++		if (cc_edges[i].last_ns < oldest_ns) {
++			oldest_ns = cc_edges[i].last_ns;
++			oldest_i = i;
++		}
++	}
++	i = (free_i >= 0) ? free_i : oldest_i;
++	memset(&cc_edges[i], 0, sizeof(cc_edges[i]));
++	cc_edges[i].root_tgid = tgid;
++	cc_edges[i].last_ns = now;
++	*created = true;
++	return i;
++}
++
++void chaos_causal_on_trigger(u32 root_tgid, u8 kind)
++{
++	u64 now;
++	u32 slot, thresh;
++	int eidx;
++	bool created = false, need_synth = false;
++	bool fire_prewake = false, fire_mm = false, fire_didt = false;
++	struct cc_spec_req req = {};
++	unsigned long flags;
++
++	if (!atomic_read(&cc_enabled))
++		return;
++
++	now = ktime_get_ns();
++	if (!root_tgid)
++		root_tgid = cc_pick_active_t0_tgid(now);
++	if (!root_tgid)
++		return;
++
++	atomic64_inc(&cc_stat_triggers);
++	slot = cc_lineage_slot(root_tgid);
++	WRITE_ONCE(cc_lineage[slot].tgid, root_tgid);
++	WRITE_ONCE(cc_lineage[slot].epoch, (u32)atomic_inc_return(&cc_epoch));
++	WRITE_ONCE(cc_lineage[slot].trigger_ns, now);
++	WRITE_ONCE(cc_lineage[slot].trigger_kind, kind);
++	WRITE_ONCE(cc_lineage[slot].src_cluster, cc_cpu_cluster(raw_smp_processor_id()));
++
++	thresh = (u32)atomic_read(&cc_eff_conf_pct);
++
++	spin_lock_irqsave(&cc_edge_lock, flags);
++	eidx = cc_find_or_alloc_edge_locked(root_tgid, now, &created);
++	{
++		struct cc_edge *e = &cc_edges[eidx];
++
++		e->triggers++;
++		e->last_ns = now;
++		if (e->triggers >= 128U) {
++			e->triggers >>= 1;
++			e->gpu_hits >>= 1;
++			e->binder_hits >>= 1;
++			e->file_hits >>= 1;
++			e->swap_hits >>= 1;
++		}
++		if (created || e->triggers == 3U)
++			need_synth = true;
++
++		/* Fire parallel t=0 speculative pre-execution on proven causal edges */
++		if (e->triggers >= 4U) {
++			u32 gpu_conf = (e->gpu_hits * 100U) / e->triggers;
++			u32 bind_conf = (e->binder_hits * 100U) / e->triggers;
++			u32 file_conf = (e->file_hits * 100U) / e->triggers;
++			u8 pending = 0;
++
++			if (gpu_conf >= thresh) {
++				/* Non-touch triggers (VSync/Binder) pre-wake GPU from SLUMBER */
++				if (kind != CHAOS_CAUSAL_TOUCH &&
++				    now > cc_last_prewake_ns + CC_PREWAKE_MIN_GAP_NS) {
++					cc_last_prewake_ns = now;
++					fire_prewake = true;
++				}
++				/* Peak C bridge: pre-arm SAFE shadow slot before burst di/dt */
++				fire_didt = true;
++				req.didt_us = clamp_t(u32, e->gpu_delay_us + 6000U,
++						      4000U, 16000U);
++				pending |= 1U;
++			}
++			if (bind_conf >= thresh && e->pred_binder_tgid) {
++				WRITE_ONCE(chaos_soc_ctrl.causal_pred_tgid,
++					   e->pred_binder_tgid);
++				WRITE_ONCE(chaos_soc_ctrl.causal_pref_cluster,
++					   cc_lineage[slot].src_cluster);
++				smp_wmb();
++				WRITE_ONCE(chaos_soc_ctrl.causal_pred_until_ns,
++					   now + 12000000ULL);
++				atomic64_inc(&cc_stat_l2_aligns);
++				pending |= 2U;
++			}
++			if (file_conf >= thresh && e->file_ino) {
++				fire_mm = true;
++				req.tgid = root_tgid;
++				req.dev = e->file_dev;
++				req.ino = e->file_ino;
++				req.cluster = e->file_cluster;
++				pending |= 4U;
++			}
++			if (pending) {
++				e->spec_pending_flags = pending;
++				e->spec_pending_until_ns = now + CC_WINDOW_NS;
++				atomic64_inc(&cc_stat_spec_issued);
++				atomic_inc(&cc_roll_issued);
++			} else if (thresh > 65U) {
++				atomic64_inc(&cc_stat_damped_skips);
++			}
++		}
++	}
++	spin_unlock_irqrestore(&cc_edge_lock, flags);
++
++	if (fire_prewake || fire_mm || fire_didt) {
++		if (!atomic_xchg(&cc_req_queued, 1)) {
++			spin_lock_irqsave(&cc_req_lock, flags);
++			cc_pending_req = req;
++			cc_pending_req.do_prewake = fire_prewake;
++			cc_pending_req.do_mm = fire_mm;
++			cc_pending_req.do_didt = fire_didt;
++			spin_unlock_irqrestore(&cc_req_lock, flags);
++			irq_work_queue(&cc_spec_irq_work);
++		}
++	}
++
++	if (need_synth)
++		cc_publish_hot_synth();
++	cc_update_damping();
++}
++EXPORT_SYMBOL_GPL(chaos_causal_on_trigger);
++
++void chaos_causal_on_binder(struct task_struct *src, struct task_struct *dst,
++			    u32 flags_tr)
++{
++	u32 src_tgid, dst_tgid, s_slot, d_slot;
++	u64 now, trig_ns;
++	int eidx;
++	unsigned long flags;
++
++	if (!atomic_read(&cc_enabled) || !src || !dst)
++		return;
++	/* Ignore async oneway spam (TF_ONE_WAY = 0x01) */
++	if (flags_tr & 0x01U)
++		return;
++
++	src_tgid = (u32)READ_ONCE(src->tgid);
++	dst_tgid = (u32)READ_ONCE(dst->tgid);
++	if (!src_tgid || !dst_tgid || src_tgid == dst_tgid)
++		return;
++
++	atomic64_inc(&cc_stat_binder);
++	now = ktime_get_ns();
++	s_slot = cc_lineage_slot(src_tgid);
++	if (READ_ONCE(cc_lineage[s_slot].tgid) != src_tgid)
++		return;
++	trig_ns = READ_ONCE(cc_lineage[s_slot].trigger_ns);
++	if (!trig_ns || now <= trig_ns || (now - trig_ns) > CC_WINDOW_NS)
++		return;
++
++	/* Propagate causal token lock-free to receiver tgid */
++	d_slot = cc_lineage_slot(dst_tgid);
++	WRITE_ONCE(cc_lineage[d_slot].tgid, dst_tgid);
++	WRITE_ONCE(cc_lineage[d_slot].epoch, READ_ONCE(cc_lineage[s_slot].epoch));
++	WRITE_ONCE(cc_lineage[d_slot].trigger_ns, trig_ns);
++	WRITE_ONCE(cc_lineage[d_slot].trigger_kind, CHAOS_CAUSAL_BINDER);
++	WRITE_ONCE(cc_lineage[d_slot].src_cluster, READ_ONCE(cc_lineage[s_slot].src_cluster));
++
++	eidx = chaos_causal_hot_lookup(src_tgid);
++	if (eidx < 0)
++		return;
++
++	spin_lock_irqsave(&cc_edge_lock, flags);
++	if (cc_edges[eidx].root_tgid == src_tgid) {
++		cc_edges[eidx].pred_binder_tgid = dst_tgid;
++		cc_edges[eidx].binder_hits++;
++		if ((cc_edges[eidx].spec_pending_flags & 2U) &&
++		    now <= cc_edges[eidx].spec_pending_until_ns) {
++			cc_edges[eidx].spec_pending_flags &= ~2U;
++			atomic64_inc(&cc_stat_spec_confirmed);
++			atomic_inc(&cc_roll_confirmed);
++		}
++	}
++	spin_unlock_irqrestore(&cc_edge_lock, flags);
++}
++EXPORT_SYMBOL_GPL(chaos_causal_on_binder);
++
++void chaos_causal_on_fault(u32 tgid, dev_t dev, unsigned long ino,
++			   u32 cluster, bool is_swap)
++{
++	u64 now, trig_ns;
++	u32 slot;
++	int eidx;
++	unsigned long flags;
++
++	if (!atomic_read(&cc_enabled) || !tgid)
++		return;
++
++	slot = cc_lineage_slot(tgid);
++	if (READ_ONCE(cc_lineage[slot].tgid) != tgid)
++		return;
++	now = ktime_get_ns();
++	trig_ns = READ_ONCE(cc_lineage[slot].trigger_ns);
++	if (!trig_ns || now <= trig_ns || (now - trig_ns) > CC_WINDOW_NS)
++		return;
++
++	atomic64_inc(&cc_stat_faults);
++	eidx = chaos_causal_hot_lookup(tgid);
++	if (eidx < 0)
++		return;
++
++	spin_lock_irqsave(&cc_edge_lock, flags);
++	if (cc_edges[eidx].root_tgid == tgid) {
++		if (is_swap) {
++			cc_edges[eidx].swap_hits++;
++		} else if (ino) {
++			if ((cc_edges[eidx].spec_pending_flags & 4U) &&
++			    now <= cc_edges[eidx].spec_pending_until_ns &&
++			    cc_edges[eidx].file_ino == ino &&
++			    cc_edges[eidx].file_cluster == cluster) {
++				cc_edges[eidx].spec_pending_flags &= ~4U;
++				atomic64_inc(&cc_stat_spec_confirmed);
++				atomic_inc(&cc_roll_confirmed);
++			}
++			cc_edges[eidx].file_dev = dev;
++			cc_edges[eidx].file_ino = ino;
++			cc_edges[eidx].file_cluster = cluster;
++			cc_edges[eidx].file_hits++;
++		}
++	}
++	spin_unlock_irqrestore(&cc_edge_lock, flags);
++}
++EXPORT_SYMBOL_GPL(chaos_causal_on_fault);
++
++void chaos_causal_on_gpu_submit(u32 tgid)
++{
++	u64 now, trig_ns;
++	u32 slot, dt_us;
++	int eidx;
++	unsigned long flags;
++
++	if (!atomic_read(&cc_enabled) || !tgid)
++		return;
++
++	atomic64_inc(&cc_stat_gpu_submits);
++	slot = cc_lineage_slot(tgid);
++	if (READ_ONCE(cc_lineage[slot].tgid) != tgid)
++		return;
++	now = ktime_get_ns();
++	trig_ns = READ_ONCE(cc_lineage[slot].trigger_ns);
++	if (!trig_ns || now <= trig_ns || (now - trig_ns) > CC_WINDOW_NS)
++		return;
++
++	dt_us = (u32)((now - trig_ns) / 1000ULL);
++	eidx = chaos_causal_hot_lookup(tgid);
++	if (eidx < 0)
++		return;
++
++	spin_lock_irqsave(&cc_edge_lock, flags);
++	if (cc_edges[eidx].root_tgid == tgid) {
++		cc_edges[eidx].gpu_hits++;
++		cc_edges[eidx].gpu_delay_us = cc_edges[eidx].gpu_delay_us ?
++			(cc_edges[eidx].gpu_delay_us * 3U + dt_us) >> 2 : dt_us;
++		if ((cc_edges[eidx].spec_pending_flags & 1U) &&
++		    now <= cc_edges[eidx].spec_pending_until_ns) {
++			cc_edges[eidx].spec_pending_flags &= ~1U;
++			atomic64_inc(&cc_stat_spec_confirmed);
++			atomic_inc(&cc_roll_confirmed);
++		}
++	}
++	spin_unlock_irqrestore(&cc_edge_lock, flags);
++}
++EXPORT_SYMBOL_GPL(chaos_causal_on_gpu_submit);
++
++/* ---- /proc/chaos_causal ---- */
++
++static int cc_proc_show(struct seq_file *m, void *v)
++{
++	u64 iss = (u64)atomic64_read(&cc_stat_spec_issued);
++	u64 conf = (u64)atomic64_read(&cc_stat_spec_confirmed);
++	u64 hit_pct = iss ? min_t(u64, 100ULL, (conf * 100ULL) / iss) : 0ULL;
++	unsigned int i, active_edges = 0;
++
++	for (i = 0; i < CC_EDGE_SLOTS; i++) {
++		if (READ_ONCE(cc_edges[i].root_tgid))
++			active_edges++;
++	}
++	seq_printf(m,
++		   "enable=%d conf_thresh=%d%% edges=%u triggers=%lld binder=%lld faults=%lld gpu_submits=%lld "
++		   "spec_issued=%llu spec_confirmed=%llu hit_rate=%llu%% "
++		   "gpu_prewakes=%lld mm_prefetches=%lld l2_aligns=%lld didt_prearms=%lld damped_skips=%lld\n",
++		   atomic_read(&cc_enabled),
++		   atomic_read(&cc_eff_conf_pct),
++		   active_edges,
++		   (long long)atomic64_read(&cc_stat_triggers),
++		   (long long)atomic64_read(&cc_stat_binder),
++		   (long long)atomic64_read(&cc_stat_faults),
++		   (long long)atomic64_read(&cc_stat_gpu_submits),
++		   iss, conf, hit_pct,
++		   (long long)atomic64_read(&cc_stat_gpu_prewakes),
++		   (long long)atomic64_read(&cc_stat_mm_prefetches),
++		   (long long)atomic64_read(&cc_stat_l2_aligns),
++		   (long long)atomic64_read(&cc_stat_didt_prearms),
++		   (long long)atomic64_read(&cc_stat_damped_skips));
++	return 0;
++}
++
++static int cc_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, cc_proc_show, NULL);
++}
++
++static ssize_t cc_proc_write(struct file *file, const char __user *ubuf,
++			     size_t count, loff_t *ppos)
++{
++	u32 val;
++	int ret = kstrtou32_from_user(ubuf, count, 0, &val);
++
++	if (ret)
++		return ret;
++	atomic_set(&cc_enabled, val ? 1 : 0);
++	if (!val)
++		WRITE_ONCE(chaos_soc_ctrl.causal_pred_until_ns, 0);
++	return count;
++}
++
++static const struct proc_ops cc_proc_ops = {
++	.proc_open    = cc_proc_open,
++	.proc_read    = seq_read,
++	.proc_write   = cc_proc_write,
++	.proc_lseek   = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init chaos_causal_init(void)
++{
++	proc_create("chaos_causal", 0644, NULL, &cc_proc_ops);
++	pr_info("chaos_causal: M20 Causal-DAG speculative engine active (0B task_struct ABI, self-damping)\n");
++	return 0;
++}
++late_initcall(chaos_causal_init);
+diff --git a/kernel/Makefile b/kernel/Makefile
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -60,6 +60,7 @@
+ obj-$(CONFIG_MODULES) += module/
+ 
+ obj-$(CONFIG_KCMP) += kcmp.o
++obj-$(CONFIG_SCHED_CLASS_EXT) += chaos_causal.o
+ obj-$(CONFIG_FREEZER) += freezer.o
+ obj-$(CONFIG_PROFILING) += profile.o
+ obj-$(CONFIG_STACKTRACE) += stacktrace.o
+diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
+--- a/include/linux/chaos_soc.h
++++ b/include/linux/chaos_soc.h
+@@ -60,6 +60,9 @@
+ 	atomic64_t dcvs_fp_kicks;
+ 	atomic64_t memlat_gated;
+ 	atomic64_t bwmon_gated;
++	u32 causal_pred_tgid;
++	u32 causal_pref_cluster;
++	u64 causal_pred_until_ns;
+ } ____cacheline_aligned;
+ 
+ enum chaos_tdma_kind {
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -55,6 +55,7 @@
+ 
+ #include <linux/chaos_soc.h>
+ #include <linux/chaos_synth.h>
++#include <linux/chaos_causal.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ #include <linux/pid_namespace.h>
+@@ -7488,12 +7489,34 @@
+ 	WRITE_ONCE(chaos_soc_ctrl.gpu_mpc_max_mhz, max_mhz);
+ 	WRITE_ONCE(chaos_soc_ctrl.gpu_mpc_headroom_pct, headroom_pct);
+ 	if (vsync_period_ns >= 4000000ULL && vsync_period_ns <= 35000000ULL) {
++		u64 prev_vs = READ_ONCE(chaos_soc_ctrl.vsync_last_ns);
++
+ 		WRITE_ONCE(chaos_soc_ctrl.vsync_period_ns, vsync_period_ns);
+ 		WRITE_ONCE(chaos_soc_ctrl.vsync_last_ns, vsync_last_ns);
++		if (vsync_last_ns > prev_vs)
++			chaos_causal_on_trigger(0, CHAOS_CAUSAL_VSYNC);
+ 	}
+ 	/* Publish control fields before extending the consumer lease timestamp. */
+ 	smp_wmb();
+ 	WRITE_ONCE(chaos_soc_ctrl.gpu_mpc_until_ns, now + 600000000ULL);
++}
++
++/* M20 Causal-DAG BPF fast kfunc: bit0=predicted, bit1=pref_cluster (0=C0,1=C1) */
++__bpf_kfunc u64 scx_bpf_chaos_causal_hint(u32 tgid)
++{
++	u64 until;
++	u32 pred;
++
++	if (!tgid)
++		return 0;
++	until = READ_ONCE(chaos_soc_ctrl.causal_pred_until_ns);
++	if (!until || ktime_get_ns() >= until)
++		return 0;
++	smp_rmb();
++	pred = READ_ONCE(chaos_soc_ctrl.causal_pred_tgid);
++	if (pred != tgid)
++		return 0;
++	return 1ULL | (((u64)READ_ONCE(chaos_soc_ctrl.causal_pref_cluster) & 1ULL) << 1);
+ }
+ 
+ /**
+@@ -7741,6 +7764,7 @@
+ BTF_ID_FLAGS(func, scx_bpf_chaos_frame_hint)
+ BTF_ID_FLAGS(func, scx_bpf_chaos_soc_hint)
+ BTF_ID_FLAGS(func, scx_bpf_chaos_gpu_ctrl)
++BTF_ID_FLAGS(func, scx_bpf_chaos_causal_hint)
+ BTF_ID_FLAGS(func, scx_bpf_cpu_rq)
+ BTF_ID_FLAGS(func, scx_bpf_locked_rq, KF_RET_NULL)
+ BTF_ID_FLAGS(func, scx_bpf_cpu_curr, KF_RET_NULL | KF_RCU_PROTECTED)
+diff --git a/drivers/input/input.c b/drivers/input/input.c
+--- a/drivers/input/input.c
++++ b/drivers/input/input.c
+@@ -19,6 +19,7 @@
+ #include <linux/major.h>
+ #include <linux/proc_fs.h>
+ #include <linux/sched.h>
++#include <linux/chaos_causal.h>
+ #include <linux/seq_file.h>
+ #include <linux/pm.h>
+ #include <linux/poll.h>
+@@ -368,6 +369,9 @@
+ 			add_input_randomness(type, code, value);
+ 
+ 		input_event_dispose(dev, disposition, type, code, value);
++		if (type == EV_SYN && code == SYN_REPORT &&
++		    test_bit(ABS_MT_POSITION_X, dev->absbit))
++			chaos_causal_on_trigger(0, CHAOS_CAUSAL_TOUCH);
+ 	}
+ }
+ 
+diff --git a/drivers/android/binder/rust_binder_hooks.c b/drivers/android/binder/rust_binder_hooks.c
+--- a/drivers/android/binder/rust_binder_hooks.c
++++ b/drivers/android/binder/rust_binder_hooks.c
+@@ -8,6 +8,7 @@
+ 
+ #include "rust_binder.h"
+ #include "rust_binder_hooks.h"
++#include <linux/chaos_causal.h>
+ #include "../binder_internal.h"
+ 
+ /*
+@@ -90,6 +91,7 @@
+ 			  u32 flags, u32 code,
+ 			  unsigned long data_ptr, size_t data_size)
+ {
++	chaos_causal_on_binder(src_tsk, target_tsk, flags);
+ 	if (trace_android_vh_binder_trans_enabled())
+ 		rust_binder_vh_trans_slow(target_tsk, target_pid, src_tsk, src_pid,
+ 					  flags, code, data_ptr, data_size);
+diff --git a/include/linux/markov_prefault.h b/include/linux/markov_prefault.h
+--- a/include/linux/markov_prefault.h
++++ b/include/linux/markov_prefault.h
+@@ -11,6 +11,7 @@
+ 
+ DECLARE_STATIC_KEY_TRUE(markov_prefault_key);
+ void __markov_on_file_fault(struct file *file, pgoff_t index, bool major);
++void markov_causal_spec_prefetch(pid_t tgid, dev_t dev, unsigned long ino, u32 cluster);
+ 
+ static inline void markov_on_file_fault(struct file *file, pgoff_t index,
+ 					bool major)
+@@ -25,6 +26,10 @@
+ 					bool major)
+ {
+ }
++static inline void markov_causal_spec_prefetch(pid_t tgid, dev_t dev,
++					       unsigned long ino, u32 cluster)
++{
++}
+ 
+ #endif /* CONFIG_MARKOV_PREFAULT */
+ #endif /* _LINUX_MARKOV_PREFAULT_H */
+diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
+--- a/mm/markov_prefault.c
++++ b/mm/markov_prefault.c
+@@ -12,6 +12,11 @@
+  */
+ #include <linux/atomic.h>
+ #include <linux/chaos_soc.h>
++#include <linux/chaos_causal.h>
++#include <linux/mm_types.h>
++#include <linux/pid.h>
++#include <linux/pid_namespace.h>
++#include <linux/sched/mm.h>
+ #include <linux/file.h>
+ #include <linux/fs.h>
+ #include <linux/hash.h>
+@@ -377,6 +382,8 @@
+ 
+ 	/* Verify useful hits on cached minor faults too (O(64) L1-hot scan). */
+ 	mk_spec_check_hit(dev, ino, cur_cl, now);
++	if (major)
++		chaos_causal_on_fault((u32)current->tgid, dev, ino, cur_cl, false);
+ 
+ 	/* Per-(tgid, dev, ino) lockless tracker prevents multi-file clobbering. */
+ 	hidx = (u32)hash_64(((u64)current->tgid << 32) ^ ((u64)dev << 16) ^ (u64)ino, 8);
+@@ -598,4 +605,76 @@
+ 		MK_SHARDS, MK_SETS_PER_SHARD * MK_WAYS);
+ 	return 0;
+ }
++/*
++ * M20 Causal-DAG speculative 64KB ContPTE prefetch (sleepable C0 worker only).
++ * Uses non-blocking mmap_read_trylock + get_file_active: zero held file refs,
++ * zero UAF, never blocks concurrent UI mmap/munmap.
++ */
++void markov_causal_spec_prefetch(pid_t tgid, dev_t dev, unsigned long ino,
++				 u32 cluster)
++{
++	struct pid *pid_s;
++	struct task_struct *tsk;
++	struct mm_struct *mm;
++	struct file *target = NULL;
++	struct vm_area_struct *vma;
++	unsigned int scanned = 0;
++
++	if (!static_branch_likely(&markov_prefault_key) || !mk_wq || tgid <= 0)
++		return;
++	if (atomic_read(&mk_inflight) >= MK_MAX_INFLIGHT)
++		return;
++
++	rcu_read_lock();
++	pid_s = find_pid_ns(tgid, &init_pid_ns);
++	tsk = pid_s ? get_pid_task(pid_s, PIDTYPE_TGID) : NULL;
++	rcu_read_unlock();
++	if (!tsk)
++		return;
++	mm = get_task_mm(tsk);
++	put_task_struct(tsk);
++	if (!mm)
++		return;
++
++	if (mmap_read_trylock(mm)) {
++		VMA_ITERATOR(vmi, mm, 0);
++		for_each_vma(vmi, vma) {
++			struct file *f = vma->vm_file;
++			struct inode *in;
++
++			if (++scanned > 96U)
++				break;
++			if (!f)
++				continue;
++			in = file_inode(f);
++			if (in->i_ino == ino && in->i_sb->s_dev == dev) {
++				target = get_file_active(&vma->vm_file);
++				break;
++			}
++		}
++		mmap_read_unlock(mm);
++	}
++	mmput(mm);
++	if (!target)
++		return;
++
++	{
++		struct address_space *mapping = target->f_mapping;
++		pgoff_t dst_pgoff = (pgoff_t)cluster << MK_CONTPTE_ORDER;
++		struct file_ra_state ra = {
++			.ra_pages = MK_CONTPTE_PAGES,
++			.size = MK_CONTPTE_PAGES,
++			.order = MK_CONTPTE_ORDER,
++		};
++
++		if (mapping && !xa_load(&mapping->i_pages, dst_pgoff)) {
++			DEFINE_READAHEAD(ractl, target, &ra, mapping, dst_pgoff);
++			mk_spec_record(dev, ino, cluster);
++			page_cache_ra_order(&ractl, &ra);
++			atomic64_inc(&mk_stat_issued);
++		}
++	}
++	fput(target);
++}
++EXPORT_SYMBOL_GPL(markov_causal_spec_prefetch);
+ late_initcall(markov_prefault_init);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -49,6 +49,7 @@
+ #include <linux/hugetlb.h>
+ #include <linux/mman.h>
+ #include <linux/swap.h>
++#include <linux/chaos_causal.h>
+ #include <linux/highmem.h>
+ #include <linux/pagemap.h>
+ #include <linux/memremap.h>
+@@ -4758,6 +4759,8 @@
+ 	entry = pte_to_swp_entry(vmf->orig_pte);
+ 	if (unlikely(non_swap_entry(entry))) {
+ 		if (is_memcomp_entry(entry)) {
++			chaos_causal_on_fault((u32)current->tgid, 0, 0,
++					      (u32)(vmf->address >> 16), true);
+ 			ret = memcomp_load(vmf, NULL);
+ 		} else if (is_migration_entry(entry)) {
+ 			migration_entry_wait(vma->vm_mm, vmf->pmd,
