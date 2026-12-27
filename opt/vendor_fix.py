@@ -1004,6 +1004,15 @@ FIXES = [
      "\t\treq.freq = chaos_gpu_pwrlevel_to_gmu_idx(adreno_dev, gpu_pwrlevel, false);\n"
      "\t}\n",
      "chaos_gpu_pwrlevel_to_gmu_idx(adreno_dev, gpu_pwrlevel, false)"),
+    _ins("**/graphics-kernel/adreno_gen8_gmu.c",
+         "\t\tWARN(1, \"OOB request %s timed out\\n\", oob_to_str(req));\n"
+         "\t\tret = -ETIMEDOUT;\n", "",
+         "\t\t/* op13 fork: chaos M22 rollback shadow UV on GMU OOB stall (opt/vendor_fix.py) */\n"
+         "\t\t{\n"
+         "\t\t\textern void chaos_gpu_uv_fault_rollback(struct adreno_device *adreno_dev);\n"
+         "\t\t\tchaos_gpu_uv_fault_rollback(adreno_dev);\n"
+         "\t\t}\n",
+         "chaos M22 rollback shadow UV on GMU OOB stall"),
     # M20 (Peak B): KGSL causal submit tracker + Gen8-GMU-native SLUMBER pre-wake via adreno_touch_wake
     _ins("**/graphics-kernel/kgsl.c",
          '#include "kgsl_pool.h"\n', "",

@@ -11,9 +11,11 @@ use std::path::Path;
 pub const CHAOS_GPU_UV_PATH: &str = "/sys/class/kgsl/kgsl-3d0/chaos_gpu_uv";
 pub const CHAOS_GPU_SHADOW_CONF: &str = "/data/adb/chaos/gpu_shadow_table.conf";
 
-const SURF_THERM_SAFE_C: f64 = 46.0;
-const SURF_THERM_UV_C: f64 = 42.0;
-const SURF_DIDT_RAMP_PCT: i32 = 45;
+// Adreno 830 silicon die (`gpuss-*`) thermal thresholds (not chassis skin temp).
+const SURF_THERM_SAFE_C: f64 = 76.0;
+const SURF_THERM_UV_C: f64 = 70.0;
+const SURF_DIDT_RAMP_PCT: i32 = 55;
+const SURF_DIDT_LOW_BASE_PCT: u32 = 35;
 const SURF_DIDT_HOLD_NS: u64 = 1_500_000_000;
 const SURF_LEARN_COOLDOWN_NS: u64 = 5_000_000_000;
 const SURF_RECENT_WINDOW_NS: u64 = 60_000_000_000;
@@ -408,8 +410,9 @@ impl ShadowGpuSurfer {
             }
         }
 
+        let prev_busy = self.prev_gpu_busy;
         let ramp = if self.has_prev_busy {
-            gpu_busy_pct as i32 - self.prev_gpu_busy as i32
+            gpu_busy_pct as i32 - prev_busy as i32
         } else {
             0
         };
@@ -426,8 +429,8 @@ impl ShadowGpuSurfer {
             };
         }
 
-        // Sudden di/dt spike -> immediate SAFE slot pre-arm hold window.
-        if ramp >= SURF_DIDT_RAMP_PCT {
+        // Sudden idle->burst di/dt spike -> immediate SAFE slot pre-arm hold window.
+        if prev_busy <= SURF_DIDT_LOW_BASE_PCT && ramp >= SURF_DIDT_RAMP_PCT {
             self.safe_until_ns = now_ns.saturating_add(SURF_DIDT_HOLD_NS);
         }
 
@@ -539,31 +542,31 @@ mod tests {
         let on = parse_gpu_uv_snapshot(&sample_sysfs(true, false, 0, 352, 320));
         // Cool steady load -> enter EXTREME-UV (surf 1).
         assert_eq!(
-            s.decide(1_000_000_000, Some(&on), 36.0, 40, 900, true),
+            s.decide(1_000_000_000, Some(&on), 52.0, 40, 900, true),
             Some(SurfAction::Surf(true))
         );
-        // Mid-band hysteresis (44C) -> stay in EXTREME-UV.
-        assert_eq!(s.decide(1_200_000_000, None, 44.0, 45, 900, true), None);
-        // Thermal cliff (>= 46C) -> immediate SAFE (surf 0).
+        // Mid-band hysteresis (73C die) -> stay in EXTREME-UV.
+        assert_eq!(s.decide(1_200_000_000, None, 73.0, 45, 900, true), None);
+        // Die thermal cliff (>= 76C) -> immediate SAFE (surf 0).
         assert_eq!(
-            s.decide(1_300_000_000, None, 46.5, 50, 900, true),
+            s.decide(1_300_000_000, None, 76.5, 50, 900, true),
             Some(SurfAction::Surf(false))
         );
-        // Still warm (43C > 42C) -> stay SAFE.
-        assert_eq!(s.decide(1_500_000_000, None, 43.0, 50, 900, true), None);
-        // Cooled to <= 42C -> return to EXTREME-UV (surf 1).
+        // Still warm (72C > 70C) -> stay SAFE.
+        assert_eq!(s.decide(1_500_000_000, None, 72.0, 50, 900, true), None);
+        // Cooled to <= 70C -> return to EXTREME-UV (surf 1).
         assert_eq!(
-            s.decide(1_800_000_000, None, 41.5, 40, 1100, true),
+            s.decide(1_800_000_000, None, 68.5, 25, 1100, true),
             Some(SurfAction::Surf(true))
         );
-        // Sudden di/dt spike (+50% busy ramp) -> immediate SAFE hold for 1.5s.
+        // Sudden idle->burst di/dt spike (25% -> 90%, +65%) -> immediate SAFE hold for 1.5s.
         assert_eq!(
-            s.decide(2_000_000_000, None, 38.0, 90, 1100, true),
+            s.decide(2_000_000_000, None, 58.0, 90, 1100, true),
             Some(SurfAction::Surf(false))
         );
-        assert_eq!(s.decide(2_500_000_000, None, 38.0, 90, 1100, true), None);
+        assert_eq!(s.decide(2_500_000_000, None, 58.0, 90, 1100, true), None);
         assert_eq!(
-            s.decide(3_600_000_000, None, 38.0, 88, 1100, true),
+            s.decide(3_600_000_000, None, 58.0, 88, 1100, true),
             Some(SurfAction::Surf(true))
         );
     }

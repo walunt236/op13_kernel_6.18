@@ -516,6 +516,8 @@ class TestVendorFix(unittest.TestCase):
                 "\t\t\tpwr->default_pwrlevel - 1;\n"
                 "\tif (gpu_pwrlevel < table->gpu_level_num - 1)\n"
                 "\t\treq.freq = table->gpu_level_num - gpu_pwrlevel - 1;\n"
+                "\t\tWARN(1, \"OOB request %s timed out\\n\", oob_to_str(req));\n"
+                "\t\tret = -ETIMEDOUT;\n"
             ),
             "vendor/qcom/opensource/graphics-kernel/kgsl.c": (
                 "#include \"kgsl_pool.h\"\n"
@@ -689,7 +691,7 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 61 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 62 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
             rpmh_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_rpmh.c").read_text()
