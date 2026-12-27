@@ -7,8 +7,8 @@ use crate::abi::{
     CHAOS_MPC_F_THERM_GUARD,
 };
 use crate::energy::{
-    bus_rail_power_mw, freq_elasticity, EnergyModel, RLS_STATE_PATH, SM8750_DDR_OPPS_MHZ,
-    SM8750_LLCC_OPPS_MHZ,
+    bus_rail_power_mw, freq_elasticity, oled_display_power_mw, EnergyModel, RLS_STATE_PATH,
+    SM8750_DDR_OPPS_MHZ, SM8750_LLCC_OPPS_MHZ,
 };
 use crate::frame::{Bottleneck, FrameClosedLoop, FrameControlOut, FrameInput, FramePackedSummary};
 use crate::sensors::TickTelemetry;
@@ -74,10 +74,13 @@ pub struct MpcController {
     saved_rls_updates: u64,
     // 1Hz fuel-gauge synchronized RLS accumulator (prevents 10Hz-vs-1Hz lag corruption).
     rls_phi_sum: [f64; crate::energy::RLS_DIM],
+    rls_off_sum: f64,
     rls_phi_n: u32,
     rls_c01_min: f64,
     rls_c01_max: f64,
     rls_prev_meas_mw: f64,
+    last_ddr_idx: usize,
+    last_llcc_idx: usize,
     // Display/suspend sampling hygiene (prevents screen-off & OLED step bias in RLS).
     prev_screen_on: bool,
     prev_brightness_norm: f64,
@@ -114,10 +117,13 @@ impl MpcController {
             prev_lut: ChaosMpcLut::default(),
             saved_rls_updates,
             rls_phi_sum: [0.0; crate::energy::RLS_DIM],
+            rls_off_sum: 0.0,
             rls_phi_n: 0,
             rls_c01_min: f64::MAX,
             rls_c01_max: 0.0,
             rls_prev_meas_mw: 0.0,
+            last_ddr_idx: 0,
+            last_llcc_idx: 0,
             prev_screen_on: true,
             prev_brightness_norm: 0.5,
             bl_settle_ticks: 0,
@@ -132,6 +138,7 @@ impl MpcController {
 
     pub fn reset_rls_window(&mut self) {
         self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
+        self.rls_off_sum = 0.0;
         self.rls_phi_n = 0;
         self.rls_c01_min = f64::MAX;
         self.rls_c01_max = 0.0;
@@ -218,7 +225,13 @@ impl MpcController {
             tel.ipc,
             tel.mem_stall_frac,
         );
-        let pred_mw = self.em.predict_mw(&phi);
+        let bus_traffic = (0.12 * (tel.c0_busy_cores + tel.c1_busy_cores)
+            + 0.35 * tel.mem_stall_frac
+            + (tel.gpu_busy_pct as f64 / 200.0))
+            .clamp(0.05, 1.0);
+        let offset_mw = oled_display_power_mw(tel.screen_on, tel.brightness_norm)
+            + bus_rail_power_mw(self.last_ddr_idx, self.last_llcc_idx, bus_traffic);
+        let pred_mw = self.em.predict_total_mw(&phi, offset_mw);
         let rls_allowed = tel.power.discharging
             && tel.power.meas_power_mw > 150.0
             && tel.screen_on
@@ -229,13 +242,14 @@ impl MpcController {
             for i in 0..crate::energy::RLS_DIM {
                 self.rls_phi_sum[i] += phi[i];
             }
+            self.rls_off_sum += offset_mw;
             self.rls_phi_n += 1;
             self.rls_c01_min = self.rls_c01_min.min(c01);
             self.rls_c01_max = self.rls_c01_max.max(c01);
 
             // Fuel gauge (battery/current_now) refreshes at ~1Hz (~10 ticks of 100ms).
-            // Update RLS once per ~1s window using 1s-averaged phi, rejecting workload step-edges
-            // where the fuel gauge's 1s integration window still lags behind CPU state.
+            // Update RLS once per ~1s window using 1s-averaged phi + OLED/bus offset, rejecting
+            // workload step-edges where the fuel gauge's 1s integration window lags behind CPU state.
             let fg_changed = self.rls_prev_meas_mw > 0.0
                 && (tel.power.meas_power_mw - self.rls_prev_meas_mw).abs() > 2.0;
             if self.rls_phi_n >= 10 || (fg_changed && self.rls_phi_n >= 7) {
@@ -244,14 +258,21 @@ impl MpcController {
                 for i in 0..crate::energy::RLS_DIM {
                     phi_avg[i] = self.rls_phi_sum[i] / n;
                 }
+                let off_avg = self.rls_off_sum / n;
                 let avg_c01 = phi_avg[0] + phi_avg[1];
                 let phi_steady = (self.rls_c01_max - self.rls_c01_min) <= 0.45 * avg_c01 + 140.0;
                 let fg_steady = self.rls_prev_meas_mw <= 0.0
                     || (tel.power.meas_power_mw - self.rls_prev_meas_mw).abs() <= 900.0;
                 if phi_steady && fg_steady {
-                    let _ = self.em.update_rls(&phi_avg, tel.power.meas_power_mw, true);
+                    let _ = self.em.update_rls_with_offset(
+                        &phi_avg,
+                        tel.power.meas_power_mw,
+                        off_avg,
+                        true,
+                    );
                 }
                 self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
+                self.rls_off_sum = 0.0;
                 self.rls_phi_n = 0;
                 self.rls_c01_min = f64::MAX;
                 self.rls_c01_max = 0.0;
@@ -259,6 +280,7 @@ impl MpcController {
             }
         } else {
             self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
+            self.rls_off_sum = 0.0;
             self.rls_phi_n = 0;
             self.rls_c01_min = f64::MAX;
             self.rls_c01_max = 0.0;
@@ -379,12 +401,13 @@ impl MpcController {
         // 5. Coupled-rail C0 <-> C1 marginal-energy LUT synthesis across [sib_bucket][mclass].
         let mut c1_promo_util = self.solve_c1_promo_matrix(tel);
         if cpu_frame_boost > 0.0 {
-            let promo_drop = (40.0 * cpu_frame_boost).round() as u16;
+            let bal_drop = (85.0 * cpu_frame_boost).round() as u16;
+            let cmp_drop = (55.0 * cpu_frame_boost).round() as u16;
             for s in 0..4 {
                 c1_promo_util[s][CHAOS_MCLASS_BALANCED] =
-                    c1_promo_util[s][CHAOS_MCLASS_BALANCED].saturating_sub(promo_drop).max(500);
+                    c1_promo_util[s][CHAOS_MCLASS_BALANCED].saturating_sub(bal_drop).max(460);
                 c1_promo_util[s][CHAOS_MCLASS_COMPUTE] =
-                    c1_promo_util[s][CHAOS_MCLASS_COMPUTE].saturating_sub(promo_drop).max(460);
+                    c1_promo_util[s][CHAOS_MCLASS_COMPUTE].saturating_sub(cmp_drop).max(440);
             }
         }
         if tel.touch_active && self.dual_therm < 0.55 {
@@ -441,7 +464,7 @@ impl MpcController {
             0.0
         };
         if cpu_frame_boost > 0.0 && self.dual_therm < 0.6 {
-            raw_t0_floor = (raw_t0_floor.max(180.0) + 90.0 * cpu_frame_boost).min(380.0);
+            raw_t0_floor = (raw_t0_floor.max(240.0) + 130.0 * cpu_frame_boost).min(420.0);
         } else if fctl.actuate
             && fctl.pareto_trim > 0.0
             && raw_t0_floor > 0.0
@@ -462,6 +485,9 @@ impl MpcController {
             && !(fctl.actuate && fctl.pareto_trim >= 0.35)
         {
             (280.0 + 40.0 * self.dual_lat).clamp(260.0, 360.0)
+        } else if f_target_fps >= 90 && cpu_frame_boost >= 0.35 && self.dual_therm < 0.45 {
+            // Pre-warm C1 Prime on severe 120Hz UI CPU jank so promoted UI threads don't cold-wake at 1.02GHz.
+            220.0
         } else {
             0.0
         };
@@ -614,6 +640,8 @@ impl MpcController {
         // M18: 4-rail Lagrangian DDR + LLCC solver (explicit discrete OPPs + memlat/bwmon cliff ceiling)
         // and dynamic Prime C1 sanctuary flag (active under heavy game / frame jank pressure).
         let (ddr_idx, llcc_idx, ddr_ceil_p1, llcc_ceil_p1) = self.solve_bus_rails(tel, regime, &fctl);
+        self.last_ddr_idx = ddr_idx as usize;
+        self.last_llcc_idx = llcc_idx as usize;
         let c1_sanctuary = (regime == REGIME_GAME && (tel.gpu_busy_pct >= 45 || fctl.active))
             || (fctl.actuate && fctl.jank_severity >= 0.25);
 
@@ -1874,5 +1902,77 @@ mod tests {
             bpf.contains("(now - lbt) >= 1350000000ULL"),
             "BPF task_is_gpu_bound must match sensors.rs 1.35s KGSL freshness window"
         );
+        assert!(
+            bpf.contains("STAT_LOCK_FUTEX_HANDOFF"),
+            "REGRESSION: BPF must increment STAT_LOCK_FUTEX_HANDOFF on userspace futex owner hit"
+        );
+        assert!(
+            !bpf.contains("tctx->tier == TIER_INTERACTIVE || tctx->vendor_hot"),
+            "REGRESSION: cur_is_lock_vip must check t0_direct (not diluted tier==T0)"
+        );
+        assert!(
+            MPC_LEASE_NS >= 1_000_000_000,
+            "MPC screen-on lease must be >= 1.0s to absorb PMIC glink read jitter"
+        );
+    }
+
+    #[test]
+    fn test_120hz_ui_cpu_jank_boosts_c1_promo_and_prewarms_c1() {
+        use crate::abi::ChaosFrameSample;
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Warm up 120fps UI context cleanly, then inject severe CPU-bound 120Hz jank (~18ms frames).
+        let mut t = base_tel();
+        t.frame_obs_attached = true;
+        t.m12_enabled = true;
+        t.gpu_busy_pct = 20;
+        let mut seq = 1u64;
+        let mut clean = mpc.step(&t);
+        for _ in 0..20 {
+            t.now_ns += 100_000_000;
+            t.frame_samples = (0..12)
+                .map(|k| {
+                    seq += 1;
+                    ChaosFrameSample {
+                        seq,
+                        done_ns: t.now_ns - (11 - k) * 8_333_000,
+                        dt_us: 8_333,
+                        gpu_e2e_us: 1_500,
+                        ctx_id: 77,
+                        tgid_flags: 7726u32 | (1u32 << 25),
+                    }
+                })
+                .collect();
+            clean = mpc.step(&t);
+        }
+
+        let mut jank = clean;
+        for _ in 0..6 {
+            t.now_ns += 100_000_000;
+            t.frame_samples = (0..5)
+                .map(|k| {
+                    seq += 1;
+                    ChaosFrameSample {
+                        seq,
+                        done_ns: t.now_ns - (4 - k) * 18_500_000,
+                        dt_us: 18_500,
+                        gpu_e2e_us: 2_000,
+                        ctx_id: 77,
+                        tgid_flags: 7726u32 | (1u32 << 25),
+                    }
+                })
+                .collect();
+            jank = mpc.step(&t);
+        }
+        assert!(
+            jank.c1_promo_util[0][CHAOS_MCLASS_BALANCED] + 30 < clean.c1_promo_util[0][CHAOS_MCLASS_BALANCED],
+            "120Hz CPU jank must decisively lower solo BALANCED C1 promo: clean={} jank={}",
+            clean.c1_promo_util[0][CHAOS_MCLASS_BALANCED],
+            jank.c1_promo_util[0][CHAOS_MCLASS_BALANCED]
+        );
+        assert!(jank.c0_t0_floor >= 260, "120Hz CPU jank must lift T0 floor >= 260: got {}", jank.c0_t0_floor);
+        assert!(jank.c1_min_perf >= 150, "120Hz severe CPU jank must pre-warm C1 min: got {}", jank.c1_min_perf);
     }
 }

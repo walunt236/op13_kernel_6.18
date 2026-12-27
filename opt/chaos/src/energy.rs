@@ -86,15 +86,26 @@ pub fn bus_rail_power_mw(ddr_idx: usize, llcc_idx: usize, traffic: f64) -> f64 {
     SM8750_DDR_STATIC_2S_MW[di] + SM8750_LLCC_STATIC_2S_MW[li] + ddr_dyn + llcc_dyn
 }
 
+/// Estimate OnePlus 13 6.82" LTPO OLED panel + DPU power (mW) from normalized brightness (0..1).
+/// Stripping OLED + DDR/LLCC rail offsets before SoC RLS stops brightness/bus swings from pinning c0/leak.
+#[inline]
+pub fn oled_display_power_mw(screen_on: bool, brightness_norm: f64) -> f64 {
+    if !screen_on {
+        return 0.0;
+    }
+    let b = brightness_norm.clamp(0.0, 1.0);
+    180.0 + 1450.0 * b.powf(1.8)
+}
+
 /// Default physical parameter prior: [theta_c0, theta_c1, theta_gpu, theta_leak, theta_base_mw].
-/// Calibrated against live OnePlus 13 2S battery telemetry:
+/// Calibrated against live OnePlus 13 2S battery telemetry (with OLED + bus rails stripped):
 /// C0 @ 3.53 GHz (309.5 kEAS) ~ 1.3W/core => theta_c0 ~ 4.2 mW/kEAS;
 /// C1 @ 4.09 GHz (538.5 kEAS) ~ 2.05W/core => theta_c1 ~ 3.8 mW/kEAS;
-/// Adreno 830 + GX/DDR subsystem @ 1100 MHz 100% ~ 7.2-9.5W => theta_gpu ~ 7200 mW;
-/// Screen-on idle baseline ~ 750 mW.
-pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 7200.0, 120.0, 750.0];
-const THETA_MIN: [f64; RLS_DIM] = [2.6, 2.4, 1500.0, 30.0, 250.0];
-const THETA_MAX: [f64; RLS_DIM] = [5.8, 5.6, 12_000.0, 500.0, 2500.0];
+/// Adreno 830 + GX subsystem @ 1100 MHz 100% ~ 7.2-9.5W => theta_gpu ~ 7200 mW;
+/// Non-OLED static board/radio/PMIC idle baseline ~ 450 mW.
+pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 7200.0, 120.0, 450.0];
+const THETA_MIN: [f64; RLS_DIM] = [2.6, 2.4, 1500.0, 30.0, 120.0];
+const THETA_MAX: [f64; RLS_DIM] = [5.8, 5.6, 12_000.0, 500.0, 1800.0];
 const C1_C0_RATIO_MIN: f64 = 0.78;
 const C1_C0_RATIO_MAX: f64 = 1.15;
 const RLS_LAMBDA: f64 = 0.992;
@@ -296,6 +307,27 @@ impl EnergyModel {
         p.max(50.0)
     }
 
+    #[inline]
+    pub fn predict_total_mw(&self, phi: &[f64; RLS_DIM], offset_mw: f64) -> f64 {
+        (self.predict_mw(phi) + offset_mw.max(0.0)).max(50.0)
+    }
+
+    /// Bounded RLS update after subtracting known OLED display + DDR/LLCC bus rail power.
+    pub fn update_rls_with_offset(
+        &mut self,
+        phi: &[f64; RLS_DIM],
+        meas_power_mw: f64,
+        offset_mw: f64,
+        discharging: bool,
+    ) -> f64 {
+        let off = offset_mw.clamp(0.0, 3000.0);
+        if !discharging || meas_power_mw < 150.0 || meas_power_mw > 25_000.0 {
+            return self.predict_total_mw(phi, off);
+        }
+        let soc_meas = (meas_power_mw - off).max(150.0);
+        self.update_rls(phi, soc_meas, true) + off
+    }
+
     /// Bounded forgetting-factor RLS update. Returns predicted power before update.
     /// MUST only be called with real discharging battery power (`discharging == true`).
     pub fn update_rls(&mut self, phi: &[f64; RLS_DIM], meas_power_mw: f64, discharging: bool) -> f64 {
@@ -377,7 +409,7 @@ impl EnergyModel {
             let _ = fs::create_dir_all(parent);
         }
         let mut s = format!(
-            "v2 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
+            "v3 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
             self.rls_updates,
             self.ema_err_mw,
             self.theta[0], self.theta[1], self.theta[2], self.theta[3], self.theta[4]
@@ -402,12 +434,12 @@ impl EnergyModel {
         let mut cov = self.cov;
         let mut updates = 0u64;
         let mut ema_err = 0.0f64;
-        let mut got_v2 = false;
+        let mut got_v3 = false;
         let mut got_theta = false;
 
         for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("v2 ") {
-                got_v2 = true;
+            if let Some(rest) = line.strip_prefix("v3 ") {
+                got_v3 = true;
                 for tok in rest.split_whitespace() {
                     if let Some(v) = tok.strip_prefix("updates=") {
                         updates = v.parse().unwrap_or(0);
@@ -438,7 +470,7 @@ impl EnergyModel {
                 }
             }
         }
-        if got_v2 && got_theta {
+        if got_v3 && got_theta {
             project_silicon_coupling(&mut theta);
             for i in 0..RLS_DIM {
                 cov[i][i] = cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
@@ -625,5 +657,47 @@ mod tests {
             (5200.0..=7500.0).contains(&gpu_1100),
             "1100MHz@82% GPU power out of physical range: {gpu_1100:.1}mW"
         );
+    }
+
+    #[test]
+    fn test_rls_v3_oled_and_bus_offset_prevents_boundary_pinning() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let true_theta = [4.4, 4.0, 8100.0, 145.0, 480.0];
+
+        // 200 mixed indoor/outdoor brightness & DDR/LLCC rail steps: stripping OLED+bus offset
+        // must converge cleanly without pinning c0 to MAX or leak to MIN.
+        for step in 0..200usize {
+            let s = step as f64;
+            let phi = [
+                30.0 + 180.0 * (s * 0.31).sin().abs(),
+                10.0 + 140.0 * (s * 0.47 + 0.4).sin().abs(),
+                0.02 + 0.65 * (s * 0.23 + 0.9).cos().abs(),
+                0.6 + 1.4 * (s * 0.17).sin().abs(),
+                1.0,
+            ];
+            let br = 0.15 + 0.80 * (s * 0.13).sin().abs();
+            let ddr_idx = step % SM8750_DDR_OPPS_MHZ.len();
+            let llcc_idx = step % SM8750_LLCC_OPPS_MHZ.len();
+            let off = oled_display_power_mw(true, br) + bus_rail_power_mw(ddr_idx, llcc_idx, 0.45);
+            let true_soc: f64 = (0..RLS_DIM).map(|i| true_theta[i] * phi[i]).sum();
+            em.update_rls_with_offset(&phi, true_soc + off, off, true);
+        }
+        assert!(
+            em.theta[0] > 3.0 && em.theta[0] < 5.5,
+            "v3 RLS c0 pinned to boundary: {:?}",
+            em.theta
+        );
+        assert!(
+            em.theta[3] > 60.0 && em.theta[3] < 400.0,
+            "v3 RLS leak pinned to boundary: {:?}",
+            em.theta
+        );
+        let test_phi = [120.0, 80.0, 0.35, 1.1, 1.0];
+        let test_off = oled_display_power_mw(true, 0.70) + bus_rail_power_mw(5, 4, 0.5);
+        let true_tot = (0..RLS_DIM).map(|i| true_theta[i] * test_phi[i]).sum::<f64>() + test_off;
+        let pred_tot = em.predict_total_mw(&test_phi, test_off);
+        let rel_err = (pred_tot - true_tot).abs() / true_tot;
+        assert!(rel_err < 0.04, "v3 RLS total rel_err={rel_err:.4} pred={pred_tot:.1} true={true_tot:.1}");
     }
 }
