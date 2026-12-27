@@ -189,6 +189,7 @@ static void read_movable_orders(uint32_t *order2_out, uint32_t *order4_out)
 {
 	FILE *f = fopen("/proc/pagetypeinfo", "r");
 	char line[256];
+	uint64_t sum_o2 = 0, sum_o4_equiv = 0;
 
 	*order2_out = 0;
 	*order4_out = 0;
@@ -200,18 +201,25 @@ static void read_movable_orders(uint32_t *order2_out, uint32_t *order4_out)
 		if (!p)
 			p = strstr(line, "type Movable");
 		if (p) {
-			unsigned int o0 = 0, o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+			unsigned int o[11] = { 0 };
+			int n;
 
 			p = strstr(p, "Movable");
-			if (p && sscanf(p + 7, "%u %u %u %u %u",
-					&o0, &o1, &o2, &o3, &o4) == 5) {
-				*order2_out = o2;
-				*order4_out = o4;
-				break;
+			if (!p)
+				continue;
+			n = sscanf(p + 7, "%u %u %u %u %u %u %u %u %u %u %u",
+				   &o[0], &o[1], &o[2], &o[3], &o[4], &o[5],
+				   &o[6], &o[7], &o[8], &o[9], &o[10]);
+			if (n >= 5) {
+				sum_o2 += o[2];
+				for (int k = 4; k < n && k <= 10; k++)
+					sum_o4_equiv += ((uint64_t)o[k]) << (k - 4);
 			}
 		}
 	}
 	fclose(f);
+	*order2_out = sum_o2 > UINT32_MAX ? UINT32_MAX : (uint32_t)sum_o2;
+	*order4_out = sum_o4_equiv > UINT32_MAX ? UINT32_MAX : (uint32_t)sum_o4_equiv;
 }
 
 static void read_vmstat_mm(uint64_t *cfail, uint64_t *cscan, uint64_t *astall)
@@ -272,13 +280,15 @@ static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
 
 	bool fb_high = d_64tot >= 16 && (d_f64 * 100ULL >= d_64tot * 8ULL);
 	bool fb_low = d_64tot == 0 || (d_f64 * 100ULL < d_64tot * 4ULL);
-	bool bad = (mov_o4 < 32) || (d_cfail > 0) || (d_cscan > 16384ULL) ||
-		   (d_astall > 0) || fb_high;
+	/* Trigger STRESSED strictly on real compaction/allocation/fallback stress.
+	 * Transient mov_o2/mov_o4 dips under 16kB=always with zero stalls are normal
+	 * buddy turnover and must NOT disable proactive compaction (which self-deadlocks). */
+	bool bad = (d_cfail > 0) || (d_cscan > 16384ULL) || (d_astall > 0) || fb_high;
 
 	if (!g->inited) {
-		g->stressed = (mov_o4 < 256);
-		g->stress_until_ms = g->stressed ? (now + 60000ULL) : 0;
-		m13_apply_mm_mode(g->stressed);
+		g->stressed = false;
+		g->stress_until_ms = 0;
+		m13_apply_mm_mode(false);
 		g->inited = true;
 	} else if (bad) {
 		if (!g->stressed) {
@@ -287,7 +297,7 @@ static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
 			m13_apply_mm_mode(true);
 		}
 		g->stress_until_ms = now + 60000ULL;
-	} else if (g->stressed && now >= g->stress_until_ms && mov_o4 >= 256 && fb_low) {
+	} else if (g->stressed && now >= g->stress_until_ms && fb_low) {
 		g->stressed = false;
 		g->promotions++;
 		m13_apply_mm_mode(false);

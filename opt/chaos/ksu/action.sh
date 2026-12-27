@@ -32,10 +32,10 @@ else
 fi
 
 echo "$NEXT" > "$PROF_FILE"
-if [ "$CUR_STATE" = "enabled" ]; then
+if [ "$CUR_STATE" = "enabled" ] && pidof chaos >/dev/null 2>&1; then
   "$BIN" profile "$NEXT"
 else
-  "$BIN" start "$NEXT"
+  "$BIN" guard --daemon "$NEXT"
 fi
 
 echo "=== Chaos Suite v11.0 ==="

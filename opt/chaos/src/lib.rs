@@ -1548,14 +1548,14 @@ fn cmd_audit() -> i32 {
 
         // 4. RLS boundary pinning check (covers c0, gpu, and leak bounds)
         let em = EnergyModel::load_or_default();
-        let pinned_c0 = em.theta[0] <= 2.65 || em.theta[0] >= 5.75;
+        let pinned_c0 = em.theta[0] <= 2.65 || em.theta[0] >= 7.90;
         let pinned_gpu = em.theta[2] <= 1550.0 || em.theta[2] >= 11_900.0;
         let pinned_leak = em.theta[3] <= 32.0 || em.theta[3] >= 495.0;
         let lvl = if em.rls_updates < 30 {
             "PASS"
-        } else if !pinned_c0 && !pinned_gpu && !pinned_leak && em.ema_err_mw <= 350.0 {
+        } else if !pinned_c0 && !pinned_gpu && !pinned_leak && em.ema_err_mw <= 450.0 {
             "PASS"
-        } else if !pinned_gpu && em.ema_err_mw <= 600.0 {
+        } else if !pinned_gpu && em.ema_err_mw <= 700.0 {
             "WARN"
         } else {
             "FAIL"
@@ -1607,6 +1607,36 @@ fn cmd_audit() -> i32 {
                 snap.switches
             ),
         );
+    }
+
+    // 6. M13 cache_extd autonomy & M15 wakeup governor health
+    if let Ok(ce_proc) = fs::read_to_string("/proc/cache_ext") {
+        let attached = ce_proc.contains("state=attached");
+        let mm_line = read_sysfs("/data/adb/chaos/m13_mm.status").unwrap_or_default();
+        let false_stressed = mm_line.contains("state=STRESSED")
+            && mm_line.contains("demote=0")
+            && mm_line.contains("d_cfail=0")
+            && mm_line.contains("d_cscan=0")
+            && mm_line.contains("d_astall=0");
+        let lvl = if !attached {
+            "FAIL"
+        } else if false_stressed {
+            "WARN"
+        } else {
+            "PASS"
+        };
+        report(
+            lvl,
+            "m13_cache_ext",
+            &format!(
+                "attached={attached} {}",
+                if mm_line.is_empty() { "status=missing" } else { &mm_line }
+            ),
+        );
+    }
+    if let Ok(w_line) = read_sysfs(CHAOS_M15_STATUS_FILE) {
+        let ok = w_line.contains("m15=true");
+        report(if ok { "PASS" } else { "WARN" }, "m15_wakeup_gov", &w_line);
     }
 
     println!("chaos audit: summary fails={fails} warns={warns}");

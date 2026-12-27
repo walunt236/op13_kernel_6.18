@@ -105,7 +105,7 @@ pub fn oled_display_power_mw(screen_on: bool, brightness_norm: f64) -> f64 {
 /// Non-OLED static board/radio/PMIC idle baseline ~ 450 mW.
 pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 7200.0, 120.0, 450.0];
 const THETA_MIN: [f64; RLS_DIM] = [2.6, 2.4, 1500.0, 30.0, 120.0];
-const THETA_MAX: [f64; RLS_DIM] = [5.8, 5.6, 12_000.0, 500.0, 1800.0];
+const THETA_MAX: [f64; RLS_DIM] = [8.0, 7.5, 12_000.0, 500.0, 1800.0];
 const C1_C0_RATIO_MIN: f64 = 0.78;
 const C1_C0_RATIO_MAX: f64 = 1.15;
 const RLS_LAMBDA: f64 = 0.992;

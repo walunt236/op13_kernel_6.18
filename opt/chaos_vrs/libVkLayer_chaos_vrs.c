@@ -37,8 +37,10 @@
 #define LAYER_DESC	"Chaos M14 Frame-Closed-Loop Hardware VRS Layer"
 #define MAX_INST	16
 #define MAX_DEV		16
-#define PIPE_TBL_SIZE	4096U /* power of 2 */
+#define PIPE_TBL_SIZE	16384U /* power of 2; accommodates UE4/UE5 PSO counts */
 #define PIPE_TBL_MASK	(PIPE_TBL_SIZE - 1U)
+#define PIPE_PROBE_MAX	32U
+#define PIPE_TOMBSTONE	(~0ULL)
 
 #define VK_EXPORT __attribute__((visibility("default")))
 
@@ -65,6 +67,7 @@ struct inst_slot {
 struct dev_slot {
 	void *key;
 	bool vrs_ready;
+	pthread_mutex_t pipe_lock;
 	PFN_vkGetDeviceProcAddr gdpa;
 	PFN_vkDestroyDevice DestroyDevice;
 	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
@@ -180,44 +183,66 @@ static inline uint32_t hash_u64(uint64_t h)
 
 static void pipe_tbl_put(struct dev_slot *d, uint64_t h, uint8_t is_3d)
 {
-	if (!h)
+	if (!h || h == PIPE_TOMBSTONE)
 		return;
+	pthread_mutex_lock(&d->pipe_lock);
 	uint32_t idx = hash_u64(h);
-	for (uint32_t probe = 0; probe < 16; probe++) {
-		struct pipe_entry *e = &d->pipes[(idx + probe) & PIPE_TBL_MASK];
+	int first_tomb = -1;
+	for (uint32_t probe = 0; probe < PIPE_PROBE_MAX; probe++) {
+		uint32_t pos = (idx + probe) & PIPE_TBL_MASK;
+		struct pipe_entry *e = &d->pipes[pos];
 		uint64_t cur = atomic_load_explicit(&e->handle, memory_order_relaxed);
-		if (cur == 0 || cur == h) {
+		if (cur == h) {
 			atomic_store_explicit(&e->is_3d_vrs, is_3d, memory_order_relaxed);
-			atomic_store_explicit(&e->handle, h, memory_order_release);
+			pthread_mutex_unlock(&d->pipe_lock);
+			return;
+		}
+		if (cur == PIPE_TOMBSTONE) {
+			if (first_tomb < 0)
+				first_tomb = (int)pos;
+			continue;
+		}
+		if (cur == 0) {
+			uint32_t dst = first_tomb >= 0 ? (uint32_t)first_tomb : pos;
+			atomic_store_explicit(&d->pipes[dst].is_3d_vrs, is_3d, memory_order_relaxed);
+			atomic_store_explicit(&d->pipes[dst].handle, h, memory_order_release);
+			pthread_mutex_unlock(&d->pipe_lock);
 			return;
 		}
 	}
-	/* Overwrite base slot on rare collision burst. */
-	atomic_store_explicit(&d->pipes[idx].is_3d_vrs, is_3d, memory_order_relaxed);
-	atomic_store_explicit(&d->pipes[idx].handle, h, memory_order_release);
+	uint32_t dst = first_tomb >= 0 ? (uint32_t)first_tomb : idx;
+	atomic_store_explicit(&d->pipes[dst].is_3d_vrs, is_3d, memory_order_relaxed);
+	atomic_store_explicit(&d->pipes[dst].handle, h, memory_order_release);
+	pthread_mutex_unlock(&d->pipe_lock);
 }
 
 static void pipe_tbl_del(struct dev_slot *d, uint64_t h)
 {
-	if (!h)
+	if (!h || h == PIPE_TOMBSTONE)
 		return;
+	pthread_mutex_lock(&d->pipe_lock);
 	uint32_t idx = hash_u64(h);
-	for (uint32_t probe = 0; probe < 16; probe++) {
+	for (uint32_t probe = 0; probe < PIPE_PROBE_MAX; probe++) {
 		struct pipe_entry *e = &d->pipes[(idx + probe) & PIPE_TBL_MASK];
-		if (atomic_load_explicit(&e->handle, memory_order_acquire) == h) {
+		uint64_t cur = atomic_load_explicit(&e->handle, memory_order_relaxed);
+		if (cur == h) {
+			atomic_store_explicit(&e->handle, PIPE_TOMBSTONE, memory_order_release);
 			atomic_store_explicit(&e->is_3d_vrs, 0, memory_order_relaxed);
-			atomic_store_explicit(&e->handle, 0, memory_order_release);
+			pthread_mutex_unlock(&d->pipe_lock);
 			return;
 		}
+		if (cur == 0)
+			break;
 	}
+	pthread_mutex_unlock(&d->pipe_lock);
 }
 
 static inline bool pipe_tbl_is_3d(struct dev_slot *d, uint64_t h)
 {
-	if (!h)
+	if (!h || h == PIPE_TOMBSTONE)
 		return false;
 	uint32_t idx = hash_u64(h);
-	for (uint32_t probe = 0; probe < 16; probe++) {
+	for (uint32_t probe = 0; probe < PIPE_PROBE_MAX; probe++) {
 		struct pipe_entry *e = &d->pipes[(idx + probe) & PIPE_TBL_MASK];
 		uint64_t cur = atomic_load_explicit(&e->handle, memory_order_acquire);
 		if (cur == h)
@@ -500,6 +525,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateDevice(
 
 	struct dev_slot *d = calloc(1, sizeof(*d));
 	if (d) {
+		pthread_mutex_init(&d->pipe_lock, NULL);
 		d->key = disp_key(*pDevice);
 		d->gdpa = gdpa;
 		d->DestroyDevice = (PFN_vkDestroyDevice)gdpa(*pDevice, "vkDestroyDevice");
@@ -546,6 +572,8 @@ static VKAPI_ATTR void VKAPI_CALL chaos_DestroyDevice(
 
 	if (victim && victim->DestroyDevice)
 		victim->DestroyDevice(device, pAllocator);
+	if (victim)
+		pthread_mutex_destroy(&victim->pipe_lock);
 	free(victim);
 }
 

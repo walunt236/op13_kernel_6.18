@@ -58,16 +58,20 @@ apply_overlays() {
 }
 
 apply_thp() {
-  # M13 cache_extd dynamically promotes 64kB -> always only when Movable order-4 >= 128;
-  # boot safely in madvise to prevent kcompactd 98% compaction-failure scan storms.
+  # M13 cache_extd dynamically governs hugepages-64kB/enabled; avoid clobbering it once running.
+  local ce_live=0
+  pidof cache_extd >/dev/null 2>&1 && ce_live=1
   w "$THP/enabled" madvise
   w "$THP/defrag" defer
   for spec in 16:always 64:madvise 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
+    [ "$ce_live" -eq 1 ] && [ "${spec%%:*}" = "64" ] && continue
     w "$THP/hugepages-${spec%%:*}kB/enabled" "${spec##*:}"
   done
 }
 
 apply_mm() {
+  local ce_live=0
+  pidof cache_extd >/dev/null 2>&1 && ce_live=1
   w /proc/sys/vm/min_free_kbytes 32768
   w /proc/sys/vm/watermark_scale_factor 80
   w /proc/sys/vm/dirty_ratio 10
@@ -76,9 +80,9 @@ apply_mm() {
   if [ -e /proc/sys/vm/compact_target_order ]; then
     w /proc/sys/vm/compact_target_order 4
     w /proc/sys/vm/watermark_boost_factor 0
-    w /proc/sys/vm/compaction_proactiveness 5
+    [ "$ce_live" -eq 0 ] && w /proc/sys/vm/compaction_proactiveness 5
   else
-    w /proc/sys/vm/compaction_proactiveness 5
+    [ "$ce_live" -eq 0 ] && w /proc/sys/vm/compaction_proactiveness 5
   fi
   w /proc/sys/vm/stat_interval 5
   w /proc/sys/vm/max_map_count 262144
