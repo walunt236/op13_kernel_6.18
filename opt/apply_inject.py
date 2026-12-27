@@ -238,6 +238,9 @@ _OP13_FIX_CHECKS = "\n".join(
     f"{p}|{w}" for p, ws in (
         (_VQ + "dataipa/drivers/platform/msm/gsi/gsi.c", ("if (ch->props.err_cb)", "if (ev->props.err_cb)")),
         (_VQ + "display-drivers/oplus/SM8750/oplus_display_panel_cmd.c", ("op13: rate-limited",)),
+        (_VQ + "display-drivers/msm/msm_drv.c", ("op13 M22: pin crtc_commit/crtc_event RT kthreads",)),
+        (_VQ + "display-drivers/msm/sde/sde_crtc.c", ("op13 M22: zero-BPF-hop DPU frame-done clock",)),
+        (_VQ + "display-drivers/msm/sde/sde_fence.c", ("op13 M22: hardware-fence retire/release zero-hop",)),
         (_VO + "mm/mm_osvelte/lowmem-dbg.c", ("op13 fork: 6.18 Rust ashmem private_data",)),
         (_VO + "mm/mm_osvelte/proc-memstat.c", ("op13 fork: 6.18 Rust ashmem private_data",)),
         (_VO + "cpu/cpufreq_bouncing/cpufreq_bouncing.c",

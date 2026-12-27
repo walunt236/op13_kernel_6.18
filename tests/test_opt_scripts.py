@@ -242,6 +242,15 @@ class TestSocFix(unittest.TestCase):
                 "#ifdef OPLUS_FEATURE_CHG_BASIC\n#undef dev_dbg\n#define dev_dbg dev_err\n#endif\n"
                 "\t\tdev_err(chip->dev, \"aac fill time %d\\n\", fill);\n"
             ),
+            "drivers/ufs/host/ufs-qcom.c": (
+                "#include <linux/cpu.h>\n"
+                "\t/* If device includes perf mask, enable dynamic irq affinity feature */\n"
+                "\tif (host->perf_mask.bits[0])\n"
+                "\t\thost->irq_affinity_support = true;\n"
+                "\t\tif (ufs_qcom_partial_cpu_found(host))\n"
+                "\t\t\tufs_qcom_update_esi_affinity_mask(host, num_cqs);\n\n"
+                "\t\t/* Ensure the esi-mask only includes possible CPUs. */\n"
+            ),
         })
 
     def test_apply_idempotent_and_v1_upgrade(self):
@@ -250,7 +259,7 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 19 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 22 edits applied", r1.stdout)
                 self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
                 self.assertIn("WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);", (root / "drivers/soc/qcom/llcc_heuristics.c").read_text())
                 dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()
@@ -263,6 +272,9 @@ class TestSocFix(unittest.TestCase):
                 self.assertIn("GENPD_FLAG_NO_STAY_ON", (root / "drivers/clk/qcom/gdsc.c").read_text())
                 self.assertIn("of_device_is_available(node)", (root / "drivers/remoteproc/qcom_q6v5_pas.c").read_text())
                 self.assertIn("dev_dbg(chip->dev,", (root / "drivers/input/misc/qcom-hv-haptics.c").read_text())
+                ufs_txt = (root / "drivers/ufs/host/ufs-qcom.c").read_text()
+                self.assertIn("op13 M22: keep UFS perf/def IRQ masks off nohz_full Prime cores", ufs_txt)
+                self.assertIn("op13 M22: remap UFS MCQ ESI queues off nohz_full Prime cores", ufs_txt)
 
                 r2 = run_opt("soc_fix.py", root)
                 self.assertIn("soc_fix: 0 edits applied", r2.stdout)
@@ -646,6 +658,28 @@ class TestVendorFix(unittest.TestCase):
                 "\t}\n"
                 "\ttask_rq_unlock(rq, first_normal_waiter, &rf);\n"
             ),
+            "vendor/qcom/opensource/display-drivers/msm/msm_drv.c": (
+                "#include <linux/kthread.h>\n"
+                "\tparam.sched_priority = 16;\n"
+                "\tret = sched_setscheduler(task, SCHED_FIFO, &param);\n"
+                "\tif (ret)\n"
+                "\t\tpr_warn(\"pid:%d name:%s priority update failed: %d\\n\",\n"
+                "\t\t\tcurrent->tgid, task->comm, ret);\n"
+                "}\n"
+            ),
+            "vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c": (
+                "#include <linux/ktime.h>\n"
+                "\tfevent->event = event;\n"
+                "\tfevent->ts = ts;\n"
+                "\tfevent->crtc = crtc;\n"
+                "\tfevent->connector = cb_data->connector;\n"
+                "\tkthread_queue_work(&priv->event_thread[crtc_id].worker, &fevent->work);\n"
+            ),
+            "vendor/qcom/opensource/display-drivers/msm/sde/sde_fence.c": (
+                "#include <linux/file.h>\n"
+                "\t_sde_fence_trigger(ctx, (fence_event == SDE_FENCE_SIGNAL_ERROR), ts);\n"
+                "}\n"
+            ),
         })
 
     def test_all_fixes_only_if_present_and_idempotency(self):
@@ -655,7 +689,7 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 55 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 61 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
             rpmh_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_rpmh.c").read_text()
@@ -665,13 +699,16 @@ class TestVendorFix(unittest.TestCase):
             kgsl_txt = (root / "vendor/qcom/opensource/graphics-kernel/kgsl.c").read_text()
             self.assertIn("chaos_causal_on_gpu_submit", kgsl_txt)
             self.assertIn("chaos_kgsl_prewake_fn", kgsl_txt)
+            self.assertIn("op13 M22: pin crtc_commit/crtc_event RT kthreads", (root / "vendor/qcom/opensource/display-drivers/msm/msm_drv.c").read_text())
+            self.assertIn("op13 M22: zero-BPF-hop DPU frame-done clock", (root / "vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c").read_text())
+            self.assertIn("op13 M22: hardware-fence retire/release zero-hop", (root / "vendor/qcom/opensource/display-drivers/msm/sde/sde_fence.c").read_text())
 
         with tempfile.TemporaryDirectory() as td_skip:
             root_skip = pathlib.Path(td_skip)
             self._fixture(root_skip)
             hfi_before = (root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text()
             r_skip = run_opt("vendor_fix.py", "--skip", "graphics-kernel", root_skip)
-            self.assertIn("vendor_fix: 33 fixes applied", r_skip.stdout)
+            self.assertIn("vendor_fix: 39 fixes applied", r_skip.stdout)
             self.assertEqual((root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text(), hfi_before)
 
         with tempfile.TemporaryDirectory() as empty:

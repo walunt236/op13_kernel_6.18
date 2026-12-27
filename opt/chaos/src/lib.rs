@@ -39,7 +39,10 @@ use abi::{
     STAT_TIER0, STAT_TIER1, STAT_TIER2, STAT_TIER3, TUNE_TABLE,
 };
 use bench::{cmd_bench_abba, set_mpc_paused, CHAOS_MPC_PAUSE_FILE};
-use gpu_surf::{ShadowGpuSurfer, CHAOS_GPU_UV_PATH};
+use gpu_surf::{
+    format_shadow_table, load_learned_table_from, parse_gpu_uv_snapshot, ShadowGpuSurfer,
+    CHAOS_GPU_SHADOW_CONF, CHAOS_GPU_UV_PATH,
+};
 
 /// RAII temporary kernel wake_lock guard preventing Doze autosleep freezer from
 /// interrupting BPF verifier with -EAGAIN (kernel/bpf/verifier.c:20672).
@@ -471,7 +474,13 @@ fn cmd_guard(args: &[String]) -> i32 {
                     is_game,
                     tel.c0_busy_cores + tel.c1_busy_cores,
                 );
-                gpu_surfer.step(tel.now_ns, tel.therm.gpu_c, tel.gpu_busy_pct, tel.screen_on);
+                gpu_surfer.step(
+                    tel.now_ns,
+                    tel.therm.gpu_c,
+                    tel.gpu_busy_pct,
+                    tel.gpu_freq_mhz,
+                    tel.screen_on,
+                );
                 if tick_idx % 100 == 0 {
                     mpc_ctl.maybe_persist_rls();
                 }
@@ -1083,10 +1092,21 @@ fn cmd_status() -> i32 {
         }
     }
     if let Ok(s) = fs::read_to_string(CHAOS_GPU_UV_PATH) {
-        if let Some(first) = s.lines().next() {
-            if first.contains("shadow=") {
-                println!("gpu_uv={first}");
-            }
+        let snap = parse_gpu_uv_snapshot(&s);
+        if snap.has_shadow_support {
+            println!(
+                "gpu_uv=active:{} shadow:{} surf:{} slots:{} rb:{} sw:{} prearm:{}",
+                snap.active as u8,
+                snap.shadow_enabled as u8,
+                snap.surf_uv as u8,
+                snap.gmu_slots,
+                snap.rollbacks,
+                snap.switches,
+                snap.prearms,
+            );
+        } else if let Some(first) = s.lines().next() {
+            let hdr = first.split("arc_corners:").next().unwrap_or(first).trim();
+            println!("gpu_uv={hdr}");
         }
     }
 
@@ -1240,6 +1260,150 @@ fn cmd_wakeup(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_gpu_uv(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    if sub == "learn-reset" {
+        match fs::remove_file(CHAOS_GPU_SHADOW_CONF) {
+            Ok(()) => println!("chaos gpu-uv: removed learned table {CHAOS_GPU_SHADOW_CONF}"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                println!("chaos gpu-uv: no learned table present");
+            }
+            Err(e) => {
+                eprintln!("chaos gpu-uv: failed to remove {CHAOS_GPU_SHADOW_CONF}: {e}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    let raw = match fs::read_to_string(CHAOS_GPU_UV_PATH) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("chaos gpu-uv: {CHAOS_GPU_UV_PATH} unavailable ({e})");
+            return 1;
+        }
+    };
+    let snap = parse_gpu_uv_snapshot(&raw);
+
+    let require_shadow = || -> bool {
+        if !snap.has_shadow_support {
+            eprintln!("chaos gpu-uv: kernel supports M16 static UV only (flash M21+ kernel for 23-slot shadow/surf)");
+            return false;
+        }
+        true
+    };
+
+    let write_cmd = |cmd: &str| -> i32 {
+        match fs::write(CHAOS_GPU_UV_PATH, format!("{cmd}\n")) {
+            Ok(()) => {
+                println!("chaos gpu-uv: applied '{cmd}'");
+                0
+            }
+            Err(e) => {
+                eprintln!("chaos gpu-uv: write '{cmd}' failed: {e}");
+                1
+            }
+        }
+    };
+
+    match sub {
+        "status" => {
+            let mode = if snap.has_shadow_support {
+                "M21/M22 Shadow-Dual-Voltage"
+            } else {
+                "M16 Static-ARC"
+            };
+            println!(
+                "gpu-uv ({mode}): active={} shadow={} surf={} strict_khz={} slots={} rollbacks={} hfi_rejects={} switches={} prearms={}",
+                snap.active as u8,
+                snap.shadow_enabled as u8,
+                snap.surf_uv as u8,
+                snap.strict_khz,
+                snap.gmu_slots,
+                snap.rollbacks,
+                snap.hfi_rejects,
+                snap.switches,
+                snap.prearms,
+            );
+            if !snap.arc_corners.is_empty() {
+                println!("arc_corners: {:?}", snap.arc_corners);
+            }
+            for l in &snap.levels {
+                let mark = if l.uv_vlvl < l.orig_vlvl || l.cur_vlvl < l.orig_vlvl {
+                    "*"
+                } else {
+                    " "
+                };
+                println!(
+                    " {mark} lvl@{:2} {:4}MHz  orig={:3}  cur={:3}  uv={:3}",
+                    l.idx, l.freq_mhz, l.orig_vlvl, l.cur_vlvl, l.uv_vlvl
+                );
+            }
+            if let Some(learned) = load_learned_table_from(CHAOS_GPU_SHADOW_CONF) {
+                println!("learned_conf: {} ({CHAOS_GPU_SHADOW_CONF})", format_shadow_table(&learned));
+            } else {
+                println!("learned_conf: none");
+            }
+            0
+        }
+        "shadow" | "strict" => {
+            if !require_shadow() {
+                return 1;
+            }
+            let Some(step) = args.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                eprintln!("usage: chaos gpu-uv {sub} <1..6>");
+                return 1;
+            };
+            if !(1..=6).contains(&step) {
+                eprintln!("chaos gpu-uv: {sub} step must be 1..6");
+                return 1;
+            }
+            let prefix = if sub == "strict" { "shadow_strict" } else { "shadow" };
+            write_cmd(&format!("{prefix} {step}"))
+        }
+        "surf" => {
+            if !require_shadow() {
+                return 1;
+            }
+            let Some(m) = args.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                eprintln!("usage: chaos gpu-uv surf <0|1>");
+                return 1;
+            };
+            if m > 1 {
+                eprintln!("chaos gpu-uv: surf must be 0 or 1");
+                return 1;
+            }
+            write_cmd(&format!("surf {m}"))
+        }
+        "step" => {
+            let Some(step) = args.get(1).and_then(|s| s.parse::<u32>().ok()) else {
+                eprintln!("usage: chaos gpu-uv step <0..8>");
+                return 1;
+            };
+            if step > 8 {
+                eprintln!("chaos gpu-uv: step must be 0..8");
+                return 1;
+            }
+            write_cmd(&format!("step {step}"))
+        }
+        "apply-learned" => {
+            if !require_shadow() {
+                return 1;
+            }
+            let Some(tbl) = load_learned_table_from(CHAOS_GPU_SHADOW_CONF) else {
+                eprintln!("chaos gpu-uv: no learned table in {CHAOS_GPU_SHADOW_CONF}");
+                return 1;
+            };
+            write_cmd(&format!("shadow_table {}", format_shadow_table(&tbl)))
+        }
+        "reset" => write_cmd("reset"),
+        other => {
+            eprintln!("chaos gpu-uv: unknown subcommand '{other}' (expected status|shadow <1..6>|strict <1..6>|surf <0|1>|step <0..8>|apply-learned|reset|learn-reset)");
+            1
+        }
+    }
+}
+
 fn usage() {
     let _ = writeln!(
         io::stderr(),
@@ -1256,6 +1420,7 @@ fn usage() {
          \x20 chaos frame <status|watch [secs]|on|off|audit [secs]>\n\
          \x20 chaos vrs <status|auto|1x1|2x1|2x2|off|app <pkg>|clear>\n\
          \x20 chaos wakeup <status|on|off>\n\
+         \x20 chaos gpu-uv <status|shadow <1..6>|strict <1..6>|surf <0|1>|step <0..8>|apply-learned|reset|learn-reset>\n\
          \x20 chaos bench abba [--secs N]"
     );
 }
@@ -1306,6 +1471,7 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         "frame" => cmd_frame(&args[2..]),
         "vrs" => cmd_vrs(&args[2..]),
         "wakeup" => cmd_wakeup(&args[2..]),
+        "gpu-uv" => cmd_gpu_uv(&args[2..]),
         "bench" => {
             if args.get(2).map(|s| s.as_str()) == Some("abba") {
                 cmd_bench_abba(&args[3..])

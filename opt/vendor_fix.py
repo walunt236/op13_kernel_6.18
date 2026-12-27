@@ -34,6 +34,9 @@ _SAB = "**/sched_assist/sa_balance.c"
 _SAF = "**/sched_assist/sa_fair.c"
 _SA = "**/sched_assist/sched_assist.c"
 _ADSP = "**/v2/charger_ic/oplus_hal_adsp.c"
+_MSM_DRV = "**/display-drivers/msm/msm_drv.c"
+_SDE_CRTC = "**/display-drivers/msm/sde/sde_crtc.c"
+_SDE_FENCE = "**/display-drivers/msm/sde/sde_fence.c"
 
 _KGSL_COND = (
     "static_branch_unlikely(&__scx_enabled) &&\n"
@@ -1154,6 +1157,100 @@ FIXES = [
      "\traw_spin_unlock_irqrestore(&freq_protect_lock, lock_flags);\n"
      "}\n",
      "op13 M18: guard unlocked/remote rq"),
+    # M22: Display Zero-Jank Pipeline (pin crtc_commit/crtc_event off IRQ 0-1 & nohz_full 6-7 + zero-hop frame-done Causal-DAG pulse)
+    (_MSM_DRV,
+     "#include <linux/kthread.h>\n",
+     "#include <linux/kthread.h>\n#include <linux/sched/isolation.h>\n",
+     "#include <linux/sched/isolation.h>"),
+    (_MSM_DRV,
+     "\tparam.sched_priority = 16;\n"
+     "\tret = sched_setscheduler(task, SCHED_FIFO, &param);\n"
+     "\tif (ret)\n"
+     "\t\tpr_warn(\"pid:%d name:%s priority update failed: %d\\n\",\n"
+     "\t\t\tcurrent->tgid, task->comm, ret);\n"
+     "}\n",
+     "\tparam.sched_priority = 16;\n"
+     "\tret = sched_setscheduler(task, SCHED_FIFO, &param);\n"
+     "\tif (ret)\n"
+     "\t\tpr_warn(\"pid:%d name:%s priority update failed: %d\\n\",\n"
+     "\t\t\tcurrent->tgid, task->comm, ret);\n\n"
+     "\t/* op13 M22: pin crtc_commit/crtc_event RT kthreads to clean C0 cores (2-5), off IRQ 0-1 & nohz_full 6-7 (opt/vendor_fix.py) */\n"
+     "\t{\n"
+     "\t\tcpumask_t disp_mask;\n"
+     "\t\tint c;\n\n"
+     "\t\tcpumask_and(&disp_mask, cpu_online_mask,\n"
+     "\t\t\t    housekeeping_cpumask(HK_TYPE_TICK));\n"
+     "\t\tfor (c = 0; c < 2 && c < nr_cpu_ids; c++)\n"
+     "\t\t\tcpumask_clear_cpu(c, &disp_mask);\n"
+     "\t\tif (cpumask_empty(&disp_mask))\n"
+     "\t\t\tcpumask_and(&disp_mask, cpu_online_mask,\n"
+     "\t\t\t\t    housekeeping_cpumask(HK_TYPE_TICK));\n"
+     "\t\tif (!cpumask_empty(&disp_mask))\n"
+     "\t\t\tset_cpus_allowed_ptr(task, &disp_mask);\n"
+     "\t}\n"
+     "}\n",
+     "op13 M22: pin crtc_commit/crtc_event RT kthreads"),
+    (_SDE_CRTC,
+     "#include <linux/ktime.h>\n",
+     "#include <linux/ktime.h>\n"
+     "#if IS_ENABLED(CONFIG_SCHED_CLASS_EXT)\n"
+     "#include <linux/chaos_soc.h>\n"
+     "#include <linux/chaos_causal.h>\n"
+     "#endif\n",
+     "#include <linux/chaos_causal.h>"),
+    (_SDE_CRTC,
+     "\tfevent->event = event;\n"
+     "\tfevent->ts = ts;\n"
+     "\tfevent->crtc = crtc;\n"
+     "\tfevent->connector = cb_data->connector;\n"
+     "\tkthread_queue_work(&priv->event_thread[crtc_id].worker, &fevent->work);\n",
+     "\tfevent->event = event;\n"
+     "\tfevent->ts = ts;\n"
+     "\tfevent->crtc = crtc;\n"
+     "\tfevent->connector = cb_data->connector;\n"
+     "#if IS_ENABLED(CONFIG_SCHED_CLASS_EXT)\n"
+     "\t/* op13 M22: zero-BPF-hop DPU frame-done clock + Causal-DAG VSync pulse (opt/vendor_fix.py) */\n"
+     "\tif (event & SDE_ENCODER_FRAME_EVENT_DONE) {\n"
+     "\t\tu64 now_ns = ktime_get_ns();\n"
+     "\t\tu64 prev_ns = READ_ONCE(chaos_soc_ctrl.vsync_last_ns);\n\n"
+     "\t\tif (now_ns > prev_ns + 3000000ULL) {\n"
+     "\t\t\tif (prev_ns && now_ns - prev_ns >= 4000000ULL &&\n"
+     "\t\t\t    now_ns - prev_ns <= 35000000ULL)\n"
+     "\t\t\t\tWRITE_ONCE(chaos_soc_ctrl.vsync_period_ns,\n"
+     "\t\t\t\t\t   now_ns - prev_ns);\n"
+     "\t\t\tWRITE_ONCE(chaos_soc_ctrl.vsync_last_ns, now_ns);\n"
+     "\t\t\tchaos_causal_on_trigger(0, CHAOS_CAUSAL_VSYNC);\n"
+     "\t\t}\n"
+     "\t}\n"
+     "#endif\n"
+     "\tkthread_queue_work(&priv->event_thread[crtc_id].worker, &fevent->work);\n",
+     "op13 M22: zero-BPF-hop DPU frame-done clock"),
+    (_SDE_FENCE,
+     "#include <linux/file.h>\n",
+     "#include <linux/file.h>\n"
+     "#if IS_ENABLED(CONFIG_SCHED_CLASS_EXT)\n"
+     "#include <linux/ktime.h>\n"
+     "#include <linux/chaos_soc.h>\n"
+     "#include <linux/chaos_causal.h>\n"
+     "#endif\n",
+     "#include <linux/chaos_causal.h>"),
+    (_SDE_FENCE,
+     "\t_sde_fence_trigger(ctx, (fence_event == SDE_FENCE_SIGNAL_ERROR), ts);\n"
+     "}\n",
+     "\t_sde_fence_trigger(ctx, (fence_event == SDE_FENCE_SIGNAL_ERROR), ts);\n"
+     "#if IS_ENABLED(CONFIG_SCHED_CLASS_EXT)\n"
+     "\t/* op13 M22: hardware-fence retire/release zero-hop Causal-DAG trigger fallback (opt/vendor_fix.py) */\n"
+     "\tif (fence_event == SDE_FENCE_SIGNAL) {\n"
+     "\t\tu64 now_ns = ktime_get_ns();\n"
+     "\t\tu64 prev_ns = READ_ONCE(chaos_soc_ctrl.vsync_last_ns);\n\n"
+     "\t\tif (now_ns > prev_ns + 3000000ULL) {\n"
+     "\t\t\tWRITE_ONCE(chaos_soc_ctrl.vsync_last_ns, now_ns);\n"
+     "\t\t\tchaos_causal_on_trigger(0, CHAOS_CAUSAL_VSYNC);\n"
+     "\t\t}\n"
+     "\t}\n"
+     "#endif\n"
+     "}\n",
+     "op13 M22: hardware-fence retire/release zero-hop"),
 ]
 
 

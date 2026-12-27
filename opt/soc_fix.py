@@ -512,6 +512,60 @@ for _edit in (
      '\t\tdev_err(chip->dev, "aac fill time %d\\n", fill);',
      '\t\tdev_dbg(chip->dev, "aac fill time %d\\n", fill);',
      'dev_dbg(chip->dev, "aac fill time %d\\n", fill);'),
+    # M22: keep UFS main IRQ & MCQ ESI queues off nohz_full Prime sanctuary (CPU 6-7 -> clean C0 2-5)
+    ("drivers/ufs/host/ufs-qcom.c",
+     "#include <linux/cpu.h>\n",
+     "#include <linux/cpu.h>\n#include <linux/sched/isolation.h>\n",
+     "#include <linux/sched/isolation.h>"),
+    ("drivers/ufs/host/ufs-qcom.c",
+     "\t/* If device includes perf mask, enable dynamic irq affinity feature */\n"
+     "\tif (host->perf_mask.bits[0])\n"
+     "\t\thost->irq_affinity_support = true;\n",
+     "\t/* op13 M22: keep UFS perf/def IRQ masks off nohz_full Prime cores (opt/soc_fix.py) */\n"
+     "\tif (housekeeping_enabled(HK_TYPE_TICK)) {\n"
+     "\t\tconst struct cpumask *hk = housekeeping_cpumask(HK_TYPE_TICK);\n"
+     "\t\tcpumask_t clean_c0;\n"
+     "\t\tint c;\n\n"
+     "\t\tcpumask_clear(&clean_c0);\n"
+     "\t\tfor_each_cpu(c, hk) {\n"
+     "\t\t\tif (c >= 2)\n"
+     "\t\t\t\tcpumask_set_cpu(c, &clean_c0);\n"
+     "\t\t}\n"
+     "\t\tcpumask_and(&host->perf_mask, &host->perf_mask, hk);\n"
+     "\t\tif (cpumask_empty(&host->perf_mask))\n"
+     "\t\t\tcpumask_copy(&host->perf_mask,\n"
+     "\t\t\t\t     cpumask_empty(&clean_c0) ? hk : &clean_c0);\n"
+     "\t\tcpumask_and(&host->def_mask, &host->def_mask, hk);\n"
+     "\t\tif (cpumask_empty(&host->def_mask))\n"
+     "\t\t\tcpumask_copy(&host->def_mask, hk);\n"
+     "\t}\n\n"
+     "\t/* If device includes perf mask, enable dynamic irq affinity feature */\n"
+     "\tif (host->perf_mask.bits[0])\n"
+     "\t\thost->irq_affinity_support = true;\n",
+     "op13 M22: keep UFS perf/def IRQ masks off nohz_full Prime cores"),
+    ("drivers/ufs/host/ufs-qcom.c",
+     "\t\tif (ufs_qcom_partial_cpu_found(host))\n"
+     "\t\t\tufs_qcom_update_esi_affinity_mask(host, num_cqs);\n\n"
+     "\t\t/* Ensure the esi-mask only includes possible CPUs. */\n",
+     "\t\tif (ufs_qcom_partial_cpu_found(host))\n"
+     "\t\t\tufs_qcom_update_esi_affinity_mask(host, num_cqs);\n\n"
+     "\t\t/* op13 M22: remap UFS MCQ ESI queues off nohz_full Prime cores (7 -> 5) (opt/soc_fix.py) */\n"
+     "\t\tif (housekeeping_enabled(HK_TYPE_TICK)) {\n"
+     "\t\t\tconst struct cpumask *hk = housekeeping_cpumask(HK_TYPE_TICK);\n"
+     "\t\t\tunsigned int repl = cpumask_last(hk);\n\n"
+     "\t\t\tif (repl < nr_cpu_ids) {\n"
+     "\t\t\t\tcpumask_clear(&host->esi_mask);\n"
+     "\t\t\t\tfor (i = 0; i < num_cqs; i++) {\n"
+     "\t\t\t\t\tif (!housekeeping_test_cpu(host->esi_affinity_mask[i],\n"
+     "\t\t\t\t\t\t\t\t   HK_TYPE_TICK))\n"
+     "\t\t\t\t\t\thost->esi_affinity_mask[i] = repl;\n"
+     "\t\t\t\t\tcpumask_set_cpu(host->esi_affinity_mask[i],\n"
+     "\t\t\t\t\t\t\t&host->esi_mask);\n"
+     "\t\t\t\t}\n"
+     "\t\t\t}\n"
+     "\t\t}\n\n"
+     "\t\t/* Ensure the esi-mask only includes possible CPUs. */\n",
+     "op13 M22: remap UFS MCQ ESI queues off nohz_full Prime cores"),
 ):
     edit_file(*_edit)
 
