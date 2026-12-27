@@ -391,6 +391,8 @@ impl MpcController {
             for s in 0..4 {
                 c1_promo_util[s][CHAOS_MCLASS_BALANCED] =
                     c1_promo_util[s][CHAOS_MCLASS_BALANCED].saturating_sub(40).max(520);
+                c1_promo_util[s][CHAOS_MCLASS_GPU] =
+                    c1_promo_util[s][CHAOS_MCLASS_GPU].saturating_sub(40).max(560);
             }
         }
 
@@ -415,12 +417,14 @@ impl MpcController {
         }
         if tel.touch_active && self.dual_therm < 0.55 {
             headroom_pct[CHAOS_MCLASS_BALANCED] = headroom_pct[CHAOS_MCLASS_BALANCED].max(116);
+            headroom_pct[CHAOS_MCLASS_GPU] = headroom_pct[CHAOS_MCLASS_GPU].max(116);
         }
 
         // 7. Auxiliary continuous controls (T0 floor, C1 min, deadband, packing, DDR hint).
-        // When GPU-heavy in a game with light CPU demand and clean T0 latency, avoid
-        // over-provisioning CPU floors/C1 min while threads wait on GPU fences.
+        // When GPU-heavy in a game with light CPU demand and clean T0 latency (and NOT actively
+        // touching/panning camera), avoid over-provisioning CPU floors/C1 min while waiting on GPU.
         let gpu_bound_cpu_light = regime == REGIME_GAME
+            && !tel.touch_active
             && self.dual_lat < 0.25
             && (tel.gpu_busy_pct >= 65 || self.gpu_work_ewma_mhz >= 350.0)
             && tel.c0_busy_cores < 2.5
@@ -448,7 +452,8 @@ impl MpcController {
             raw_t0_floor = (raw_t0_floor - 45.0 * fctl.pareto_trim).max(min_f);
         }
         if tel.touch_active && self.dual_therm < 0.55 {
-            raw_t0_floor = raw_t0_floor.max(240.0);
+            let touch_floor = if regime == REGIME_GAME { 320.0 } else { 240.0 };
+            raw_t0_floor = raw_t0_floor.max(touch_floor);
         }
 
         let raw_c1_min = if regime == REGIME_GAME
@@ -519,18 +524,21 @@ impl MpcController {
             850
         };
         if regime == REGIME_GAME
+            && !tel.touch_active
             && tel.gpu_freq_mhz >= pace_min_freq
             && tel.gpu_busy_pct <= 70
             && !gpu_spike
         {
             self.gpu_pace_streak = self.gpu_pace_streak.saturating_add(1).min(20);
-        } else if tel.gpu_busy_pct >= 86 || gpu_spike || regime != REGIME_GAME {
+        } else if tel.gpu_busy_pct >= 86 || gpu_spike || tel.touch_active || regime != REGIME_GAME {
             self.gpu_pace_streak = 0;
         }
 
         let mut raw_gpu_hr = if regime == REGIME_GAME {
             if gpu_spike {
                 (120.0 + 8.0 * self.dual_lat - 5.0 * self.dual_therm).clamp(112.0, 132.0)
+            } else if tel.touch_active && self.dual_therm < 0.55 {
+                (118.0 + 6.0 * self.dual_lat - 4.0 * self.dual_therm).clamp(114.0, 126.0)
             } else if tel.gpu_freq_mhz >= 850 {
                 (110.0 + 6.0 * self.dual_lat - 4.0 * self.dual_therm).clamp(104.0, 118.0)
             } else if tel.gpu_freq_mhz >= 650 {
@@ -852,7 +860,7 @@ impl MpcController {
                 let (lo, hi) = match m_idx {
                     CHAOS_MCLASS_COMPUTE => (480u16, if s_idx == 0 { 600 } else if s_idx == 1 { 560 } else { 520 }),
                     CHAOS_MCLASS_BALANCED => (500u16, if s_idx == 0 { 660 } else if s_idx == 1 { 620 } else if s_idx == 2 { 560 } else { 520 }),
-                    CHAOS_MCLASS_GPU => (800u16, 920u16),
+                    CHAOS_MCLASS_GPU => (600u16, if s_idx == 0 { 740 } else if s_idx == 1 { 680 } else if s_idx == 2 { 640 } else { 600 }),
                     CHAOS_MCLASS_MEMWALL => (840u16, 920u16),
                     _ => (500u16, 660u16),
                 };
@@ -874,7 +882,7 @@ impl MpcController {
                 CHAOS_MCLASS_COMPUTE => 116.0 + 4.5 * self.dual_lat - 2.5 * self.dual_therm,
                 CHAOS_MCLASS_BALANCED => 112.0 + 4.0 * self.dual_lat - 2.0 * self.dual_therm,
                 CHAOS_MCLASS_MEMWALL => 101.0 + 1.5 * self.dual_lat - 1.0 * self.dual_therm,
-                CHAOS_MCLASS_GPU => 102.0 + 2.0 * self.dual_lat - 1.0 * self.dual_therm,
+                CHAOS_MCLASS_GPU => 111.0 + 3.0 * self.dual_lat - 1.5 * self.dual_therm,
                 _ => 112.0,
             };
             let hr = (base_hr * (0.95 + 0.06 * alpha)).round().clamp(100.0, 128.0) as u16;
@@ -884,14 +892,20 @@ impl MpcController {
             // Marginal cost of raising C0 above 2.75GHz (perf=649, cost=2417) -> 3.53GHz (cost=3702)
             // is +53% energy/work; capping MEMWALL near 665 preserves ~95-96% DRAM throughput while
             // slicing off the entire 2.92..3.53GHz voltage cliff.
+            // Keep CHAOS_MCLASS_GPU uncapped when cool so BPF touch/game frame boosts never get
+            // masked by !(c0_cap | c1_cap), engaging smooth derating only under thermal pressure.
             c0_cap[m_idx] = match m_idx {
                 CHAOS_MCLASS_MEMWALL => {
                     let cap = 665.0 + 40.0 * self.dual_lat - 40.0 * self.dual_therm;
                     cap.round().clamp(540.0, 740.0) as u16
                 }
                 CHAOS_MCLASS_GPU => {
-                    let cap = 680.0 + 35.0 * self.dual_lat - 40.0 * self.dual_therm;
-                    cap.round().clamp(540.0, 760.0) as u16
+                    if self.dual_therm >= 0.35 {
+                        let cap = 720.0 + 35.0 * self.dual_lat - 45.0 * self.dual_therm;
+                        cap.round().clamp(560.0, 760.0) as u16
+                    } else {
+                        0
+                    }
                 }
                 CHAOS_MCLASS_BALANCED | CHAOS_MCLASS_COMPUTE => {
                     if self.dual_therm >= 0.40 {
@@ -1805,5 +1819,34 @@ mod tests {
         wake.touch_active = true;
         let wlut = mpc.step(&wake);
         assert_eq!(wlut.regime_id, REGIME_UI, "touch_active must immediately wake IDLE -> UI");
+    }
+
+    #[test]
+    fn test_active_touch_game_responsiveness_unlocks_gpu_mclass_and_c1() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Cool active gameplay with touch input: MCLASS_GPU must NOT be capped (so BPF touch/game
+        // boost works!), GPU headroom & T0 floor stay snappy, C1 stays warm, and pace cap holds off.
+        let mut game = base_tel();
+        game.gpu_freq_mhz = 967;
+        game.gpu_busy_pct = 68;
+        game.c0_busy_cores = 1.6;
+        game.c1_busy_cores = 0.2;
+        game.touch_active = true;
+        let mut lut = mpc.step(&game);
+        for _ in 0..8 {
+            game.now_ns += 100_000_000;
+            lut = mpc.step(&game);
+        }
+        assert_eq!(lut.regime_id, REGIME_GAME);
+        assert_eq!(lut.c0_perf_cap[CHAOS_MCLASS_GPU], 0, "cool MCLASS_GPU must stay uncapped for BPF touch boost");
+        assert!(lut.headroom_pct[CHAOS_MCLASS_GPU] >= 116, "touch game MCLASS_GPU headroom too low: {}", lut.headroom_pct[CHAOS_MCLASS_GPU]);
+        assert!(lut.c1_promo_util[0][CHAOS_MCLASS_GPU] <= 700, "touch game MCLASS_GPU must reach C1 Prime: {}", lut.c1_promo_util[0][CHAOS_MCLASS_GPU]);
+        assert!(lut.c0_t0_floor >= 300, "touch game T0 floor too low: {}", lut.c0_t0_floor);
+        assert!(lut.c1_min_perf >= 260, "touch game must keep C1 warm: {}", lut.c1_min_perf);
+        assert_eq!(lut.gpu_max_mhz, 0, "active touch must not engage Race-to-Pace GPU cap");
+        assert!(lut.gpu_headroom_pct >= 116, "touch game GPU headroom too low: {}", lut.gpu_headroom_pct);
     }
 }
