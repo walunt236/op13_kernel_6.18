@@ -75,12 +75,30 @@ const EXEMPT_COMM_SUBSTRS: &[&str] = &[
     "logd",
 ];
 
-fn is_comm_exempt(comm: &str) -> bool {
-    let lower = comm.trim().to_ascii_lowercase();
+fn is_comm_exempt(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return true;
     }
     EXEMPT_COMM_SUBSTRS.iter().any(|pat| lower.contains(pat))
+}
+
+/// Read full process name from `/proc/<pid>/cmdline` (argv[0], NUL-delimited),
+/// falling back to `/proc/<pid>/comm` when cmdline is empty (kernel threads).
+/// Prevents 15-byte `comm` truncation from missing exemptions such as
+/// `com.tencent.mobileqq` (`encent.mobileqq`) or `org.telegram.messenger`.
+fn read_proc_name(pid: u32) -> Option<String> {
+    if let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) {
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        if end > 0 {
+            let s = String::from_utf8_lossy(&raw[..end]);
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    fs::read_to_string(format!("/proc/{pid}/comm")).ok()
 }
 
 fn read_cgroup_pids(paths: &[&str], out: &mut HashSet<u32>) {
@@ -132,6 +150,7 @@ pub struct WakeupGovernor {
     last_scan_ns: u64,
     last_lpm_change_ns: u64,
     lpm_pred_disabled: Option<bool>,
+    last_screen_on: Option<bool>,
     lpm_avail: bool,
     was_paused: bool,
     total_coalesced_threads: u64,
@@ -184,9 +203,15 @@ impl WakeupGovernor {
             }
         }
 
-        // 2. Background timerslack coalescing scan (every 10s screen-on, 30s screen-off).
+        // 2. Background timerslack coalescing scan (every 10s screen-on, 30s screen-off,
+        //    plus immediate refresh on screen-off -> screen-on wake transition).
+        let screen_woke = self.last_screen_on == Some(false) && screen_on;
+        self.last_screen_on = Some(screen_on);
         let interval_ns = if screen_on { 10_000_000_000 } else { 30_000_000_000 };
-        if self.last_scan_ns != 0 && now_ns.saturating_sub(self.last_scan_ns) < interval_ns {
+        if !screen_woke
+            && self.last_scan_ns != 0
+            && now_ns.saturating_sub(self.last_scan_ns) < interval_ns
+        {
             if lpm_changed {
                 self.write_status(true, screen_on);
             }
@@ -227,10 +252,10 @@ impl WakeupGovernor {
             if self.managed_pids.get(&pid) == Some(&target_slack) {
                 continue;
             }
-            let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            let Some(proc_name) = read_proc_name(pid) else {
                 continue;
             };
-            if is_comm_exempt(&comm) {
+            if is_comm_exempt(&proc_name) {
                 continue;
             }
             let n = write_pid_timerslack(pid, target_slack);
@@ -294,6 +319,9 @@ mod tests {
     fn test_m15_exempt_comms_protected() {
         assert!(is_comm_exempt("system_server\n"));
         assert!(is_comm_exempt("com.tencent.mm"));
+        assert!(is_comm_exempt("com.tencent.mobileqq"));
+        assert!(is_comm_exempt("org.telegram.messenger"));
+        assert!(is_comm_exempt("com.wireguard.android"));
         assert!(is_comm_exempt("nekohasekai.sfa"));
         assert!(is_comm_exempt("AudioFlinger"));
         assert!(is_comm_exempt("chaos"));

@@ -102,7 +102,7 @@ apply_gpu() {
 }
 
 apply_sched() {
-  w /proc/sys/kernel/sched_schedstats 0
+  [ -e /proc/sys/kernel/sched_schedstats ] && w /proc/sys/kernel/sched_schedstats 0
   w /proc/oplus_lpm/oplus_irq_hook_on 0
   w /proc/oplus_lpm/oplus_alarmtimer_hook_on 0
   w /proc/oplus_freqreq_monitor/fqm_enable 0

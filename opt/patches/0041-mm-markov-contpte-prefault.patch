@@ -46,7 +46,7 @@ diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
 new file mode 100644
 --- /dev/null
 +++ b/mm/markov_prefault.c
-@@ -0,0 +1,601 @@
+@@ -0,0 +1,603 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Real-time 1st/2nd-order Markov page-transition graph & async 64KB CONTPTE
@@ -140,6 +140,7 @@ new file mode 100644
 +static struct mk_tgid_hist mk_hist[MK_HIST_SLOTS];
 +static struct mk_spec_slot mk_spec_ring[MK_SPEC_RING];
 +static atomic_t mk_spec_idx = ATOMIC_INIT(0);
++static u64 mk_spec_max_until;
 +static atomic_t mk_inflight = ATOMIC_INIT(0);
 +static struct workqueue_struct *mk_wq;
 +
@@ -183,13 +184,14 @@ new file mode 100644
 +	WRITE_ONCE(mk_spec_ring[idx].hit, 0);
 +	smp_wmb();
 +	WRITE_ONCE(mk_spec_ring[idx].until_ns, until);
++	WRITE_ONCE(mk_spec_max_until, until);
 +}
 +
 +static void mk_spec_check_hit(dev_t dev, unsigned long ino, u32 cluster, u64 now)
 +{
 +	u32 i;
 +
-+	if (!atomic_read(&mk_spec_idx))
++	if (likely(now >= READ_ONCE(mk_spec_max_until)))
 +		return;
 +	for (i = 0; i < MK_SPEC_RING; i++) {
 +		u64 until = READ_ONCE(mk_spec_ring[i].until_ns);

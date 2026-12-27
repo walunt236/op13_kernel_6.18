@@ -536,6 +536,7 @@ FIXES = [
          "\t\t\t\t  u32 gpu_pwrlevel, bool for_slumber);\n"
          "bool chaos_gpu_uv_hfi_reject_fallback(struct adreno_device *adreno_dev);\n"
          "void chaos_gpu_uv_fault_rollback(struct adreno_device *adreno_dev);\n"
+         "void chaos_gpu_uv_device_remove(void);\n"
          "ssize_t chaos_gpu_uv_sysfs_show(struct kgsl_device *device, char *buf);\n"
          "ssize_t chaos_gpu_uv_sysfs_store(struct kgsl_device *device, const char *buf, size_t count);\n\n"
          "u32 chaos_gpu_pwrlevel_to_gmu_idx(struct adreno_device *adreno_dev,\n"
@@ -571,20 +572,35 @@ FIXES = [
          "\t\treturn;\n"
          "\tdevice = KGSL_DEVICE(adev);\n"
          "\tif (mutex_trylock(&device->mutex)) {\n"
-         "\t\tchaos_uv_surf_kick_locked(adev);\n"
+         "\t\tu32 pl = device->pwrctrl.active_pwrlevel;\n\n"
+         "\t\tif (pl < chaos_uv_num_lvls &&\n"
+         "\t\t    chaos_uv_slot_map[pl][0] != chaos_uv_slot_map[pl][1])\n"
+         "\t\t\tchaos_uv_surf_kick_locked(adev);\n"
          "\t\tmutex_unlock(&device->mutex);\n"
          "\t}\n"
          "}\n"
          "static DECLARE_WORK(chaos_uv_didt_work, chaos_uv_didt_work_fn);\n\n"
          "static void chaos_uv_didt_prearm_cb(u32 burst_us)\n"
          "{\n"
-         "\tu64 until;\n\n"
+         "\tu64 now, until;\n"
+         "\tbool already_safe;\n\n"
          "\tif (!READ_ONCE(chaos_uv_shadow_active) || !atomic_read(&chaos_uv_use_shadow))\n"
          "\t\treturn;\n"
-         "\tuntil = ktime_get_ns() + (u64)clamp_t(u32, burst_us, 2000U, 20000U) * 1000ULL;\n"
+         "\tnow = ktime_get_ns();\n"
+         "\talready_safe = (now < READ_ONCE(chaos_uv_didt_safe_until_ns));\n"
+         "\tuntil = now + (u64)clamp_t(u32, burst_us, 2000U, 20000U) * 1000ULL;\n"
          "\tWRITE_ONCE(chaos_uv_didt_safe_until_ns, until);\n"
          "\tchaos_uv_shadow_prearms++;\n"
-         "\tschedule_work(&chaos_uv_didt_work);\n"
+         "\tif (!already_safe)\n"
+         "\t\tschedule_work(&chaos_uv_didt_work);\n"
+         "}\n\n"
+         "void chaos_gpu_uv_device_remove(void)\n"
+         "{\n"
+         "#ifdef CONFIG_SCHED_CLASS_EXT\n"
+         "\tWRITE_ONCE(chaos_gpu_didt_prearm_fn, NULL);\n"
+         "#endif\n"
+         "\tWRITE_ONCE(chaos_uv_adreno_dev, NULL);\n"
+         "\tcancel_work_sync(&chaos_uv_didt_work);\n"
          "}\n",
          "chaos M16/M21 live GPU UV"),
     _ins("**/graphics-kernel/adreno_gen8_rpmh.c",
@@ -1022,12 +1038,15 @@ FIXES = [
          "chaos_kgsl_prewake_fn"),
     _ins("**/graphics-kernel/kgsl.c",
          "void kgsl_device_platform_remove(struct kgsl_device *device)\n{\n", "",
+         "\t{\n"
+         "\t\textern void chaos_gpu_uv_device_remove(void);\n"
+         "\t\tchaos_gpu_uv_device_remove();\n"
+         "\t}\n"
          "#ifdef CONFIG_SCHED_CLASS_EXT\n"
          "\tWRITE_ONCE(chaos_kgsl_prewake_fn, NULL);\n"
-         "\tWRITE_ONCE(chaos_gpu_didt_prearm_fn, NULL);\n"
          "\tWRITE_ONCE(chaos_kgsl_dev, NULL);\n"
          "#endif\n",
-         "WRITE_ONCE(chaos_gpu_didt_prearm_fn, NULL);"),
+         "chaos_gpu_uv_device_remove();"),
     _ins("**/graphics-kernel/adreno_gen8_hwsched.c",
          "",
          "\t/*\n"

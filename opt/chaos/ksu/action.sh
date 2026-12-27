@@ -9,6 +9,13 @@ mkdir -p "$STATE_DIR"
 rm -f "$STATE_DIR/boot_fail_cnt"
 
 [ -x "$MODDIR/runtime.sh" ] && sh "$MODDIR/runtime.sh" --now
+if [ -r /proc/cache_ext ] && [ -x "$MODDIR/bin/cache_extd" ] && ! pidof cache_extd >/dev/null 2>&1; then
+  nohup "$MODDIR/bin/cache_extd" >> "$STATE_DIR/cache_extd.log" 2>&1 < /dev/null &
+fi
+if [ -x "$MODDIR/bin/io_prefetch" ] && ! pidof io_prefetch >/dev/null 2>&1; then
+  mkdir -p "$STATE_DIR/io_profiles"
+  nohup "$MODDIR/bin/io_prefetch" daemon --profile-dir "$STATE_DIR/io_profiles" --auto-learn >> "$STATE_DIR/io_prefetch.log" 2>&1 < /dev/null &
+fi
 
 CUR_STATE=$(cat /sys/kernel/sched_ext/state 2>/dev/null)
 CUR_PROF="auto"
@@ -31,8 +38,9 @@ else
   "$BIN" start "$NEXT"
 fi
 
-echo "=== Chaos Suite v6.5 ==="
-"$BIN" status | head -n 5
+echo "=== Chaos Suite v11.0 ==="
+"$BIN" status | head -n 10
 THP=/sys/kernel/mm/transparent_hugepage
-echo "runtime: 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) gpu_min=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null)MHz qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null)"
+echo "runtime: 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) 64k=$(cat $THP/hugepages-64kB/enabled 2>/dev/null) mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) io=$(cat /sys/block/sda/queue/scheduler 2>/dev/null | grep -oE '\[[^]]+\]')"
+echo "daemons: chaos=$(pidof chaos 2>/dev/null || echo off) cache_extd=$(pidof cache_extd 2>/dev/null || echo off) io_prefetch=$(pidof io_prefetch 2>/dev/null || echo off)"
 echo "xray   : $MODDIR/bin/chaos-xray snap 10"

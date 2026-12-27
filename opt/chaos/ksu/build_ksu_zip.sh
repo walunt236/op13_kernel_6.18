@@ -19,11 +19,16 @@ STAGE="$BUILD_OUT/ksu_stage"
 rm -rf "$STAGE" "$ZIP_OUT"
 mkdir -p "$STAGE/bin" "$STAGE/system_ext/etc/permissions"
 
-cp "$DIR/module.prop" "$DIR/customize.sh" "$DIR/service.sh" "$DIR/action.sh" "$DIR/uninstall.sh" "$STAGE/"
+cp "$DIR/module.prop" "$DIR/customize.sh" "$DIR/service.sh" "$DIR/action.sh" "$DIR/uninstall.sh" "$DIR/trim_profiles.sh" "$STAGE/"
 cp "$BIN" "$STAGE/bin/chaos"
 cp "$XRAY_BIN" "$STAGE/bin/chaos-xray"
-[ -x /tmp/cache_ext_build/cache_extd ] && cp /tmp/cache_ext_build/cache_extd "$STAGE/bin/cache_extd"
-[ -f /tmp/chaos_vrs_build/libVkLayer_chaos_vrs.so ] && cp /tmp/chaos_vrs_build/libVkLayer_chaos_vrs.so "$STAGE/bin/libVkLayer_chaos_vrs.so"
+[ -x "$BUILD_OUT/io_prefetch" ] && cp "$BUILD_OUT/io_prefetch" "$STAGE/bin/io_prefetch"
+for _ce in "$BUILD_OUT/cache_extd" /home/lily/k618/cache_ext_build/cache_extd /tmp/cache_ext_build/cache_extd; do
+	[ -x "$_ce" ] && { cp "$_ce" "$STAGE/bin/cache_extd"; break; }
+done
+for _vrs in "$BUILD_OUT/libVkLayer_chaos_vrs.so" /tmp/chaos_vrs_build/libVkLayer_chaos_vrs.so; do
+	[ -f "$_vrs" ] && { cp "$_vrs" "$STAGE/bin/libVkLayer_chaos_vrs.so"; break; }
+done
 
 cp "$RT_DIR/system.prop" "$RT_DIR/post-fs-data.sh" "$RT_DIR/reopt_apps.sh" "$STAGE/"
 cp "$RT_DIR/service.sh" "$STAGE/runtime.sh"
@@ -33,7 +38,11 @@ cp -r "$RT_DIR/overlays" "$STAGE/overlays"
 
 chmod 755 "$STAGE/bin/chaos" "$STAGE/bin/chaos-xray" \
           "$STAGE/customize.sh" "$STAGE/post-fs-data.sh" "$STAGE/service.sh" \
-          "$STAGE/runtime.sh" "$STAGE/action.sh" "$STAGE/reopt_apps.sh" "$STAGE/uninstall.sh"
+          "$STAGE/runtime.sh" "$STAGE/action.sh" "$STAGE/reopt_apps.sh" \
+          "$STAGE/uninstall.sh" "$STAGE/trim_profiles.sh"
+[ -f "$STAGE/bin/io_prefetch" ] && chmod 755 "$STAGE/bin/io_prefetch"
+[ -f "$STAGE/bin/cache_extd" ] && chmod 755 "$STAGE/bin/cache_extd"
+[ -f "$STAGE/bin/libVkLayer_chaos_vrs.so" ] && chmod 755 "$STAGE/bin/libVkLayer_chaos_vrs.so"
 find "$STAGE/system_ext" "$STAGE/overlays" -type f -exec chmod 644 {} +
 
 (cd "$STAGE" && python3 -c '

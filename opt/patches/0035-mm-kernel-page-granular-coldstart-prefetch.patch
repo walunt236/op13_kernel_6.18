@@ -43,7 +43,7 @@ diff --git a/mm/coldstart_prefetch.c b/mm/coldstart_prefetch.c
 new file mode 100644
 --- /dev/null
 +++ b/mm/coldstart_prefetch.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,350 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Page-granular cold-start fault recorder and async 64KB ContPTE prefetch engine. */
 +#include <linux/atomic.h>
@@ -224,7 +224,9 @@ new file mode 100644
 +		unsigned long chunk;
 +
 +		if (!IS_ERR(folio)) {
-+			unsigned long step = folio_nr_pages(folio) - (cur - folio->index);
++			unsigned long fidx = folio->index, fnr = folio_nr_pages(folio);
++			unsigned long step = (cur >= fidx && cur - fidx < fnr) ?
++				(fnr - (cur - fidx)) : 1UL;
 +
 +			folio_put(folio);
 +			atomic64_add(min_t(unsigned long, step, end - cur), &cs_stat_skipped);

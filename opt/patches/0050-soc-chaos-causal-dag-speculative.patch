@@ -862,7 +862,7 @@ index ed104a6..01da888 100644
  #include <linux/file.h>
  #include <linux/fs.h>
  #include <linux/hash.h>
-@@ -377,6 +382,8 @@ void __markov_on_file_fault(struct file *file, pgoff_t index, bool major)
+@@ -379,6 +384,8 @@ void __markov_on_file_fault(struct file *file, pgoff_t index, bool major)
  
  	/* Verify useful hits on cached minor faults too (O(64) L1-hot scan). */
  	mk_spec_check_hit(dev, ino, cur_cl, now);
@@ -871,7 +871,7 @@ index ed104a6..01da888 100644
  
  	/* Per-(tgid, dev, ino) lockless tracker prevents multi-file clobbering. */
  	hidx = (u32)hash_64(((u64)current->tgid << 32) ^ ((u64)dev << 16) ^ (u64)ino, 8);
-@@ -598,4 +605,76 @@ static int __init markov_prefault_init(void)
+@@ -600,4 +607,95 @@ static int __init markov_prefault_init(void)
  		MK_SHARDS, MK_SETS_PER_SHARD * MK_WAYS);
  	return 0;
  }
@@ -929,21 +929,40 @@ index ed104a6..01da888 100644
 +		return;
 +
 +	{
++		struct inode *inode = file_inode(target);
 +		struct address_space *mapping = target->f_mapping;
 +		pgoff_t dst_pgoff = (pgoff_t)cluster << MK_CONTPTE_ORDER;
-+		struct file_ra_state ra = {
-+			.ra_pages = MK_CONTPTE_PAGES,
-+			.size = MK_CONTPTE_PAGES,
-+			.order = MK_CONTPTE_ORDER,
-+		};
++		loff_t isize;
++		struct folio *f;
 +
-+		if (mapping && !xa_load(&mapping->i_pages, dst_pgoff)) {
++		if (!S_ISREG(inode->i_mode) || !mapping ||
++		    (!mapping->a_ops->readahead && !mapping->a_ops->read_folio))
++			goto out_fput;
++		isize = i_size_read(inode);
++		if (isize <= 0 || dst_pgoff > (pgoff_t)((isize - 1) >> PAGE_SHIFT))
++			goto out_fput;
++		f = filemap_get_folio(mapping, dst_pgoff);
++		if (!IS_ERR(f)) {
++			folio_put(f);
++			atomic64_inc(&mk_stat_cached);
++			goto out_fput;
++		}
++		{
++			struct file_ra_state ra = {
++				.start = dst_pgoff,
++				.size = MK_CONTPTE_PAGES,
++				.async_size = 0,
++				.ra_pages = MK_CONTPTE_PAGES,
++				.order = MK_CONTPTE_ORDER,
++			};
 +			DEFINE_READAHEAD(ractl, target, &ra, mapping, dst_pgoff);
++
 +			mk_spec_record(dev, ino, cluster);
 +			page_cache_ra_order(&ractl, &ra);
 +			atomic64_inc(&mk_stat_issued);
 +		}
 +	}
++out_fput:
 +	fput(target);
 +}
 +EXPORT_SYMBOL_GPL(markov_causal_spec_prefetch);

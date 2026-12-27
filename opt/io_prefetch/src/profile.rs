@@ -7,9 +7,9 @@ use std::path::Path;
 use crate::ebpf::EbpfRec;
 use crate::sys::{dev_major, dev_minor, epoch_sec, now_ms};
 
-pub const MODDIR: &str = "/data/adb/modules/io_prefetch";
-pub const PROF_DIR: &str = "/data/adb/modules/io_prefetch/profiles";
-pub const LOGFILE: &str = "/data/adb/modules/io_prefetch/prefetch.log";
+pub const MODDIR: &str = "/data/adb/chaos";
+pub const PROF_DIR: &str = "/data/adb/chaos/io_profiles";
+pub const LOGFILE: &str = "/data/adb/chaos/io_prefetch.log";
 pub const PAGE_BYTES: u64 = 4096;
 pub const MAX_PREFETCH_BYTES: u64 = 64 << 20;
 pub const MERGE_GAP: u64 = 16384;

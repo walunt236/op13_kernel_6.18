@@ -263,8 +263,9 @@ static bool pnext_has_stype(const void *pnext, VkStructureType st)
 	return false;
 }
 
-/* Optional process whitelist guard: if /data/local/debug/vulkan/vrs_whitelist.txt exists,
- * only matching packages/binaries enable VRS injection (zero impact on SF/HWUI/anti-cheat). */
+/* Strict fail-closed process whitelist guard: only packages/binaries listed in
+ * /data/local/debug/vulkan/vrs_whitelist.txt (or explicitly opting in via
+ * CHAOS_VRS_FORCE) enable VRS injection (zero impact on SF/HWUI/other apps). */
 static bool process_allowed_for_vrs(void)
 {
 	const char *env = getenv("CHAOS_VRS_FORCE");
@@ -273,7 +274,7 @@ static bool process_allowed_for_vrs(void)
 
 	FILE *f = fopen("/data/local/debug/vulkan/vrs_whitelist.txt", "r");
 	if (!f)
-		return true; /* Per-app Android gpu_debug_app already scoped this process. */
+		return false; /* Fail-closed if whitelist is missing or unreadable. */
 
 	char cmdline[256] = { 0 };
 	FILE *cf = fopen("/proc/self/cmdline", "r");
