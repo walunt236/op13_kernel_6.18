@@ -780,7 +780,8 @@ static __always_inline bool cur_is_lock_vip(struct task_struct *cur)
 	tctx = bpf_task_storage_get(&task_stor, cur, NULL, 0);
 	if (!tctx)
 		return false;
-	return tctx->tier == TIER_INTERACTIVE || tctx->vendor_hot != 0 ||
+	/* Restrict lock-chain penetration to genuine direct VIPs (prevents T0 contagion storm). */
+	return tctx->t0_direct != 0 || tctx->vendor_hot != 0 ||
 	       tctx->vendor_heavy != 0 || tctx->uclamp_min >= 128U;
 }
 
@@ -2069,6 +2070,8 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 				lock_holder_t0 = true;
 				lock_holder_c1 = (raw_u & 1ULL) != 0;
 				stat_inc(st, STAT_LOCK_OWNER_BOOST);
+				if (!lock_holder_c1)
+					stat_inc(st, STAT_LOCK_FUTEX_HANDOFF);
 				g_lock.owner_eval_hits++;
 			} else {
 				bpf_map_delete_elem(&lock_boost_tid, &tid);
@@ -2127,32 +2130,38 @@ static __always_inline void eval_task(struct task_struct *p, struct task_ctx *tc
 	      (CHAOS_READ_ONCE(online_mask) & topo_c1_mask) && !allows_c1))) {
 		tier = TIER_BACKGROUND;
 	} else {
-		/* Tier 0: Direct interactive/rendering signals. */
+		/* Tier 0: Direct interactive/rendering signals (de-inflated so VIPs keep clean DSQ_C0_CRIT). */
 		if (lock_holder_t0) {
+			/* Boost lock holder to T0 to break priority inversion, without spawning 1-hop cascade. */
 			tier = TIER_INTERACTIVE;
-			direct_t0 = true;
+			direct_t0 = false;
 		} else if (umin >= c->t0_uclamp_min) {
 			tier = TIER_INTERACTIVE;
 			direct_t0 = !is_kthread;
 			stat_inc(st, STAT_T0_UCLAMP);
-		} else if (lat_sens && (umin > 0 || nice < 0 ||
-					(tctx && tctx->util_ewma >= 200))) {
-			tier = TIER_INTERACTIVE;
-			direct_t0 = !is_kthread;
-			stat_inc(st, STAT_T0_LATSENS);
-		} else if (!is_kthread && nice <= -4) {
+		} else if (vendor_crit) {
 			tier = TIER_INTERACTIVE;
 			direct_t0 = true;
+			stat_inc(st, STAT_T0_VENDOR);
+		} else if (!is_kthread && nice <= -8) {
+			/* Urgent display (-8), gameopt (-10), audio (-16): true VIPs. */
+			tier = TIER_INTERACTIVE;
+			direct_t0 = true;
+			stat_inc(st, STAT_T0_NICE);
+		} else if (lat_sens && (umin >= 64U || nice <= -2)) {
+			tier = TIER_INTERACTIVE;
+			direct_t0 = !is_kthread && (umin >= 64U || nice <= -4);
+			stat_inc(st, STAT_T0_LATSENS);
+		} else if (!is_kthread && nice <= -4 && allows_c1 && (lat_sens || umin > 0)) {
+			/* Foreground -4..-7 helpers get T0 without 1-hop contagion. */
+			tier = TIER_INTERACTIVE;
+			direct_t0 = false;
 			stat_inc(st, STAT_T0_NICE);
 		} else if (is_kthread && nice <= -10) {
 			/* Fast dispatch for high-prio kworkers without polluting 1-hop T0 inheritance. */
 			tier = TIER_INTERACTIVE;
 			direct_t0 = false;
 			stat_inc(st, STAT_T0_NICE);
-		} else if (vendor_crit) {
-			tier = TIER_INTERACTIVE;
-			direct_t0 = true;
-			stat_inc(st, STAT_T0_VENDOR);
 		} else if (c->gpu_synergy && !is_kthread && tctx &&
 			   tctx->gpu_fence_wake_ts && now > tctx->gpu_fence_wake_ts &&
 			   (now - tctx->gpu_fence_wake_ts) < 8000000ULL) {
