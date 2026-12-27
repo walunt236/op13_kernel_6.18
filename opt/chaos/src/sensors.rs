@@ -815,8 +815,10 @@ impl SensorHub {
         self.sample_seq = self.sample_seq.wrapping_add(1);
         self.initialized = true;
 
+        // KGSL devfreq polls at ~1 Hz during steady high-clock/clamped loads; keep telemetry
+        // fresh across 1.35s so 1 Hz samples never falsely drop to 0% -> +98% phantom di/dt spikes.
         let gpu_fresh =
-            gs.last_busy_ts > 0 && now_ns.saturating_sub(gs.last_busy_ts) < 350_000_000;
+            gs.last_busy_ts > 0 && now_ns.saturating_sub(gs.last_busy_ts) < 1_350_000_000;
         let (frame_samples, d_sde_underruns) = self.drain_frame_ring(valid_delta);
         let m12_enabled = !Path::new(CHAOS_M12_PAUSE_FILE).exists();
 
