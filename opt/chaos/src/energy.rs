@@ -60,16 +60,20 @@ pub const SM8750_C1_OPPS: &[OppPoint] = &[
     OppPoint { freq_khz: 4_320_000, perf: 1024, power_eas: 655_164.0, cost: 6398.0 },
 ];
 
-/// Verified SM8750 (OnePlus 13) DDR 10-OPP table (MHz) and live-calibrated 2S incremental rail power (mW).
-/// Live sweep on SM8750 confirmed flat low leakage up to 3686 MHz (idx 7) followed by a sharp VDDQ/MXC
-/// voltage cliff at 4224 MHz (+~700 mW 2S) and 4761 MHz (+~1100 mW 2S).
+/// Verified SM8750 (OnePlus 13) DDR 10-OPP table (MHz) and screen-off symmetric-calibrated 2S
+/// incremental static rail power (mW, bl=0, 20.9C, fwd+rev sweep):
+/// 547..3686 MHz is flat (~443..460 mW total system -> 15..65 mW incremental DDR rail);
+/// 4224 MHz steps +~75 mW (517 mW total) and 4761 MHz steps +~180 mW (622 mW total).
 pub const SM8750_DDR_OPPS_MHZ: [u32; 10] = [547, 1353, 1555, 1708, 2092, 2736, 3187, 3686, 4224, 4761];
-pub const SM8750_DDR_STATIC_2S_MW: [f64; 10] = [20.0, 42.0, 56.0, 72.0, 102.0, 148.0, 195.0, 255.0, 960.0, 1390.0];
+pub const SM8750_DDR_STATIC_2S_MW: [f64; 10] = [15.0, 24.0, 28.0, 32.0, 38.0, 46.0, 54.0, 65.0, 140.0, 245.0];
 
-/// Verified SM8750 (OnePlus 13) LLCC 7-OPP table (MHz) and live-calibrated 2S incremental rail power (mW).
-/// Live sweep confirmed LLCC stays cheap across 350..1211 MHz, making it a high-leverage latency shield.
+/// Verified SM8750 (OnePlus 13) LLCC 7-OPP table (MHz) and screen-off symmetric-calibrated 2S
+/// incremental static rail power (mW, bl=0, 20.9C, fwd+rev sweep):
+/// 350..933 MHz is flat (~393..402 mW total system -> 10..38 mW incremental LLCC rail), making
+/// 933 MHz (idx 4) the exact free sweet spot; 1066/1211 MHz cross a +~200 mW MX/CX voltage cliff
+/// (603 / 584 mW total in both forward and reverse sweeps).
 pub const SM8750_LLCC_OPPS_MHZ: [u32; 7] = [350, 533, 600, 806, 933, 1066, 1211];
-pub const SM8750_LLCC_STATIC_2S_MW: [f64; 7] = [10.0, 22.0, 32.0, 52.0, 68.0, 88.0, 112.0];
+pub const SM8750_LLCC_STATIC_2S_MW: [f64; 7] = [10.0, 16.0, 20.0, 28.0, 38.0, 235.0, 255.0];
 
 /// Estimate 2S DDR + LLCC rail power (mW) for discrete OPP indices and memory traffic intensity (0..1).
 #[inline]
@@ -77,8 +81,8 @@ pub fn bus_rail_power_mw(ddr_idx: usize, llcc_idx: usize, traffic: f64) -> f64 {
     let di = ddr_idx.min(SM8750_DDR_OPPS_MHZ.len() - 1);
     let li = llcc_idx.min(SM8750_LLCC_OPPS_MHZ.len() - 1);
     let t = traffic.clamp(0.0, 1.0);
-    let ddr_dyn = (SM8750_DDR_OPPS_MHZ[di] as f64 / 4761.0) * 340.0 * t;
-    let llcc_dyn = (SM8750_LLCC_OPPS_MHZ[li] as f64 / 1211.0) * 95.0 * t;
+    let ddr_dyn = (SM8750_DDR_OPPS_MHZ[di] as f64 / 4761.0).powf(1.35) * 380.0 * t;
+    let llcc_dyn = (SM8750_LLCC_OPPS_MHZ[li] as f64 / 1211.0).powf(1.25) * 110.0 * t;
     SM8750_DDR_STATIC_2S_MW[di] + SM8750_LLCC_STATIC_2S_MW[li] + ddr_dyn + llcc_dyn
 }
 

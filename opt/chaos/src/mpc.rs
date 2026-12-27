@@ -798,8 +798,9 @@ impl MpcController {
 
     /// M18 4-rail Lagrangian solver for discrete SM8750 DDR (0..9) + LLCC (0..6) OPPs and
     /// memlat/bwmon ceilings (`ceil_p1`: 0=uncapped, 1..N = max OPP index + 1).
-    /// Exploits live-calibrated SM8750 physics: LLCC 350..1211 MHz is cheap while DDR crosses
-    /// a +700..1100 mW 2S voltage cliff above 3686 MHz (idx 7).
+    /// Exploits clean screen-off symmetric SM8750 physics:
+    /// - DDR is flat 547..3686 MHz (idx 0..7), stepping +~75 mW at 4224 MHz and +~180 mW at 4761 MHz.
+    /// - LLCC is flat 350..933 MHz (idx 0..4), then crosses a +~200 mW MX/CX voltage cliff at 1066/1211 MHz.
     fn solve_bus_rails(
         &self,
         tel: &TickTelemetry,
@@ -816,13 +817,13 @@ impl MpcController {
         let traffic = (0.12 * busy + 0.35 * tel.mem_stall_frac + (tel.gpu_busy_pct as f64 / 200.0))
             .clamp(0.05, 1.0);
 
-        // Shadow price of bus power (mW -> utility units): rises under thermal pressure & clean Pareto trim.
+        // Shadow price of bus power (mW -> utility units): calibrated to true 25..500 mW 2S rail scale.
         let pareto_pen = if fctl.actuate && !mem_bn { 0.45 * fctl.pareto_trim } else { 0.0 };
-        let lambda_mw = (0.0014 + 0.0016 * self.dual_therm + 0.0009 * pareto_pen
-            - 0.0007 * self.dual_lat.min(1.0))
-            .clamp(0.00045, 0.0045);
+        let lambda_mw = (0.0022 + 0.0022 * self.dual_therm + 0.0012 * pareto_pen
+            - 0.0011 * self.dual_lat.min(1.0))
+            .clamp(0.0006, 0.0065);
 
-        // Determine regime ceiling first so memlat/bwmon cannot jump the 4224/4761 MHz cliff needlessly.
+        // Determine regime ceiling first so memlat/bwmon cannot jump DDR/LLCC voltage cliffs needlessly.
         let ddr_ceil_idx: usize = if !tel.screen_on {
             2 // 1555 MHz screen-off ceiling
         } else if regime == REGIME_IDLE {
@@ -832,14 +833,18 @@ impl MpcController {
         } else if regime == REGIME_MEMWALL || mem_bn {
             if tel.mem_stall_frac >= 0.34 || self.dual_lat >= 0.45 || (mem_bn && fctl.jank_severity >= 0.35) {
                 9 // 4761 MHz unlocked for genuine heavy memwall / mem-jank
+            } else if tel.mem_stall_frac >= 0.22 {
+                8 // 4224 MHz (+~75 mW static step) for moderate-heavy memwall
             } else {
-                7 // 3686 MHz cliff edge
+                7 // 3686 MHz flat-floor edge
             }
         } else if regime == REGIME_GAME {
             if fctl.actuate && fctl.pareto_trim >= 0.30 && tel.mem_stall_frac < 0.14 {
                 6 // 3187 MHz clean GPU-paced Pareto cap
+            } else if tel.mem_stall_frac >= 0.22 || self.dual_lat >= 0.40 {
+                8 // 4224 MHz under memory-heavy gaming
             } else {
-                7 // 3686 MHz (blocks wasteful 4224/4761 MHz +700..1100 mW cliff)
+                7 // 3686 MHz flat-floor edge
             }
         } else if regime == REGIME_COMPUTE || busy >= 3.0 {
             6 // 3187 MHz multi-core burst ceiling
@@ -852,14 +857,25 @@ impl MpcController {
             }
         };
 
+        // LLCC sweet spot is 933 MHz (idx 4): flat up to 933 MHz, +~200 mW MX/CX voltage cliff at 1066/1211 MHz.
         let llcc_ceil_idx: usize = if !tel.screen_on {
             2 // 600 MHz
         } else if regime == REGIME_IDLE {
             3 // 806 MHz
-        } else if regime == REGIME_MEMWALL || regime == REGIME_GAME || mem_bn {
-            6 // 1211 MHz (cheap latency shield)
         } else if regime == REGIME_THERMAL {
-            4 // 933 MHz
+            4 // 933 MHz (exact pre-cliff edge)
+        } else if regime == REGIME_MEMWALL || mem_bn {
+            if tel.mem_stall_frac >= 0.30 || self.dual_lat >= 0.40 || (mem_bn && fctl.jank_severity >= 0.30) {
+                6 // 1211 MHz unlocked when severe memwall justifies +200 mW cliff
+            } else {
+                4 // 933 MHz pre-cliff sweet spot
+            }
+        } else if regime == REGIME_GAME {
+            if tel.mem_stall_frac >= 0.22 || self.dual_lat >= 0.38 {
+                6 // 1211 MHz under bandwidth-bound gaming
+            } else {
+                4 // 933 MHz: avoids +200 mW 1066 MHz cliff while keeping full pre-cliff L3 shield
+            }
         } else {
             4 // 933 MHz for UI/MIXED/COMPUTE
         };
@@ -1492,7 +1508,9 @@ mod tests {
         assert!(dc_ui >= 1 && dc_ui <= 5, "UI DDR ceiling must block 3187/3686 spikes: ceil_p1={dc_ui}");
         assert_eq!(ui_lut.flags & CHAOS_MPC_F_C1_SANCTUARY, 0, "UI must keep C1 open for bursts");
 
-        // 2) Heavy game without memwall: must stay below 4224 MHz cliff (ceil_p1 <= 8) and activate C1 sanctuary.
+        // 2) Heavy game without memwall: must stay below 4224 MHz DDR cliff (ceil_p1 <= 8),
+        //    park LLCC right on the 933 MHz pre-cliff sweet spot (idx=4, ceil_p1=5) avoiding the
+        //    +200 mW 1066 MHz cliff, and activate C1 sanctuary.
         let mut game = base_tel();
         game.c0_busy_cores = 2.8;
         game.c1_busy_cores = 1.1;
@@ -1501,11 +1519,11 @@ mod tests {
         game.mem_stall_frac = 0.12;
         let g_lut = ctrl.step(&game);
         let (_dg, lg, dcg, lcg) = decode_bus_policy_flags(g_lut.flags);
-        assert!(dcg >= 1 && dcg <= 8, "Game without memwall must avoid +700mW 4224MHz cliff: ceil_p1={dcg}");
-        assert!(lg >= 2 && lcg == 7, "Game should leverage cheap LLCC shield: llcc={lg} ceil_p1={lcg}");
+        assert!(dcg >= 1 && dcg <= 8, "Game without memwall must cap DDR <= 3686MHz: ceil_p1={dcg}");
+        assert!(lg >= 3 && lcg == 5, "Game without memwall must ride 933MHz LLCC pre-cliff edge: llcc={lg} ceil_p1={lcg}");
         assert_ne!(g_lut.flags & CHAOS_MPC_F_C1_SANCTUARY, 0, "Heavy game must activate dynamic C1 sanctuary");
 
-        // 3) Severe memwall: must unlock high DDR/LLCC while C0 stays capped below its cliff.
+        // 3) Severe memwall: must unlock full 4761 MHz DDR & 1211 MHz LLCC while C0 stays capped.
         let mut mw = base_tel();
         mw.c0_busy_cores = 3.2;
         mw.c1_busy_cores = 0.5;
@@ -1513,9 +1531,10 @@ mod tests {
         mw.mem_stall_frac = 0.42;
         mw.avg_l2_mpki = 38;
         let mw_lut = ctrl.step(&mw);
-        let (dm, lm, dcm, _lcm) = decode_bus_policy_flags(mw_lut.flags);
+        let (dm, lm, dcm, lcm) = decode_bus_policy_flags(mw_lut.flags);
         assert!(dm >= 4, "Severe memwall must boost DDR target: idx={dm}");
         assert!(lm >= 4, "Severe memwall must boost LLCC target: idx={lm}");
-        assert_eq!(dcm, 10, "Severe memwall must unlock full 4761 MHz ceiling");
+        assert_eq!(dcm, 10, "Severe memwall must unlock full 4761 MHz DDR ceiling");
+        assert_eq!(lcm, 7, "Severe memwall must unlock full 1211 MHz LLCC ceiling");
     }
 }
