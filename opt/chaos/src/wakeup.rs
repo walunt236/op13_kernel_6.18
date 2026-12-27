@@ -148,6 +148,7 @@ pub struct WakeupGovernor {
     fg_scratch: HashSet<u32>,
     bg_scratch: HashSet<u32>,
     last_scan_ns: u64,
+    last_fg_check_ns: u64,
     last_lpm_change_ns: u64,
     lpm_pred_disabled: Option<bool>,
     last_screen_on: Option<bool>,
@@ -203,10 +204,36 @@ impl WakeupGovernor {
             }
         }
 
-        // 2. Background timerslack coalescing scan (every 10s screen-on, 30s screen-off,
-        //    plus immediate refresh on screen-off -> screen-on wake transition).
+        // 2. Fast 1s foreground restoration: if a managed background app just entered top-app,
+        //    restore its 50us timerslack within <=1s instead of waiting up to 10s.
         let screen_woke = self.last_screen_on == Some(false) && screen_on;
         self.last_screen_on = Some(screen_on);
+        if screen_on
+            && !self.managed_pids.is_empty()
+            && (screen_woke || now_ns.saturating_sub(self.last_fg_check_ns) >= 1_000_000_000)
+        {
+            self.last_fg_check_ns = now_ns;
+            read_cgroup_pids(FG_CGROUPS, &mut self.fg_scratch);
+            let mut promoted = Vec::new();
+            for &pid in self.managed_pids.keys() {
+                if self.fg_scratch.contains(&pid) {
+                    promoted.push(pid);
+                }
+            }
+            if !promoted.is_empty() {
+                for pid in promoted {
+                    self.managed_pids.remove(&pid);
+                    if Path::new(&format!("/proc/{pid}")).exists() {
+                        let _ = write_pid_timerslack(pid, SLACK_DEFAULT_NS);
+                        self.total_restored_pids = self.total_restored_pids.saturating_add(1);
+                    }
+                }
+                self.write_status(true, screen_on);
+            }
+        }
+
+        // 3. Background timerslack coalescing scan (every 10s screen-on, 30s screen-off,
+        //    plus immediate refresh on screen-off -> screen-on wake transition).
         let interval_ns = if screen_on { 10_000_000_000 } else { 30_000_000_000 };
         if !screen_woke
             && self.last_scan_ns != 0

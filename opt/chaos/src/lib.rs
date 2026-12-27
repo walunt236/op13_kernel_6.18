@@ -1546,15 +1546,16 @@ fn cmd_audit() -> i32 {
             );
         }
 
-        // 4. RLS boundary pinning check
+        // 4. RLS boundary pinning check (covers c0, gpu, and leak bounds)
         let em = EnergyModel::load_or_default();
         let pinned_c0 = em.theta[0] <= 2.65 || em.theta[0] >= 5.75;
+        let pinned_gpu = em.theta[2] <= 1550.0 || em.theta[2] >= 11_900.0;
         let pinned_leak = em.theta[3] <= 32.0 || em.theta[3] >= 495.0;
         let lvl = if em.rls_updates < 30 {
             "PASS"
-        } else if !pinned_c0 && !pinned_leak && em.ema_err_mw <= 350.0 {
+        } else if !pinned_c0 && !pinned_gpu && !pinned_leak && em.ema_err_mw <= 350.0 {
             "PASS"
-        } else if em.ema_err_mw <= 600.0 {
+        } else if !pinned_gpu && em.ema_err_mw <= 600.0 {
             "WARN"
         } else {
             "FAIL"
@@ -1563,7 +1564,7 @@ fn cmd_audit() -> i32 {
             lvl,
             "rls_energy_model",
             &format!(
-                "updates={} ema_err={:.1}mW theta=[c0={:.2} c1={:.2} gpu={:.0} leak={:.1} base={:.0}] pinned=(c0:{pinned_c0},leak:{pinned_leak})",
+                "updates={} ema_err={:.1}mW theta=[c0={:.2} c1={:.2} gpu={:.0} leak={:.1} base={:.0}] pinned=(c0:{pinned_c0},gpu:{pinned_gpu},leak:{pinned_leak})",
                 em.rls_updates, em.ema_err_mw,
                 em.theta[0], em.theta[1], em.theta[2], em.theta[3], em.theta[4]
             ),

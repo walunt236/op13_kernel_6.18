@@ -121,6 +121,8 @@ pub struct VrsController {
     policy_check_div: u8,
     policy: VrsPolicy,
     shm_ready: bool,
+    last_pub_ns: u64,
+    last_pub_state: (u32, u32, u32, u32, u32, u32),
 }
 
 impl Default for VrsController {
@@ -137,6 +139,8 @@ impl VrsController {
             policy_check_div: 0,
             policy: read_vrs_policy(),
             shm_ready: false,
+            last_pub_ns: 0,
+            last_pub_state: (u32::MAX, 0, 0, 0, 0, 0),
         };
         ctl.ensure_shm();
         ctl
@@ -262,7 +266,7 @@ impl VrsController {
         pareto_trim_pct: u32,
     ) {
         self.policy_check_div = self.policy_check_div.wrapping_add(1);
-        if self.policy_check_div % 5 == 1 {
+        if self.policy_check_div % 20 == 1 {
             self.policy = read_vrs_policy();
             self.ensure_shm();
         }
@@ -277,15 +281,25 @@ impl VrsController {
             jank_pct,
             pareto_trim_pct,
         );
-        self.publish_header(
-            now_ns,
-            mode,
-            flags,
-            pareto_trim_pct,
-            gpu_busy_pct,
-            (skin_c * 10.0).round().clamp(0.0, 1500.0) as u32,
-            (jank_pct * 10.0).round().clamp(0.0, 1000.0) as u32,
-        );
+        let skin_c_x10 = (skin_c * 10.0).round().clamp(0.0, 1500.0) as u32;
+        let jank_x10 = (jank_pct * 10.0).round().clamp(0.0, 1000.0) as u32;
+        let next_state = (mode, flags, pareto_trim_pct, gpu_busy_pct, skin_c_x10, jank_x10);
+        // Dirty-gate SHM writes (immediate on change, 2s heartbeat when steady) to avoid 10Hz open/write churn.
+        if next_state != self.last_pub_state
+            || now_ns.saturating_sub(self.last_pub_ns) >= 2_000_000_000
+        {
+            self.last_pub_state = next_state;
+            self.last_pub_ns = now_ns;
+            self.publish_header(
+                now_ns,
+                mode,
+                flags,
+                pareto_trim_pct,
+                gpu_busy_pct,
+                skin_c_x10,
+                jank_x10,
+            );
+        }
     }
 
     /// Update only the first 40 bytes (guard-owned header) in-place so the Vulkan layer's
@@ -368,6 +382,8 @@ mod tests {
             policy_check_div: 0,
             policy: VrsPolicy::Auto,
             shm_ready: true,
+            last_pub_ns: 0,
+            last_pub_state: (u32::MAX, 0, 0, 0, 0, 0),
         };
 
         // Calm game below cliff -> stays 1x1.
@@ -418,6 +434,8 @@ mod tests {
             policy_check_div: 0,
             policy: VrsPolicy::Auto,
             shm_ready: true,
+            last_pub_ns: 0,
+            last_pub_state: (u32::MAX, 0, 0, 0, 0, 0),
         };
         // Non-game UI scrolling while charging at 42.5C skin -> must remain native 1x1.
         let (m_ui, _) = ctl.compute_mode(

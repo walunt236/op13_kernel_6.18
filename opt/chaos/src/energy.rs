@@ -111,7 +111,12 @@ const C1_C0_RATIO_MAX: f64 = 1.15;
 const RLS_LAMBDA: f64 = 0.992;
 // OnePlus 13 2S fuel gauge has ~10 mA quantization (~88 mW LSB); R = sigma^2 = 100^2 mW^2.
 const RLS_MEAS_VAR: f64 = 10_000.0;
-const RLS_INIT_VAR: [f64; RLS_DIM] = [1.5, 1.5, 2.5e6, 4e3, 4e4];
+const RLS_INIT_VAR: [f64; RLS_DIM] = [1.0, 1.0, 4e5, 800.0, 3e4];
+// Minimum excitation thresholds before a parameter may absorb battery innovation:
+// - phi_gpu >= 0.12 prevents 222MHz UI (~0.025) + Wi-Fi/video bursts from pinning theta[gpu] -> MAX
+// - phi_leak >= 1.15 requires warm silicon (>~52C) so Arrhenius leakage separates cleanly from flat base
+const RLS_EXC_MIN: [f64; RLS_DIM] = [18.0, 18.0, 0.12, 1.15, 0.1];
+const RLS_HUBER_ERR_MW: f64 = 1500.0;
 
 #[inline]
 fn project_silicon_coupling(theta: &mut [f64; RLS_DIM]) {
@@ -335,52 +340,67 @@ impl EnergyModel {
         if !discharging || meas_power_mw < 150.0 || meas_power_mw > 25_000.0 {
             return pred;
         }
-        let err = meas_power_mw - pred;
+        let raw_err = meas_power_mw - pred;
         // Reject extreme transient glitches (>6W single-tick spikes from radio/camera flash).
-        if err.abs() > 6000.0 && self.rls_updates > 10 {
+        if raw_err.abs() > 6000.0 && self.rls_updates > 10 {
             return pred;
         }
+        // Huber-clip innovation so transient Wi-Fi/5G/video-decoder spikes cannot slam gains to walls.
+        let err = raw_err.clamp(-RLS_HUBER_ERR_MW, RLS_HUBER_ERR_MW);
 
-        // P * phi
+        // Excitation mask: zero out unexcited channels so low-freq UI never corrupts theta[gpu]
+        // and room-temperature collinearity (arrhenius_leak ~ 1.0) never pins theta[leak] -> MIN.
+        let mut excited = [false; RLS_DIM];
+        let mut phi_eff = [0.0f64; RLS_DIM];
+        for i in 0..RLS_DIM {
+            if phi[i].abs() >= RLS_EXC_MIN[i] {
+                excited[i] = true;
+                phi_eff[i] = phi[i];
+            }
+        }
+
+        // Full P * phi_eff (phi_eff[j] == 0 for unexcited j): mathematically guaranteed PSD!
         let mut p_phi = [0.0f64; RLS_DIM];
         for i in 0..RLS_DIM {
             let mut s = 0.0;
             for j in 0..RLS_DIM {
-                s += self.cov[i][j] * phi[j];
+                s += self.cov[i][j] * phi_eff[j];
             }
             p_phi[i] = s;
         }
         let mut denom = RLS_LAMBDA * RLS_MEAS_VAR;
         for i in 0..RLS_DIM {
-            denom += phi[i] * p_phi[i];
+            denom += phi_eff[i] * p_phi[i];
         }
         if denom <= 1e-9 || !denom.is_finite() {
             return pred;
         }
 
-        let mut k = [0.0f64; RLS_DIM];
-        // Ridge prior anchor prevents unmodeled screen/modem loads & C0/C1 collinearity from
-        // pushing gains into opposing boundary walls over multi-hour soaks.
-        let exc_thresh = [15.0, 20.0, 0.05, 0.3, 0.1];
+        let mut k_full = [0.0f64; RLS_DIM];
         for i in 0..RLS_DIM {
-            k[i] = p_phi[i] / denom;
-            let mut next = self.theta[i] + k[i] * err;
-            let pull = if phi[i].abs() < exc_thresh[i] { 0.005 } else { 0.0015 };
-            next += pull * (THETA_PRIOR[i] - next);
-            self.theta[i] = next;
+            k_full[i] = p_phi[i] / denom;
+            if excited[i] {
+                let mut next = self.theta[i] + k_full[i] * err;
+                next += 0.0015 * (THETA_PRIOR[i] - next);
+                self.theta[i] = next;
+            } else {
+                // Gentle prior anchor only; never absorb residual error on unexcited dimensions.
+                self.theta[i] += 0.002 * (THETA_PRIOR[i] - self.theta[i]);
+            }
         }
         project_silicon_coupling(&mut self.theta);
 
-        // P = (1/lambda) * (P - K * (P*phi)^T), keep symmetric & positive diagonal floor
-        let inv_l = 1.0 / RLS_LAMBDA;
+        // Exact Schur rank-1 update + diagonal congruence forgetting D * P_post * D:
+        // guaranteed symmetric PSD forever while preventing covariance windup on unexcited dims.
+        let sqrt_inv_l = (1.0 / RLS_LAMBDA).sqrt();
         let mut next_cov = [[0.0f64; RLS_DIM]; RLS_DIM];
         for i in 0..RLS_DIM {
+            let si = if excited[i] { sqrt_inv_l } else { 1.0 };
             for j in 0..RLS_DIM {
-                next_cov[i][j] = (self.cov[i][j] - k[i] * p_phi[j]) * inv_l;
+                let sj = if excited[j] { sqrt_inv_l } else { 1.0 };
+                next_cov[i][j] = (self.cov[i][j] - k_full[i] * p_phi[j]) * si * sj;
             }
         }
-        // Bound diagonal covariance by RLS_INIT_VAR (prevents multi-hour idle windup) and
-        // enforce Cauchy-Schwarz off-diagonal stability so P stays positive-definite.
         for i in 0..RLS_DIM {
             self.cov[i][i] = next_cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
         }
@@ -395,7 +415,7 @@ impl EnergyModel {
         }
 
         self.rls_updates += 1;
-        let abs_e = err.abs();
+        let abs_e = raw_err.abs();
         self.ema_err_mw = if self.rls_updates == 1 {
             abs_e
         } else {
@@ -409,7 +429,7 @@ impl EnergyModel {
             let _ = fs::create_dir_all(parent);
         }
         let mut s = format!(
-            "v3 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
+            "v4 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
             self.rls_updates,
             self.ema_err_mw,
             self.theta[0], self.theta[1], self.theta[2], self.theta[3], self.theta[4]
@@ -434,12 +454,12 @@ impl EnergyModel {
         let mut cov = self.cov;
         let mut updates = 0u64;
         let mut ema_err = 0.0f64;
-        let mut got_v3 = false;
+        let mut got_v4 = false;
         let mut got_theta = false;
 
         for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("v3 ") {
-                got_v3 = true;
+            if let Some(rest) = line.strip_prefix("v4 ") {
+                got_v4 = true;
                 for tok in rest.split_whitespace() {
                     if let Some(v) = tok.strip_prefix("updates=") {
                         updates = v.parse().unwrap_or(0);
@@ -470,7 +490,7 @@ impl EnergyModel {
                 }
             }
         }
-        if got_v3 && got_theta {
+        if got_v4 && got_theta {
             project_silicon_coupling(&mut theta);
             for i in 0..RLS_DIM {
                 cov[i][i] = cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
@@ -699,5 +719,44 @@ mod tests {
         let pred_tot = em.predict_total_mw(&test_phi, test_off);
         let rel_err = (pred_tot - true_tot).abs() / true_tot;
         assert!(rel_err < 0.04, "v3 RLS total rel_err={rel_err:.4} pred={pred_tot:.1} true={true_tot:.1}");
+    }
+
+    #[test]
+    fn test_rls_v4_excitation_gate_blocks_222mhz_ui_gpu_and_roomtemp_leak_pinning() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        // Simulate 300 ticks of 222MHz Twitter/social scrolling at cool room temp (36C) with
+        // +1500mW unmodeled Wi-Fi/video-decoder spikes: theta[gpu] must NOT jump to MAX and
+        // theta[leak] must NOT collapse to MIN!
+        for step in 0..300usize {
+            let s = step as f64;
+            let phi = em.build_features(
+                &[(1_555_200, 10)],
+                &[(1_017_600, 10)],
+                0.8 + 0.6 * (s * 0.3).sin().abs(),
+                0.05,
+                222,
+                35,
+                36.0,
+                35.0,
+                33.0,
+                1.2,
+                0.05,
+            );
+            let burst = if step % 3 == 0 { 1600.0 } else { 300.0 };
+            let off = oled_display_power_mw(true, 0.30) + bus_rail_power_mw(0, 0, 0.25);
+            let meas = em.predict_total_mw(&phi, off) + burst;
+            em.update_rls_with_offset(&phi, meas, off, true);
+        }
+        assert!(
+            (em.theta[2] - THETA_PRIOR[2]).abs() < 100.0,
+            "222MHz UI bursts must NOT corrupt theta[gpu]: got {:.1}",
+            em.theta[2]
+        );
+        assert!(
+            em.theta[3] > 80.0 && em.theta[3] < 200.0,
+            "room-temp UI must NOT pin theta[leak] to floor/ceiling: got {:.1}",
+            em.theta[3]
+        );
     }
 }

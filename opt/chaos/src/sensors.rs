@@ -214,7 +214,8 @@ impl ThermalPaths {
                 p.c1.push(temp_path);
             } else if ty.starts_with("cpu-1-") || ty.starts_with("cpuss-1") {
                 c1_all.push(temp_path);
-            } else if ty == "gpuss-0" || ty == "gpuss-2" {
+            } else if ty == "gpuss-0" || ty == "gpuss-2" || ty == "gpuss-4" || ty == "gpuss-5" {
+                // Adreno 830 gpuss-4/5 are the real shader hotspots (+8..10C above gpuss-0/2 under 3D load).
                 p.gpu.push(temp_path);
             } else if ty == "shell_front" || ty == "shell_frame" || ty == "shell_back" || ty.contains("skin") {
                 p.skin.push(temp_path);
