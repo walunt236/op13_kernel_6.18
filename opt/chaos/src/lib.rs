@@ -41,8 +41,8 @@ use abi::{
 };
 use bench::{cmd_bench_abba, set_mpc_paused, CHAOS_MPC_PAUSE_FILE};
 use gpu_surf::{
-    format_shadow_table, load_learned_table_from, parse_gpu_uv_snapshot, ShadowGpuSurfer,
-    CHAOS_GPU_SHADOW_CONF, CHAOS_GPU_UV_PATH,
+    format_shadow_table, load_learned_table_from, parse_gpu_uv_snapshot, GpuMaxFreqGuard,
+    ShadowGpuSurfer, CHAOS_GPU_SHADOW_CONF, CHAOS_GPU_UV_PATH,
 };
 
 /// RAII temporary kernel wake_lock guard preventing Doze autosleep freezer from
@@ -433,6 +433,7 @@ fn cmd_guard(args: &[String]) -> i32 {
     let mut vrs_ctl = VrsController::new();
     let mut wakeup_gov = WakeupGovernor::new();
     let mut gpu_surfer = ShadowGpuSurfer::new();
+    let mut gpu_max_guard = GpuMaxFreqGuard::discover();
     let mut tick_idx = 0u64;
 
     write_guard_status(0, &per_knob);
@@ -488,6 +489,16 @@ fn cmd_guard(args: &[String]) -> i32 {
                     tel.gpu_busy_pct,
                     tel.gpu_freq_mhz,
                     tel.screen_on,
+                );
+                let hard_gpu_therm_cap = lut.gpu_max_mhz > 0 && (lut.gpu_max_mhz & 1) == 0;
+                gpu_max_guard.step(
+                    tel.now_ns,
+                    tel.screen_on,
+                    tel.therm.skin_c,
+                    tel.therm.gpu_c,
+                    tel.therm.batt_c,
+                    mpc_ctl.dual_therm,
+                    hard_gpu_therm_cap,
                 );
                 if tick_idx % 100 == 0 {
                     mpc_ctl.maybe_persist_rls();

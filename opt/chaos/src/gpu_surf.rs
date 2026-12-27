@@ -10,6 +10,15 @@ use std::path::Path;
 
 pub const CHAOS_GPU_UV_PATH: &str = "/sys/class/kgsl/kgsl-3d0/chaos_gpu_uv";
 pub const CHAOS_GPU_SHADOW_CONF: &str = "/data/adb/chaos/gpu_shadow_table.conf";
+pub const KGSL_DEVFREQ_MAX_PATH: &str = "/sys/class/kgsl/kgsl-3d0/devfreq/max_freq";
+pub const KGSL_AVAIL_FREQS_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies";
+
+// Cool-state thermal safety gates for external GPU devfreq/max_freq unclamp (e.g. ColorOS oiface).
+const UNCLAMP_MAX_SKIN_C: f64 = 39.5;
+const UNCLAMP_MAX_GPU_C: f64 = 72.0;
+const UNCLAMP_MAX_BATT_C: f64 = 40.0;
+const UNCLAMP_MAX_DUAL_THERM: f64 = 0.25;
+const UNCLAMP_CHECK_INTERVAL_NS: u64 = 1_000_000_000;
 
 // Adreno 830 silicon die (`gpuss-*`) thermal thresholds (not chassis skin temp).
 const SURF_THERM_SAFE_C: f64 = 76.0;
@@ -486,6 +495,109 @@ impl ShadowGpuSurfer {
     }
 }
 
+/// Thermal-safe self-healing guard against external one-shot GPU `devfreq/max_freq` clamps
+/// (such as ColorOS `oiface` writing 607 MHz via PM QoS on a cool phone).
+/// Yields immediately once skin, GPU die, or battery actually warms up or MPC enforces thermal cap.
+pub struct GpuMaxFreqGuard {
+    top_freq_hz: u64,
+    last_check_ns: u64,
+    pub unclamp_count: u64,
+}
+
+impl GpuMaxFreqGuard {
+    pub fn discover() -> Self {
+        let top_freq_hz = fs::read_to_string(KGSL_AVAIL_FREQS_PATH)
+            .ok()
+            .and_then(|s| {
+                s.split_whitespace()
+                    .filter_map(|t| t.parse::<u64>().ok())
+                    .max()
+            })
+            .filter(|&hz| (500_000_000..=2_000_000_000).contains(&hz))
+            .unwrap_or(0);
+        Self {
+            top_freq_hz,
+            last_check_ns: 0,
+            unclamp_count: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_top_hz(top_freq_hz: u64) -> Self {
+        Self {
+            top_freq_hz,
+            last_check_ns: 0,
+            unclamp_count: 0,
+        }
+    }
+
+    pub fn decide_unclamp(
+        &self,
+        cur_max_hz: u64,
+        screen_on: bool,
+        skin_c: f64,
+        gpu_c: f64,
+        batt_c: f64,
+        dual_therm: f64,
+        hard_therm_cap: bool,
+    ) -> Option<u64> {
+        if self.top_freq_hz == 0 || !screen_on || hard_therm_cap {
+            return None;
+        }
+        if skin_c >= UNCLAMP_MAX_SKIN_C
+            || gpu_c >= UNCLAMP_MAX_GPU_C
+            || batt_c >= UNCLAMP_MAX_BATT_C
+            || dual_therm >= UNCLAMP_MAX_DUAL_THERM
+        {
+            return None;
+        }
+        if cur_max_hz > 0 && cur_max_hz < self.top_freq_hz {
+            Some(self.top_freq_hz)
+        } else {
+            None
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        now_ns: u64,
+        screen_on: bool,
+        skin_c: f64,
+        gpu_c: f64,
+        batt_c: f64,
+        dual_therm: f64,
+        hard_therm_cap: bool,
+    ) {
+        if self.top_freq_hz == 0 || !screen_on {
+            return;
+        }
+        if self.last_check_ns != 0 && now_ns.saturating_sub(self.last_check_ns) < UNCLAMP_CHECK_INTERVAL_NS {
+            return;
+        }
+        self.last_check_ns = now_ns;
+        let Ok(cur_max_hz) = fs::read_to_string(KGSL_DEVFREQ_MAX_PATH)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .ok_or(())
+        else {
+            return;
+        };
+        if let Some(target_hz) = self.decide_unclamp(
+            cur_max_hz,
+            screen_on,
+            skin_c,
+            gpu_c,
+            batt_c,
+            dual_therm,
+            hard_therm_cap,
+        ) {
+            if fs::write(KGSL_DEVFREQ_MAX_PATH, format!("{target_hz}\n")).is_ok() {
+                self.unclamp_count = self.unclamp_count.saturating_add(1);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +731,27 @@ mod tests {
         let rb3 = parse_gpu_uv_snapshot(&sample_sysfs(false, false, 3, 416, 384));
         assert_eq!(s.decide(12_000_000_000, Some(&rb3), 36.0, 40, 1100, true), None);
         assert_eq!(s.decide(20_000_000_000, None, 35.0, 20, 900, true), None);
+    }
+
+    #[test]
+    fn test_gpu_max_freq_guard_unclamps_only_when_cool() {
+        let g = GpuMaxFreqGuard::with_top_hz(1_100_000_000);
+        // Cool phone clamped to 607 MHz by oiface -> restores 1100 MHz.
+        assert_eq!(
+            g.decide_unclamp(607_000_000, true, 27.0, 52.0, 27.0, 0.0, false),
+            Some(1_100_000_000)
+        );
+        // Already uncapped -> no-op.
+        assert_eq!(
+            g.decide_unclamp(1_100_000_000, true, 27.0, 52.0, 27.0, 0.0, false),
+            None
+        );
+        // Warm skin (>= 39.5C), hot GPU (>= 72C), warm battery (>= 40C), or MPC thermal cap -> hands off!
+        assert_eq!(g.decide_unclamp(607_000_000, true, 40.0, 52.0, 27.0, 0.0, false), None);
+        assert_eq!(g.decide_unclamp(607_000_000, true, 32.0, 73.0, 32.0, 0.0, false), None);
+        assert_eq!(g.decide_unclamp(607_000_000, true, 32.0, 52.0, 40.5, 0.0, false), None);
+        assert_eq!(g.decide_unclamp(607_000_000, true, 32.0, 52.0, 32.0, 0.30, false), None);
+        assert_eq!(g.decide_unclamp(607_000_000, true, 32.0, 52.0, 32.0, 0.0, true), None);
+        assert_eq!(g.decide_unclamp(607_000_000, false, 27.0, 52.0, 27.0, 0.0, false), None);
     }
 }

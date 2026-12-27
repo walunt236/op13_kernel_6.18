@@ -90,16 +90,17 @@ pub fn bus_rail_power_mw(ddr_idx: usize, llcc_idx: usize, traffic: f64) -> f64 {
 /// Calibrated against live OnePlus 13 2S battery telemetry:
 /// C0 @ 3.53 GHz (309.5 kEAS) ~ 1.3W/core => theta_c0 ~ 4.2 mW/kEAS;
 /// C1 @ 4.09 GHz (538.5 kEAS) ~ 2.05W/core => theta_c1 ~ 3.8 mW/kEAS;
-/// Screen-on idle baseline ~ 650 mW.
-pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 2800.0, 120.0, 650.0];
-const THETA_MIN: [f64; RLS_DIM] = [2.6, 2.4, 400.0, 30.0, 250.0];
-const THETA_MAX: [f64; RLS_DIM] = [5.8, 5.6, 7000.0, 500.0, 2200.0];
+/// Adreno 830 + GX/DDR subsystem @ 1100 MHz 100% ~ 7.2-9.5W => theta_gpu ~ 7200 mW;
+/// Screen-on idle baseline ~ 750 mW.
+pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 7200.0, 120.0, 750.0];
+const THETA_MIN: [f64; RLS_DIM] = [2.6, 2.4, 1500.0, 30.0, 250.0];
+const THETA_MAX: [f64; RLS_DIM] = [5.8, 5.6, 12_000.0, 500.0, 2500.0];
 const C1_C0_RATIO_MIN: f64 = 0.78;
 const C1_C0_RATIO_MAX: f64 = 1.15;
 const RLS_LAMBDA: f64 = 0.992;
 // OnePlus 13 2S fuel gauge has ~10 mA quantization (~88 mW LSB); R = sigma^2 = 100^2 mW^2.
 const RLS_MEAS_VAR: f64 = 10_000.0;
-const RLS_INIT_VAR: [f64; RLS_DIM] = [1.5, 1.5, 4e5, 4e3, 4e4];
+const RLS_INIT_VAR: [f64; RLS_DIM] = [1.5, 1.5, 2.5e6, 4e3, 4e4];
 
 #[inline]
 fn project_silicon_coupling(theta: &mut [f64; RLS_DIM]) {
@@ -276,7 +277,10 @@ impl EnergyModel {
         let phi_c0 = avg_keas(0, c0_tis) * c0_busy_cores.clamp(0.0, 6.0) * act;
         let phi_c1 = avg_keas(1, c1_tis) * c1_busy_cores.clamp(0.0, 2.0) * act;
         let gf = (gpu_freq_mhz as f64 / 1100.0).clamp(0.0, 1.1);
-        let phi_gpu = gf * gf * gf * (gpu_busy_pct as f64 / 100.0).clamp(0.0, 1.0);
+        let busy = (gpu_busy_pct as f64 / 100.0).clamp(0.0, 1.0);
+        // Adreno 830 ARC V^2*f + active GX/DDR memory subsystem scales ~gf^1.65 (not gf^3):
+        // matches live OP13 2S measurements across 222MHz UI (~0.2W), 607MHz (~3.1W), 1100MHz (~7-9W).
+        let phi_gpu = (0.94 * gf.powf(1.65) + 0.06 * gf) * busy;
         let phi_leak = 0.14 * c0_busy_cores.max(0.5) * arrhenius_leak(t_c0)
             + 0.28 * c1_busy_cores.max(0.2) * arrhenius_leak(t_c1)
             + 0.20 * arrhenius_leak(t_gpu);
@@ -373,7 +377,7 @@ impl EnergyModel {
             let _ = fs::create_dir_all(parent);
         }
         let mut s = format!(
-            "v1 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
+            "v2 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
             self.rls_updates,
             self.ema_err_mw,
             self.theta[0], self.theta[1], self.theta[2], self.theta[3], self.theta[4]
@@ -398,10 +402,12 @@ impl EnergyModel {
         let mut cov = self.cov;
         let mut updates = 0u64;
         let mut ema_err = 0.0f64;
+        let mut got_v2 = false;
         let mut got_theta = false;
 
         for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("v1 ") {
+            if let Some(rest) = line.strip_prefix("v2 ") {
+                got_v2 = true;
                 for tok in rest.split_whitespace() {
                     if let Some(v) = tok.strip_prefix("updates=") {
                         updates = v.parse().unwrap_or(0);
@@ -432,7 +438,7 @@ impl EnergyModel {
                 }
             }
         }
-        if got_theta {
+        if got_v2 && got_theta {
             project_silicon_coupling(&mut theta);
             for i in 0..RLS_DIM {
                 cov[i][i] = cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
@@ -597,6 +603,27 @@ mod tests {
             (C1_C0_RATIO_MIN - 1e-6..=C1_C0_RATIO_MAX + 1e-6).contains(&ratio),
             "C1/C0 ratio drifted out of physical bounds: theta={:?} ratio={ratio:.3}",
             em.theta
+        );
+    }
+
+    #[test]
+    fn test_adreno830_mid_and_high_gpu_power_scaling() {
+        let em = EnergyModel::load_or_default();
+        let phi_ui = em.build_features(&[], &[], 0.5, 0.0, 222, 35, 36.0, 36.0, 34.0, 1.2, 0.05);
+        let phi_607 = em.build_features(&[], &[], 1.0, 0.2, 607, 95, 48.0, 47.0, 51.0, 1.5, 0.03);
+        let phi_1100 = em.build_features(&[], &[], 1.5, 0.4, 1100, 82, 55.0, 54.0, 62.0, 1.5, 0.03);
+        // 607MHz@95% must predict ~2.5-3.5W GPU contribution (not <0.5W from gf^3).
+        let gpu_607 = em.theta[2] * phi_607[2];
+        let gpu_1100 = em.theta[2] * phi_1100[2];
+        let gpu_ui = em.theta[2] * phi_ui[2];
+        assert!(gpu_ui < 350.0, "222MHz UI GPU power too high: {gpu_ui:.1}mW");
+        assert!(
+            (2200.0..=3600.0).contains(&gpu_607),
+            "607MHz@95% GPU power out of physical range: {gpu_607:.1}mW"
+        );
+        assert!(
+            (5200.0..=7500.0).contains(&gpu_1100),
+            "1100MHz@82% GPU power out of physical range: {gpu_1100:.1}mW"
         );
     }
 }
