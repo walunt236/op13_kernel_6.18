@@ -13,7 +13,7 @@ use crate::energy::{
 use crate::frame::{Bottleneck, FrameClosedLoop, FrameControlOut, FrameInput, FramePackedSummary};
 use crate::sensors::TickTelemetry;
 
-pub const MPC_LEASE_NS: u64 = 600_000_000; // 600 ms fail-safe lease
+pub const MPC_LEASE_NS: u64 = 1_200_000_000; // 1.2 s fail-safe lease (absorbs PMIC glink read jitter)
 pub const MPC_SOFT_SOC_TEMP_C: f64 = 78.0; // Oryon SM8750 bursts hit 70-75C with cool skin
 pub const MPC_SOFT_SKIN_TEMP_C: f64 = 42.0;
 const LAT_TARGET_RATE: f64 = 0.015; // Target <= 1.5% weighted T0 wakeups >= 500us

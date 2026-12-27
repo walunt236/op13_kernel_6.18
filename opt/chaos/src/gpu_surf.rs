@@ -522,6 +522,16 @@ impl GpuMaxFreqGuard {
         }
     }
 
+    pub fn top_freq_hz(&self) -> u64 {
+        self.top_freq_hz
+    }
+
+    pub fn read_devfreq_max_hz() -> Option<u64> {
+        fs::read_to_string(KGSL_DEVFREQ_MAX_PATH)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    }
+
     #[cfg(test)]
     pub fn with_top_hz(top_freq_hz: u64) -> Self {
         Self {

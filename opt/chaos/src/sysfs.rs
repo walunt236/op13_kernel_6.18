@@ -275,8 +275,11 @@ pub fn enforce_conflicts_once(gov: &str, gov_only: bool, per_knob: &mut [u64]) -
     fixed
 }
 
-pub fn write_guard_status(total: u64, per_knob: &[u64]) {
-    let mut buf = format!("pid={} fixes_total={total}", std::process::id());
+pub fn write_guard_status(total: u64, gpu_unclamps: u64, per_knob: &[u64]) {
+    let mut buf = format!(
+        "pid={} fixes_total={total} gpu_unclamps={gpu_unclamps}",
+        std::process::id()
+    );
     for (i, &cnt) in per_knob.iter().enumerate() {
         if cnt > 0 {
             buf.push_str(&format!(" {}={cnt}", CONFLICT_KNOBS[i].tag));

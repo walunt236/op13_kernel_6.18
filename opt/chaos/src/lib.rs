@@ -417,7 +417,9 @@ fn cmd_guard(args: &[String]) -> i32 {
 
     ensure_state_dirs();
     let _ = write_text_file(CHAOS_GUARD_PID, &format!("{}\n", std::process::id()));
-    unsafe { nice(19) };
+    // Run control-plane guard at nice(-2): above T3 background so heavy bursts never starve
+    // MPC lease refreshes, while staying below T0 interactive VIPs (uses ~0.6% CPU / <1 MB RSS).
+    unsafe { nice(-2) };
     reset_and_install_signals();
 
     let gov = select_target_governor();
@@ -434,9 +436,10 @@ fn cmd_guard(args: &[String]) -> i32 {
     let mut wakeup_gov = WakeupGovernor::new();
     let mut gpu_surfer = ShadowGpuSurfer::new();
     let mut gpu_max_guard = GpuMaxFreqGuard::discover();
+    let mut last_unclamps = 0u64;
     let mut tick_idx = 0u64;
 
-    write_guard_status(0, &per_knob);
+    write_guard_status(0, 0, &per_knob);
 
     while !stop_requested() {
         let do_conflict_check = !enable_mpc || !hub.has_mpc_map() || tick_idx % 15 == 0 || fast_cycles > 0;
@@ -449,7 +452,7 @@ fn cmd_guard(args: &[String]) -> i32 {
             if fixed > 0 {
                 total_fixes += fixed;
                 fast_cycles = 5;
-                write_guard_status(total_fixes, &per_knob);
+                write_guard_status(total_fixes, gpu_max_guard.unclamp_count, &per_knob);
             }
         }
 
@@ -500,6 +503,10 @@ fn cmd_guard(args: &[String]) -> i32 {
                     mpc_ctl.dual_therm,
                     hard_gpu_therm_cap,
                 );
+                if gpu_max_guard.unclamp_count != last_unclamps {
+                    last_unclamps = gpu_max_guard.unclamp_count;
+                    write_guard_status(total_fixes, last_unclamps, &per_knob);
+                }
                 if tick_idx % 100 == 0 {
                     mpc_ctl.maybe_persist_rls();
                 }
@@ -1434,6 +1441,177 @@ fn cmd_gpu_uv(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_audit() -> i32 {
+    let mut fails = 0u32;
+    let mut warns = 0u32;
+    let mut report = |level: &str, name: &str, detail: &str| {
+        match level {
+            "FAIL" => fails += 1,
+            "WARN" => warns += 1,
+            _ => {}
+        }
+        println!("[{level:4}] {name:<22} {detail}");
+    };
+
+    // 1. Scheduler & guard liveness
+    let state = read_sysfs("/sys/kernel/sched_ext/state").unwrap_or_else(|_| "?".into());
+    let nr_rej = read_u64_sysfs("/sys/kernel/sched_ext/nr_rejected").unwrap_or(0);
+    let gpid = read_guard_pid();
+    let gstat = read_sysfs(CHAOS_GUARD_STATUS).unwrap_or_default();
+    if state == "enabled" && nr_rej == 0 && gpid.is_some() {
+        report("PASS", "sched_ext+guard", &format!("state={state} nr_rejected={nr_rej} {gstat}"));
+    } else {
+        report(
+            "FAIL",
+            "sched_ext+guard",
+            &format!("state={state} nr_rejected={nr_rej} guard_pid={gpid:?}"),
+        );
+    }
+
+    // 2. BPF stats: MPC coverage, T0 share, T0 wakeup latency tail
+    if let Some(totals) = sensors::read_stats_totals_pinned() {
+        let hit = totals[STAT_MPC_LUT_HIT];
+        let fb = totals[STAT_MPC_FALLBACK];
+        let mpc_tot = hit + fb;
+        if mpc_tot > 0 {
+            let cov = (hit as f64 * 100.0) / mpc_tot as f64;
+            let lvl = if cov >= 99.5 { "PASS" } else if cov >= 98.0 { "WARN" } else { "FAIL" };
+            report(lvl, "mpc_lut_coverage", &format!("{cov:.2}% (hit={hit} fallback={fb})"));
+        } else {
+            report("WARN", "mpc_lut_coverage", "no samples yet");
+        }
+
+        let t0 = totals[STAT_TIER0];
+        let tier_tot = t0 + totals[STAT_TIER1] + totals[STAT_TIER2] + totals[STAT_TIER3];
+        if tier_tot > 0 {
+            let t0_pct = (t0 as f64 * 100.0) / tier_tot as f64;
+            let lvl = if t0_pct <= 38.0 { "PASS" } else if t0_pct <= 48.0 { "WARN" } else { "FAIL" };
+            report(lvl, "t0_tier_share", &format!("T0={t0_pct:.1}% (target <=38%, n={tier_tot})"));
+        }
+
+        let lt50 = totals[STAT_LAT_LT50];
+        let lt200 = totals[STAT_LAT_LT200];
+        let lt500 = totals[STAT_LAT_LT500];
+        let lt2m = totals[STAT_LAT_LT2M];
+        let lt8m = totals[STAT_LAT_LT8M];
+        let ge8m = totals[STAT_LAT_GE8M];
+        let lat_n = lt50 + lt200 + lt500 + lt2m + lt8m + ge8m;
+        if lat_n > 0 {
+            let tail2m_pct = ((lt8m + ge8m) as f64 * 100.0) / lat_n as f64;
+            let p99_ok = ((lt50 + lt200 + lt500) * 100) >= lat_n * 99;
+            let lvl = if p99_ok && tail2m_pct < 0.25 {
+                "PASS"
+            } else if tail2m_pct < 1.0 {
+                "WARN"
+            } else {
+                "FAIL"
+            };
+            report(
+                lvl,
+                "t0_wakeup_latency",
+                &format!("p99_lt500us={p99_ok} tail_ge2ms={tail2m_pct:.3}% (ge8ms={ge8m} n={lat_n})"),
+            );
+        }
+    } else {
+        report("FAIL", "bpf_stats", "pinned stats map unreadable");
+    }
+
+    // 3. MPC LUT contracts & cool-class c0_cap == 0 invariant
+    if let Some(lut) = read_mpc_lut_pinned() {
+        let now = monotonic_ns();
+        let active = (lut.flags & CHAOS_MPC_F_ACTIVE) != 0 && now < lut.lease_expire_ns;
+        let therm_g = (lut.flags & CHAOS_MPC_F_THERM_GUARD) != 0;
+        let bad_cool_cap = !therm_g
+            && (lut.c0_perf_cap[0] != 0 || lut.c0_perf_cap[1] != 0 || lut.c0_perf_cap[3] != 0);
+        if active && !bad_cool_cap {
+            report(
+                "PASS",
+                "mpc_lut_contract",
+                &format!(
+                    "regime={} lease_rem={}ms c0_cap=[{},{},{},{}] hr=[{},{},{},{}]",
+                    regime_name(lut.regime_id),
+                    lut.lease_expire_ns.saturating_sub(now) / 1_000_000,
+                    lut.c0_perf_cap[0], lut.c0_perf_cap[1], lut.c0_perf_cap[2], lut.c0_perf_cap[3],
+                    lut.headroom_pct[0], lut.headroom_pct[1], lut.headroom_pct[2], lut.headroom_pct[3],
+                ),
+            );
+        } else {
+            report(
+                "FAIL",
+                "mpc_lut_contract",
+                &format!(
+                    "active={active} therm_guard={therm_g} c0_cap=[{},{},{},{}]",
+                    lut.c0_perf_cap[0], lut.c0_perf_cap[1], lut.c0_perf_cap[2], lut.c0_perf_cap[3],
+                ),
+            );
+        }
+
+        // 4. RLS boundary pinning check
+        let em = EnergyModel::load_or_default();
+        let pinned_c0 = em.theta[0] <= 2.65 || em.theta[0] >= 5.75;
+        let pinned_leak = em.theta[3] <= 32.0 || em.theta[3] >= 495.0;
+        let lvl = if em.rls_updates < 30 {
+            "PASS"
+        } else if !pinned_c0 && !pinned_leak && em.ema_err_mw <= 350.0 {
+            "PASS"
+        } else if em.ema_err_mw <= 600.0 {
+            "WARN"
+        } else {
+            "FAIL"
+        };
+        report(
+            lvl,
+            "rls_energy_model",
+            &format!(
+                "updates={} ema_err={:.1}mW theta=[c0={:.2} c1={:.2} gpu={:.0} leak={:.1} base={:.0}] pinned=(c0:{pinned_c0},leak:{pinned_leak})",
+                em.rls_updates, em.ema_err_mw,
+                em.theta[0], em.theta[1], em.theta[2], em.theta[3], em.theta[4]
+            ),
+        );
+    } else {
+        report("FAIL", "mpc_lut_contract", "mpc_lut map unavailable");
+    }
+
+    // 5. GPU devfreq/max_freq cool-unclamp & M21/M22 Shadow GPU UV
+    let guard_probe = GpuMaxFreqGuard::discover();
+    let top_hz = guard_probe.top_freq_hz();
+    if let Some(cur_max) = GpuMaxFreqGuard::read_devfreq_max_hz() {
+        let lvl = if top_hz == 0 || cur_max >= top_hz { "PASS" } else { "WARN" };
+        report(
+            lvl,
+            "gpu_devfreq_max",
+            &format!("cur={}MHz top={}MHz", cur_max / 1_000_000, top_hz / 1_000_000),
+        );
+    }
+    if let Ok(uv_txt) = fs::read_to_string(CHAOS_GPU_UV_PATH) {
+        let snap = parse_gpu_uv_snapshot(&uv_txt);
+        let lvl = if snap.hfi_rejects > 0 {
+            "FAIL"
+        } else if snap.active && (!snap.shadow_enabled || snap.surf_uv) {
+            "PASS"
+        } else {
+            "WARN"
+        };
+        report(
+            lvl,
+            "gpu_shadow_uv",
+            &format!(
+                "active={} shadow={} surf={} slots={} rb={} hfi_rejects={} sw={}",
+                snap.active as u8,
+                snap.shadow_enabled as u8,
+                snap.surf_uv as u8,
+                snap.gmu_slots,
+                snap.rollbacks,
+                snap.hfi_rejects,
+                snap.switches
+            ),
+        );
+    }
+
+    println!("chaos audit: summary fails={fails} warns={warns}");
+    if fails == 0 { 0 } else { 1 }
+}
+
 fn usage() {
     let _ = writeln!(
         io::stderr(),
@@ -1442,6 +1620,7 @@ fn usage() {
          \x20 chaos guard [--daemon] [--no-mpc] [auto|balanced|performance|powersave]\n\
          \x20 chaos stop\n\
          \x20 chaos verify\n\
+         \x20 chaos audit\n\
          \x20 chaos status | stats\n\
          \x20 chaos config\n\
          \x20 chaos profile <auto|balanced|performance|powersave>\n\
@@ -1487,6 +1666,7 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         "guard" => cmd_guard(&args[2..]),
         "stop" => cmd_stop(),
         "verify" => cmd_verify(),
+        "audit" => cmd_audit(),
         "status" | "stats" => cmd_status(),
         "config" => cmd_config(),
         "profile" => {
