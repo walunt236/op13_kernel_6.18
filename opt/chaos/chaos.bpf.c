@@ -1832,9 +1832,9 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	barrier_var(c1_cap);
 	barrier_var(cfg_deadband);
 
-	/* Respect thermal/C1 caps, but never let non-thermal c0_cap[MEMWALL/GPU] mask
-	 * vendor frame boost or sub-ms touch boost (c0_cap still clamps demand below). */
-	if (!c1_cap && c->profile_id == PROFILE_AUTO && c->use_vendor_hints &&
+	/* Respect MPC thermal/memwall caps: do not let legacy frame_hint override active caps
+	 * (cool CHAOS_MCLASS_GPU has c0_cap=0 so games get full vendor frame boost). */
+	if (!(c0_cap | c1_cap) && c->profile_id == PROFILE_AUTO && c->use_vendor_hints &&
 	    tier != TIER_BACKGROUND && (frame_elig || demand >= 180)) {
 		u64 fhint = read_vendor_frame_hint(cpu, cctx, 0xffffffffU, now);
 		u32 factive = (u32)((fhint >> 16) & 0xffffU);
@@ -1866,13 +1866,24 @@ static __always_inline void update_cpuperf(s32 cpu, const struct chaos_cfg *c,
 	}
 
 	/* v11.0 sub-ms touch boost on running() (constant-folded out in tick() for verifier budget).
-	 * Guard only against thermal C1 cap so MEMWALL/GPU C0 ceilings never block touch floor. */
-	if (do_touch && tier == TIER_INTERACTIVE && !c1_cap && is_touch_active(now)) {
-		if (headroom < 118U)
-			headroom = 118U;
-		if (c0 && c0_floor < 280U)
-			c0_floor = 280U;
-		stat_inc(st, STAT_TOUCH_BOOST);
+	 * Branchless + gated only on thermal c1_cap so non-thermal c0_cap[MEMWALL] never blocks
+	 * touch floor while keeping chaos_running well under the 1M BPF verifier insn budget. */
+	if (do_touch) {
+		u32 t_u = (u32)(tier & 3U);
+		u32 is_t0_t = (t_u - 1U) >> 31;
+		u32 no_c1_cap = (c1_cap - 1U) >> 31;
+		u32 tb = is_t0_t & no_c1_cap & is_touch_active(now);
+		u32 hr_lt = ((headroom & 0xfffU) - 118U) >> 31;
+		u32 fl_lt = ((c0_floor & 0xfffU) - 280U) >> 31;
+		u32 do_hr = tb & hr_lt;
+		u32 do_fl = tb & (u32)c0 & fl_lt;
+
+		headroom = (-(do_hr) & 118U) | (-(do_hr ^ 1U) & headroom);
+		c0_floor = (-(do_fl) & 280U) | (-(do_fl ^ 1U) & c0_floor);
+		if (tb)
+			stat_inc(st, STAT_TOUCH_BOOST);
+		barrier_var(headroom);
+		barrier_var(c0_floor);
 	}
 
 	demand = (demand * headroom) / 100U;
