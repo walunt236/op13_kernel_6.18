@@ -37,6 +37,7 @@ _ADSP = "**/v2/charger_ic/oplus_hal_adsp.c"
 _MSM_DRV = "**/display-drivers/msm/msm_drv.c"
 _SDE_CRTC = "**/display-drivers/msm/sde/sde_crtc.c"
 _SDE_FENCE = "**/display-drivers/msm/sde/sde_fence.c"
+_CAM_TRACE = "**/camera-kernel/drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.c"
 
 _KGSL_COND = (
     "static_branch_unlikely(&__scx_enabled) &&\n"
@@ -1272,6 +1273,13 @@ FIXES = [
      "#endif\n"
      "}\n",
      "op13 M22: hardware-fence retire/release zero-hop"),
+    # M24: export full tracepoint + HAVE_STATIC_CALL trampoline (__SCT__tp_func_cam_tracing_mark_write) for camera_extension.ko
+    (_CAM_TRACE,
+     "EXPORT_SYMBOL(__traceiter_cam_tracing_mark_write);\n\n"
+     "EXPORT_SYMBOL(__tracepoint_cam_tracing_mark_write);\n",
+     "/* op13 M24: export full tracepoint + static_call trampoline (opt/vendor_fix.py) */\n"
+     "EXPORT_TRACEPOINT_SYMBOL(cam_tracing_mark_write);\n",
+     "EXPORT_TRACEPOINT_SYMBOL(cam_tracing_mark_write)"),
 ]
 
 

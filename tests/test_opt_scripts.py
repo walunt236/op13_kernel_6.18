@@ -686,6 +686,11 @@ class TestVendorFix(unittest.TestCase):
                 "\t_sde_fence_trigger(ctx, (fence_event == SDE_FENCE_SIGNAL_ERROR), ts);\n"
                 "}\n"
             ),
+            "vendor/qcom/opensource/camera-kernel/drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.c": (
+                "#include \"cam_trace_custom.h\"\n"
+                "EXPORT_SYMBOL(__traceiter_cam_tracing_mark_write);\n\n"
+                "EXPORT_SYMBOL(__tracepoint_cam_tracing_mark_write);\n"
+            ),
         })
 
     def test_all_fixes_only_if_present_and_idempotency(self):
@@ -695,7 +700,7 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 62 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 63 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
             rpmh_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_rpmh.c").read_text()
@@ -708,13 +713,14 @@ class TestVendorFix(unittest.TestCase):
             self.assertIn("op13 M22: pin crtc_commit/crtc_event RT kthreads", (root / "vendor/qcom/opensource/display-drivers/msm/msm_drv.c").read_text())
             self.assertIn("op13 M22: zero-BPF-hop DPU frame-done clock", (root / "vendor/qcom/opensource/display-drivers/msm/sde/sde_crtc.c").read_text())
             self.assertIn("op13 M22: hardware-fence retire/release zero-hop", (root / "vendor/qcom/opensource/display-drivers/msm/sde/sde_fence.c").read_text())
+            self.assertIn("EXPORT_TRACEPOINT_SYMBOL(cam_tracing_mark_write);", (root / "vendor/qcom/opensource/camera-kernel/drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.c").read_text())
 
         with tempfile.TemporaryDirectory() as td_skip:
             root_skip = pathlib.Path(td_skip)
             self._fixture(root_skip)
             hfi_before = (root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text()
             r_skip = run_opt("vendor_fix.py", "--skip", "graphics-kernel", root_skip)
-            self.assertIn("vendor_fix: 39 fixes applied", r_skip.stdout)
+            self.assertIn("vendor_fix: 40 fixes applied", r_skip.stdout)
             self.assertEqual((root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text(), hfi_before)
 
         with tempfile.TemporaryDirectory() as empty:
