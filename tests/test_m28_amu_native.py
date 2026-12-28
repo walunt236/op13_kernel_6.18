@@ -121,12 +121,21 @@ class TestM28AmuNative(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, text)
 
+        # Must NOT touch include/ or arch/arm64/include/ so gki_only ABI HDR_HASH stays identical
+        self.assertNotIn("a/include/", text)
+        self.assertNotIn("b/include/", text)
+        self.assertNotIn("a/arch/arm64/include/", text)
+        self.assertNotIn("b/arch/arm64/include/", text)
+
         # Core safety & architecture invariants
         for token in (
-            "include/linux/chaos_amu.h",
+            "kernel/sched/chaos_amu.h",
             "kernel/sched/chaos_amu.c",
             "cpu_has_amu_feat(",
             "ktime_get_mono_fast_ns()",
+            "local_irq_save(",
+            "uclamp_rq_get(",
+            "WRITE_ONCE(dom_st->clamped, 0);",
             "CHAOS_CPUFREQ_DL",
             "CPUFREQ_RELATION_LE",
             "CHAOS_AMU_F_COMPUTE",
@@ -181,7 +190,8 @@ class TestM28AmuNative(unittest.TestCase):
 
         self.assertIn("extern u64 scx_bpf_chaos_amu_cpu(s32 cpu) __ksym __weak;", bpf)
         self.assertIn("bpf_ksym_exists(scx_bpf_chaos_amu_cpu)", bpf)
-        self.assertIn("sample_native_amu_task(cpu, cctx, tctx, now);", bpf)
+        self.assertIn("sample_native_amu_task(cpu, cctx, tctx, now, dur >= 300000ULL);", bpf)
+        self.assertIn("sample_native_amu_task(cpu, cctx, tctx, now, run_ns >= 300000ULL);", bpf)
         self.assertIn("bpf_map__pin(skel->maps.pmu_state, CHAOS_PIN_PMU);", shim)
         self.assertIn("fn kernel_has_native_amu()", lib)
         self.assertIn("m28_native_amu", lib)

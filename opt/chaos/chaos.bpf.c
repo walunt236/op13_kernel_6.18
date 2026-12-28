@@ -474,7 +474,7 @@ static __always_inline void sync_pmu_map(void)
 static __always_inline void sample_native_amu_task(s32 cpu,
 						   struct cpu_ctx *cctx,
 						   struct task_ctx *tctx,
-						   u64 now)
+						   u64 now, bool attr_task)
 {
 	u64 raw, n;
 	u32 flags, seq, ipc, mpct;
@@ -497,7 +497,7 @@ static __always_inline void sample_native_amu_task(s32 cpu,
 	if (mpct > 100U)
 		mpct = 100U;
 
-	if (tctx) {
+	if (tctx && attr_task) {
 		if (tctx->pmu_samples == 0) {
 			tctx->ipc_ewma_x100 = (u16)ipc;
 			tctx->mem_stall_pct = (u8)mpct;
@@ -3514,7 +3514,7 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 
 		tctx->vtime += delta;
 	}
-	sample_native_amu_task(cpu, cctx, tctx, now);
+	sample_native_amu_task(cpu, cctx, tctx, now, dur >= 300000ULL);
 	maybe_export_cpu_snap(cpu, cctx, tctx, now, cctx->snap_busy != 0);
 }
 
@@ -3572,7 +3572,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 
 	maybe_refresh_therm_caps(now);
 	cctx_account_busy(cctx, cpu, now, false, sustained);
-	sample_native_amu_task(cpu, cctx, tctx, now);
+	sample_native_amu_task(cpu, cctx, tctx, now, run_ns >= 300000ULL);
 
 	if (cpu_hot && sat > cctx->util_ewma) {
 		cctx->util_ewma = heavy_sat

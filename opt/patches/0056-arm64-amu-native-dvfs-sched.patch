@@ -1,63 +1,3 @@
-diff --git a/include/linux/chaos_amu.h b/include/linux/chaos_amu.h
-new file mode 100644
-index 0000000..dd5c706
---- /dev/null
-+++ b/include/linux/chaos_amu.h
-@@ -0,0 +1,54 @@
-+/* SPDX-License-Identifier: GPL-2.0 */
-+/*
-+ * chaos_amu.h - ARMv8.7-A Native 1ms AMU Telemetry, Anti-MemWall DVFS,
-+ *               and sched_ext kfunc bridge for SM8750 Oryon.
-+ */
-+#ifndef _LINUX_CHAOS_AMU_H
-+#define _LINUX_CHAOS_AMU_H
-+
-+#include <linux/types.h>
-+
-+struct cpufreq_policy;
-+
-+/*
-+ * Packed u64 returned by chaos_amu_read_packed() / scx_bpf_chaos_amu_cpu():
-+ *   [7:0]   = ewma_mem_pct (0..100, hardware MEM_STALL / CORE_CYC %)
-+ *   [17:8]  = ewma_ipc_x100 (0..800, hardware INST_RET * 100 / CORE_CYC)
-+ *   [30:18] = eff_freq_mhz (0..6000, hardware CORE / CONST * ref_khz / 1000)
-+ *   [31]    = reserved (0)
-+ *   [39:32] = flags (CHAOS_AMU_F_*)
-+ *   [63:40] = monotonic per-CPU sample_seq (24-bit)
-+ */
-+#define CHAOS_AMU_F_VALID	(1U << 0)
-+#define CHAOS_AMU_F_MEMWALL	(1U << 1)
-+#define CHAOS_AMU_F_COMPUTE	(1U << 2)
-+#define CHAOS_AMU_F_CLAMPED	(1U << 3)
-+
-+static inline u64 chaos_amu_pack(u32 mem_pct, u32 ipc_x100, u32 eff_mhz,
-+				 u32 flags, u32 seq)
-+{
-+	return ((u64)(mem_pct & 0xffU)) |
-+	       (((u64)(ipc_x100 & 0x3ffU)) << 8) |
-+	       (((u64)(eff_mhz & 0x1fffU)) << 18) |
-+	       (((u64)(flags & 0xffU)) << 32) |
-+	       (((u64)(seq & 0xffffffU)) << 40);
-+}
-+
-+#ifdef CONFIG_ARM64_AMU_EXTN
-+void chaos_amu_sample_local(void);
-+u64 chaos_amu_read_packed(int cpu);
-+unsigned int chaos_amu_clamp_freq(struct cpufreq_policy *policy, int dom_cpu,
-+				  unsigned int next_f, unsigned long util);
-+#else
-+static inline void chaos_amu_sample_local(void) {}
-+static inline u64 chaos_amu_read_packed(int cpu) { return 0; }
-+static inline unsigned int chaos_amu_clamp_freq(struct cpufreq_policy *policy,
-+						int dom_cpu,
-+						unsigned int next_f,
-+						unsigned long util)
-+{
-+	return next_f;
-+}
-+#endif
-+
-+#endif /* _LINUX_CHAOS_AMU_H */
 diff --git a/kernel/sched/build_utility.c b/kernel/sched/build_utility.c
 index b211cf9..dfeb296 100644
 --- a/kernel/sched/build_utility.c
@@ -75,10 +15,10 @@ index b211cf9..dfeb296 100644
  #endif
 diff --git a/kernel/sched/chaos_amu.c b/kernel/sched/chaos_amu.c
 new file mode 100644
-index 0000000..2cfdbd3
+index 0000000..7b4069e
 --- /dev/null
 +++ b/kernel/sched/chaos_amu.c
-@@ -0,0 +1,459 @@
+@@ -0,0 +1,492 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * chaos_amu.c - ARMv8.7-A Native 1ms AMU Telemetry & Anti-MemWall DVFS Engine.
@@ -91,18 +31,17 @@ index 0000000..2cfdbd3
 + *  1. 1ms per-CPU hardware IPC, memory-stall %, and effective MHz telemetry.
 + *  2. Native Anti-MemWall DVFS clamping for cpufreq_chaos (cluster-safe:
 + *     never clamps if any active sibling in policy->cpus is compute-bound,
-+ *     and never overrides SCHED_DEADLINE or policy->min).
++ *     and never overrides SCHED_DEADLINE, high uclamp_min, or policy->min).
 + *  3. Lockless packed u64 readout for sched_ext kfunc scx_bpf_chaos_amu_cpu().
 + *  4. /proc/chaos_amu live telemetry and runtime tuning interface.
 + */
 +
 +#include <linux/atomic.h>
-+#include <linux/chaos_amu.h>
 +#include <linux/cpufreq.h>
 +#include <linux/init.h>
++#include <linux/irqflags.h>
 +#include <linux/math64.h>
 +#include <linux/percpu.h>
-+#include <linux/preempt.h>
 +#include <linux/proc_fs.h>
 +#include <linux/seq_file.h>
 +#include <linux/string.h>
@@ -111,11 +50,13 @@ index 0000000..2cfdbd3
 +#include <clocksource/arm_arch_timer.h>
 +#include <asm/cpufeature.h>
 +#include <asm/sysreg.h>
++#include "chaos_amu.h"
 +
 +#define CHAOS_AMU_MIN_CORE_CYC		150000ULL
 +#define CHAOS_AMU_MIN_CONST_CYC		1000ULL
 +#define CHAOS_AMU_STALE_NS		50000000ULL
 +#define CHAOS_AMU_IDLE_DECAY_NS		25000000ULL
++#define CHAOS_AMU_SHIFT_GUARD		(1ULL << 48)
 +
 +struct chaos_amu_cpu_state {
 +	u64 prev_core;
@@ -150,6 +91,7 @@ index 0000000..2cfdbd3
 +static u32 chaos_amu_c0_cap_khz = 2745600;
 +static u32 chaos_amu_c1_cap_khz = 3532800;
 +static u32 chaos_amu_min_util = 480;
++static u32 chaos_amu_uclamp_escape = 600;
 +static u32 chaos_amu_ref_khz;
 +
 +static inline u32 chaos_amu_get_ref_khz(void)
@@ -165,6 +107,7 @@ index 0000000..2cfdbd3
 +	return ref;
 +}
 +
++/* Caller must hold local IRQs disabled to prevent same-CPU tick re-entrancy. */
 +static void chaos_amu_sample_cpu_locked(int cpu)
 +{
 +	struct chaos_amu_cpu_state *st;
@@ -224,6 +167,7 @@ index 0000000..2cfdbd3
 +			st->compute_streak--;
 +		if (st->last_valid_ts && now > st->last_valid_ts &&
 +		    (now - st->last_valid_ts) >= CHAOS_AMU_IDLE_DECAY_NS) {
++			WRITE_ONCE(st->clamped, 0);
 +			st->flags &= ~(CHAOS_AMU_F_MEMWALL | CHAOS_AMU_F_COMPUTE |
 +				       CHAOS_AMU_F_CLAMPED);
 +			WRITE_ONCE(st->packed,
@@ -233,6 +177,16 @@ index 0000000..2cfdbd3
 +						  st->sample_seq));
 +		}
 +		return;
++	}
++
++	/* Prevent u64 multiply overflow on arbitrarily long active windows. */
++	if (unlikely((d_core | d_inst | d_mem) >= CHAOS_AMU_SHIFT_GUARD)) {
++		d_core  >>= 16;
++		d_const >>= 16;
++		d_inst  >>= 16;
++		d_mem   >>= 16;
++		if (!d_core || !d_const)
++			return;
 +	}
 +
 +	ipc_x100 = (u32)min_t(u64, div64_u64(d_inst * 100ULL, d_core), 800ULL);
@@ -296,24 +250,27 @@ index 0000000..2cfdbd3
 +
 +void chaos_amu_sample_local(void)
 +{
-+	preempt_disable();
++	unsigned long irq_flags;
++
++	local_irq_save(irq_flags);
 +	chaos_amu_sample_cpu_locked(smp_processor_id());
-+	preempt_enable();
++	local_irq_restore(irq_flags);
 +}
 +
 +u64 chaos_amu_read_packed(int cpu)
 +{
 +	struct chaos_amu_cpu_state *st;
++	unsigned long irq_flags;
 +	u64 packed, ts, now;
 +
 +	if (unlikely(!READ_ONCE(chaos_amu_enable)))
 +		return 0;
 +
-+	preempt_disable();
++	local_irq_save(irq_flags);
 +	if (cpu < 0)
 +		cpu = smp_processor_id();
 +	if (unlikely((unsigned int)cpu >= nr_cpu_ids || !cpu_possible(cpu))) {
-+		preempt_enable();
++		local_irq_restore(irq_flags);
 +		return 0;
 +	}
 +	if (cpu == smp_processor_id())
@@ -321,7 +278,7 @@ index 0000000..2cfdbd3
 +	st = per_cpu_ptr(&chaos_amu_cpu, cpu);
 +	packed = READ_ONCE(st->packed);
 +	ts = READ_ONCE(st->last_valid_ts);
-+	preempt_enable();
++	local_irq_restore(irq_flags);
 +
 +	if (!ts)
 +		return 0;
@@ -340,31 +297,38 @@ index 0000000..2cfdbd3
 +	u32 cap_khz, pmin, pmax, resolved;
 +	unsigned int j;
 +
-+	if (unlikely(!policy || !READ_ONCE(chaos_amu_enable) ||
-+		     !READ_ONCE(chaos_amu_dvfs_clamp)))
++	if (unlikely(!policy || (unsigned int)dom_cpu >= nr_cpu_ids ||
++		     !cpu_possible(dom_cpu)))
 +		return next_f;
++
++	dom_st = per_cpu_ptr(&chaos_amu_cpu, dom_cpu);
++
++	if (unlikely(!READ_ONCE(chaos_amu_enable) ||
++		     !READ_ONCE(chaos_amu_dvfs_clamp)))
++		goto no_clamp;
 +
 +	if (util < READ_ONCE(chaos_amu_min_util))
-+		return next_f;
++		goto no_clamp;
 +
-+	if (unlikely((unsigned int)dom_cpu >= nr_cpu_ids || !cpu_possible(dom_cpu)))
-+		return next_f;
++	/* Escape for explicit top-app / UI uclamp_min boosts (matches chaos.bpf.c). */
++	if (uclamp_rq_get(cpu_rq(dom_cpu), UCLAMP_MIN) >=
++	    READ_ONCE(chaos_amu_uclamp_escape))
++		goto no_clamp;
 +
 +	cap_khz = (policy->cpuinfo.max_freq > 3600000U)
 +		  ? READ_ONCE(chaos_amu_c1_cap_khz)
 +		  : READ_ONCE(chaos_amu_c0_cap_khz);
 +	if (!cap_khz || next_f <= cap_khz)
-+		return next_f;
++		goto no_clamp;
 +
 +	now = ktime_get_mono_fast_ns();
-+	dom_st = per_cpu_ptr(&chaos_amu_cpu, dom_cpu);
 +	dom_ts = READ_ONCE(dom_st->last_valid_ts);
 +	dom_packed = READ_ONCE(dom_st->packed);
 +
 +	if (!dom_ts || now <= dom_ts || (now - dom_ts) > CHAOS_AMU_STALE_NS)
-+		return next_f;
++		goto no_clamp;
 +	if (!(((u32)(dom_packed >> 32)) & CHAOS_AMU_F_MEMWALL))
-+		return next_f;
++		goto no_clamp;
 +
 +	/*
 +	 * Shared-cluster safety: never clamp the clock domain if any active
@@ -379,7 +343,7 @@ index 0000000..2cfdbd3
 +			continue;
 +		jp = READ_ONCE(jst->packed);
 +		if (((u32)(jp >> 32)) & CHAOS_AMU_F_COMPUTE)
-+			return next_f;
++			goto no_clamp;
 +	}
 +
 +	pmin = READ_ONCE(policy->min);
@@ -391,7 +355,7 @@ index 0000000..2cfdbd3
 +	if (cap_khz > pmax)
 +		cap_khz = pmax;
 +	if (next_f <= cap_khz)
-+		return next_f;
++		goto no_clamp;
 +
 +	if (policy->freq_table) {
 +		int idx = cpufreq_frequency_table_target(policy, cap_khz,
@@ -404,11 +368,16 @@ index 0000000..2cfdbd3
 +	}
 +
 +	if (resolved >= next_f || resolved < pmin)
-+		return next_f;
++		goto no_clamp;
 +
 +	atomic64_inc(&dom_st->dvfs_clamps);
 +	WRITE_ONCE(dom_st->clamped, 1);
 +	return resolved;
++
++no_clamp:
++	if (READ_ONCE(dom_st->clamped))
++		WRITE_ONCE(dom_st->clamped, 0);
++	return next_f;
 +}
 +
 +static int chaos_amu_proc_show(struct seq_file *m, void *v)
@@ -434,7 +403,7 @@ index 0000000..2cfdbd3
 +	}
 +
 +	seq_printf(m,
-+		   "amu_ready=%d enable=%u dvfs_clamp=%u interval_us=%u stall_pct=%u ipc_x100=%u dwell=%u c0_cap_khz=%u c1_cap_khz=%u min_util=%u memwall_cpus=0x%02x compute_cpus=0x%02x\n",
++		   "amu_ready=%d enable=%u dvfs_clamp=%u interval_us=%u stall_pct=%u ipc_x100=%u dwell=%u c0_cap_khz=%u c1_cap_khz=%u min_util=%u uclamp_escape=%u memwall_cpus=0x%02x compute_cpus=0x%02x\n",
 +		   ready, READ_ONCE(chaos_amu_enable),
 +		   READ_ONCE(chaos_amu_dvfs_clamp),
 +		   READ_ONCE(chaos_amu_interval_us),
@@ -444,6 +413,7 @@ index 0000000..2cfdbd3
 +		   READ_ONCE(chaos_amu_c0_cap_khz),
 +		   READ_ONCE(chaos_amu_c1_cap_khz),
 +		   READ_ONCE(chaos_amu_min_util),
++		   READ_ONCE(chaos_amu_uclamp_escape),
 +		   mw_mask, cmp_mask);
 +
 +	for_each_possible_cpu(cpu) {
@@ -459,7 +429,8 @@ index 0000000..2cfdbd3
 +		seq_printf(m,
 +			   "cpu%d: valid=%u ipc_x100=%u mem_pct=%u eff_mhz=%u flags=0x%02x samples=%llu clamps=%llu\n",
 +			   cpu, fresh ? 1U : 0U, ipc, mem_pct, mhz, fl,
-+			   READ_ONCE(st->samples), (u64)atomic64_read(&st->dvfs_clamps));
++			   READ_ONCE(st->samples),
++			   (u64)atomic64_read(&st->dvfs_clamps));
 +	}
 +	return 0;
 +}
@@ -518,6 +489,8 @@ index 0000000..2cfdbd3
 +				   val == 0U ? 0U : clamp_val(val, 1500000U, 4500000U));
 +		else if (!strcmp(tok, "min_util"))
 +			WRITE_ONCE(chaos_amu_min_util, clamp_val(val, 128U, 960U));
++		else if (!strcmp(tok, "uclamp_escape"))
++			WRITE_ONCE(chaos_amu_uclamp_escape, clamp_val(val, 256U, 1024U));
 +		else
 +			return -EINVAL;
 +	}
@@ -538,18 +511,80 @@ index 0000000..2cfdbd3
 +	return 0;
 +}
 +late_initcall(chaos_amu_proc_init);
+diff --git a/kernel/sched/chaos_amu.h b/kernel/sched/chaos_amu.h
+new file mode 100644
+index 0000000..14967d0
+--- /dev/null
++++ b/kernel/sched/chaos_amu.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * chaos_amu.h - ARMv8.7-A Native 1ms AMU Telemetry, Anti-MemWall DVFS,
++ *               and sched_ext kfunc bridge for SM8750 Oryon.
++ *
++ * Kept internal to kernel/sched/ (no exported KMI / include/ ABI surface).
++ */
++#ifndef _SCHED_CHAOS_AMU_H
++#define _SCHED_CHAOS_AMU_H
++
++#include <linux/types.h>
++
++struct cpufreq_policy;
++
++/*
++ * Packed u64 returned by chaos_amu_read_packed() / scx_bpf_chaos_amu_cpu():
++ *   [7:0]   = ewma_mem_pct (0..100, hardware MEM_STALL / CORE_CYC %)
++ *   [17:8]  = ewma_ipc_x100 (0..800, hardware INST_RET * 100 / CORE_CYC)
++ *   [30:18] = eff_freq_mhz (0..6000, hardware CORE / CONST * ref_khz / 1000)
++ *   [31]    = reserved (0)
++ *   [39:32] = flags (CHAOS_AMU_F_*)
++ *   [63:40] = monotonic per-CPU sample_seq (24-bit)
++ */
++#define CHAOS_AMU_F_VALID	(1U << 0)
++#define CHAOS_AMU_F_MEMWALL	(1U << 1)
++#define CHAOS_AMU_F_COMPUTE	(1U << 2)
++#define CHAOS_AMU_F_CLAMPED	(1U << 3)
++
++static inline u64 chaos_amu_pack(u32 mem_pct, u32 ipc_x100, u32 eff_mhz,
++				 u32 flags, u32 seq)
++{
++	return ((u64)(mem_pct & 0xffU)) |
++	       (((u64)(ipc_x100 & 0x3ffU)) << 8) |
++	       (((u64)(eff_mhz & 0x1fffU)) << 18) |
++	       (((u64)(flags & 0xffU)) << 32) |
++	       (((u64)(seq & 0xffffffU)) << 40);
++}
++
++#ifdef CONFIG_ARM64_AMU_EXTN
++void chaos_amu_sample_local(void);
++u64 chaos_amu_read_packed(int cpu);
++unsigned int chaos_amu_clamp_freq(struct cpufreq_policy *policy, int dom_cpu,
++				  unsigned int next_f, unsigned long util);
++#else
++static inline void chaos_amu_sample_local(void) {}
++static inline u64 chaos_amu_read_packed(int cpu) { return 0; }
++static inline unsigned int chaos_amu_clamp_freq(struct cpufreq_policy *policy,
++						int dom_cpu,
++						unsigned int next_f,
++						unsigned long util)
++{
++	return next_f;
++}
++#endif
++
++#endif /* _SCHED_CHAOS_AMU_H */
 diff --git a/kernel/sched/core.c b/kernel/sched/core.c
-index 60a607f..251ec0e 100644
+index 60a607f..f6db26d 100644
 --- a/kernel/sched/core.c
 +++ b/kernel/sched/core.c
-@@ -26,6 +26,7 @@
- #include <linux/hardirq.h>
+@@ -27,6 +27,7 @@
  #include <linux/softirq.h>
  #include <linux/refcount_api.h>
-+#include <linux/chaos_amu.h>
  #include <linux/topology.h>
++#include "chaos_amu.h"
  #include <linux/sched/clock.h>
  #include <linux/sched/cond_resched.h>
+ #include <linux/sched/cputime.h>
 @@ -6447,6 +6448,7 @@ void sched_tick(void)
  
  	if (housekeeping_cpu(cpu, HK_TYPE_KERNEL_NOISE))
@@ -559,17 +594,17 @@ index 60a607f..251ec0e 100644
  	sched_clock_tick();
  
 diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
-index c1db77a..315e065 100644
+index c1db77a..638bd0d 100644
 --- a/kernel/sched/cpufreq_chaos.c
 +++ b/kernel/sched/cpufreq_chaos.c
-@@ -13,6 +13,7 @@
-  * (typically longer) rate limit, while DL requests can force an upward move.
+@@ -14,6 +14,7 @@
   */
  
-+#include <linux/chaos_amu.h>
  #include <linux/chaos_synth.h>
++#include "chaos_amu.h"
  #include <linux/energy_model.h>
  #include <linux/sched/cpufreq.h>
+ 
 @@ -412,9 +413,20 @@ static void chaos_update_single(struct update_util_data *hook, u64 time,
  	if (chaos_can_skip_early(cg_policy, time, flags))
  		return;
@@ -629,17 +664,17 @@ index c1db77a..315e065 100644
  	if (chaos_should_commit(cg_policy, time, next_f, raw_freq, flags)) {
  		if (policy->fast_switch_enabled)
 diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
-index 2f77f27..bdbf856 100644
+index 2f77f27..8988069 100644
 --- a/kernel/sched/ext.c
 +++ b/kernel/sched/ext.c
-@@ -7,6 +7,7 @@
-  * Copyright (c) 2022 David Vernet <dvernet@meta.com>
+@@ -8,6 +8,7 @@
   */
  #include <linux/btf_ids.h>
-+#include <linux/chaos_amu.h>
  #include "ext_idle.h"
++#include "chaos_amu.h"
  
  /*
+  * NOTE: sched_ext is in the process of growing multiple scheduler support and
 @@ -7520,6 +7521,12 @@ __bpf_kfunc u64 scx_bpf_chaos_causal_hint(u32 tgid)
  	return 1ULL | (((u64)READ_ONCE(chaos_soc_ctrl.causal_pref_cluster) & 1ULL) << 1);
  }

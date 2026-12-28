@@ -331,15 +331,37 @@ fn cmd_verify() -> i32 {
         chaos_ffi_destroy(skel);
     }
 
+    let amu_samples: u64 = if native_amu {
+        fs::read_to_string("/proc/chaos_amu")
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+            .flat_map(|ln| ln.split_whitespace())
+            .filter_map(|tok| tok.strip_prefix("samples=").and_then(|v| v.parse::<u64>().ok()))
+            .sum()
+    } else {
+        0
+    };
+    let pmu_tag = if native_amu {
+        format!("pmu_mode=native_amu amu_samples={amu_samples}")
+    } else {
+        format!(
+            "pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={}",
+            ps.samples,
+            ps.avg_ipc_x100 as f64 / 100.0,
+            ps.avg_mem_pct,
+            ps.avg_l2_mpki,
+            ps.l2_bully_hits
+        )
+    };
     println!(
-        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 touch_kp={touch_kp}/1 lock_tp={lock_tp}/3 frame_tp={frame_tp}/5 eof_q={} eof_d={} sde_c={} underrun={} vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} pmu_cpus={pmu_cpus}/8 pmu_samples={} avg_ipc={:.2} avg_mem={}% avg_l2_mpki={} l2_bully={} gpu_busy={}% gpu_submits={} gpu_samples={})",
+        "chaos verify: OK (bpf_load=0 kgsl_tp={kgsl_tp}/6 binder_tp={binder_tp}/4 vsync_tp={vsync_tp}/1 touch_kp={touch_kp}/1 lock_tp={lock_tp}/3 frame_tp={frame_tp}/5 eof_q={} eof_d={} sde_c={} underrun={} vsync_hz={} vsync_pulses={} lock_kboost={} lock_fboost={} lock_fhandoff={} binder_sync={} binder_hops={} binder_bg={} binder_sel={} binder_recv={} {pmu_tag} gpu_busy={}% gpu_submits={} gpu_samples={})",
         fhdr.eof_queued, fhdr.eof_done, fhdr.sde_commits, fhdr.sde_underruns,
         vs.hz, vs.pulses, ls.kernel_boosts, ls.futex_boosts, ls.futex_handoffs,
         bs.sync_txns, bs.chain_hops, bs.async_bg_txns, bs.sel_hits, bs.recv_hits,
-        ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct, ps.avg_l2_mpki, ps.l2_bully_hits,
         gs.busy_pct, gs.submit_cnt, gs.busy_samples
     );
-    if kgsl_tp == 6 && binder_tp == 4 && frame_tp >= 4 && (native_amu || (pmu_cpus == 8 && ps.samples > 0)) { 0 } else { 1 }
+    if kgsl_tp == 6 && binder_tp == 4 && frame_tp >= 4 && ((native_amu && amu_samples > 0) || (pmu_cpus == 8 && ps.samples > 0)) { 0 } else { 1 }
 }
 
 fn stop_internal(quiet: bool) -> i32 {
