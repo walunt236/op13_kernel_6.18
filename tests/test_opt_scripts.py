@@ -436,6 +436,9 @@ class TestCommonFix(unittest.TestCase):
                 "\t\t\t    info.nbits < 1 ||\n"
                 "\t\t\t    info.bit_offset + info.nbits > BITS_PER_BYTE * info.bytes) {\n"
             ),
+            "init/Kconfig": (
+                "config AUDITSYSCALL\n\tdef_bool y\n\tdepends on AUDIT && HAVE_ARCH_AUDITSYSCALL\n\tselect FSNOTIFY\n"
+            ),
         })
 
     def test_all_edits_and_idempotency(self):
@@ -443,8 +446,9 @@ class TestCommonFix(unittest.TestCase):
             root = pathlib.Path(td)
             self._fixture(root)
             r1 = run_opt("common_fix.py", root)
-            self.assertIn("common_fix: 24 changes", r1.stdout)
+            self.assertIn("common_fix: 25 changes", r1.stdout)
             self.assertIn("op13: bits past reg", (root / "drivers/nvmem/core.c").read_text())
+            self.assertIn('bool "Enable system-call auditing support"', (root / "init/Kconfig").read_text())
             cputime = (root / "kernel/sched/cputime.c").read_text()
             self.assertIn("EXPORT_SYMBOL_GPL(task_cputime);", cputime)
             self.assertIn("EXPORT_SYMBOL_GPL(task_gtime);", cputime)
@@ -849,6 +853,9 @@ class TestApplyInjectAndFastRelink(unittest.TestCase):
             r1 = run_opt("apply_inject.py", root, env={"KBUILD_BUILD_TIMESTAMP": ""})
             self.assertIn("[opt] apply_inject 完成", r1.stdout)
             self.assertEqual((root / "out/.build_timestamp").read_text().strip(), "Mon Jan 12 03:04:05 UTC 2026")
+            self.assertIn("OP13_STACKPROT_OFF", (root / "tools/config_gki.sh").read_text())
+            self.assertIn("mitigations=off", (root / "tools/config_gki.sh").read_text())
+            self.assertIn("mitigations=off", (root / "scripts/build_bootimg.sh").read_text())
 
             # Verify every patched shell script parses cleanly with bash -n and perf_tune.py compiles
             for sh in (

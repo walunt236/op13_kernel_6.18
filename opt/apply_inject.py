@@ -104,15 +104,17 @@ _PERF_FILTERS = (
     ('[ "${OP13_PGO:-off}" != off ]', "AUTOFDO_CLANG([[:space:]]|$)", "PGO ($OP13_PGO): perf/gki.conf without AUTOFDO_CLANG"),
     ('[ "$OP13_DAMON_OFF" = 1 ]', "DAMON(_RECLAIM|_LRU_SORT)?([[:space:]]|$)", "DAMON off in opt/gki.conf: perf/gki.conf without its DAMON_* switches"),
     ('[ "$OP13_KFENCE_OFF" = 1 ]', "KFENCE_", "KFENCE off in opt/gki.conf: perf/gki.conf without its KFENCE_* switches"),
+    ('[ "$OP13_STACKPROT_OFF" = 1 ]', "STACKPROTECTOR([[:space:]]|$)", "STACKPROTECTOR off in opt/gki.conf: perf/gki.conf without -e STACKPROTECTOR"),
     ('[ "$OP13_RUST_BINDER" = 1 ]', "ANDROID_BINDER_IPC_RUST([[:space:]]|$)", "Rust Binder on in opt/gki.conf: perf/gki.conf without -d ANDROID_BINDER_IPC_RUST"),
 )
 PERF_MEMCOMP = (
     "# ---- op13 fork: 过滤与 fork 互斥的 perf/gki.conf 开关 ----\n"
-    "OP13_PERF_CONF=$ROOT/perf/gki.conf\nOP13_DAMON_OFF=0\nOP13_KFENCE_OFF=0\nOP13_RUST_BINDER=0\n"
+    "OP13_PERF_CONF=$ROOT/perf/gki.conf\nOP13_DAMON_OFF=0\nOP13_KFENCE_OFF=0\nOP13_STACKPROT_OFF=0\nOP13_RUST_BINDER=0\n"
     'grep -qx -- \'-d DAMON\' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_DAMON_OFF=1\n'
     'grep -qx -- \'-d KFENCE\' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_KFENCE_OFF=1\n'
+    'grep -qx -- \'-d STACKPROTECTOR\' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_STACKPROT_OFF=1\n'
     'grep -qx -- \'-e ANDROID_BINDER_IPC_RUST\' "$ROOT/opt/gki.conf" 2>/dev/null && OP13_RUST_BINDER=1\n'
-    'if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ] || [ "$OP13_DAMON_OFF" = 1 ] || [ "$OP13_KFENCE_OFF" = 1 ] || [ "$OP13_RUST_BINDER" = 1 ]; then\n'
+    'if [ "${OP13_MEMCOMP:-0}" = 1 ] || [ "${OP13_PGO:-off}" != off ] || [ "$OP13_DAMON_OFF" = 1 ] || [ "$OP13_KFENCE_OFF" = 1 ] || [ "$OP13_STACKPROT_OFF" = 1 ] || [ "$OP13_RUST_BINDER" = 1 ]; then\n'
     "\tOP13_PERF_CONF=$O/../perf-gki.filtered.conf\n\tcp \"$ROOT/perf/gki.conf\" \"$OP13_PERF_CONF\"\n"
     + "".join(
         f'\tif {cond}; then\n'
@@ -332,7 +334,7 @@ CONFIG_CMDLINE_FREEZE = r'''
 _OP13_RAMOOPS="op13_ramoops=0x240000@0x880000000 ramoops.mem_address=0x880000000 ramoops.mem_size=0x240000 ramoops.console_size=0x40000 ramoops.pmsg_size=0x200000 ramoops.record_size=0 ramoops.ftrace_size=0 ramoops.mem_type=0 ramoops.ecc=0"
 _OP13_RAMOOPS="$_OP13_RAMOOPS loglevel=7"
 _OP13_RAMOOPS="$_OP13_RAMOOPS ramoops.console_pin=98304"
-_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7"
+_OP13_CMDLINE_BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0 fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7 mitigations=off"
 if [ "${OP13_PERF:-1}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE kasan=off hardened_usercopy=off"; fi
 if [ "${OP13_LOGGER:-0}" = 1 ]; then _OP13_CMDLINE_BASE="$_OP13_CMDLINE_BASE $_OP13_RAMOOPS"; fi
 _OP13_CMDLINE_FULL="op13_modload_tolerate=1 driver_async_probe=synaptics_tcm_spi,synaptics_tcm_hbp oplus_bsp_synaptics_tcm2.async_probe=1 msm_drm.k618_bl_level=1433 $_OP13_CMDLINE_BASE"
@@ -556,15 +558,18 @@ def patch_build_vendor():
 
 def patch_build_bootimg():
     rel, s = "scripts/build_bootimg.sh", read("scripts/build_bootimg.sh")
-    if "isolcpus=managed_irq,6-7" not in s:
+    if "mitigations=off" not in s:
         a = 'BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 initcall_blacklist=qcom_geni_serial_init android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"\n'
         a_no_bl = 'BASE="printk.devkmsg=on log_buf_len=16M sysctl.kernel.panic_on_oops=0 panic=5 android_arch_task_struct_size=1024 sched_proxy_exec=0 erofs.reserved_pages=64 restrict_cma_redirect=false sysctl.kernel.sched_util_clamp_min_rt_default=0"\n'
         old_fw = 'BASE="$BASE fw_devlink=on"\n'
         old_m17 = 'BASE="$BASE fw_devlink=on nohz_full=6-7"\n'
-        new_fw = 'BASE="$BASE fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7"\n'
+        old_m18 = 'BASE="$BASE fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7"\n'
+        new_fw = 'BASE="$BASE fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7 mitigations=off"\n'
         if a in s:
             s = s.replace(a, a_no_bl, 1)
-        if old_m17 in s:
+        if old_m18 in s:
+            s = s.replace(old_m18, new_fw, 1)
+        elif old_m17 in s:
             s = s.replace(old_m17, new_fw, 1)
         elif old_fw in s:
             s = s.replace(old_fw, new_fw, 1)
@@ -572,7 +577,7 @@ def patch_build_bootimg():
             s = s.replace(a_no_bl, a_no_bl + new_fw, 1)
         else:
             raise SystemExit("[opt] build_bootimg.sh: BASE cmdline anchor count != 1")
-        print("[opt] build_bootimg.sh: 去除 geni_serial 黑名单 + 注入 fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7")
+        print("[opt] build_bootimg.sh: 去除 geni_serial 黑名单 + 注入 fw_devlink=on nohz_full=6-7 isolcpus=managed_irq,6-7 mitigations=off")
     drop = mods_drop()
     if "OP13_MODS_DROP" not in s and drop:
         a = 'for d in $DROP; do rm -f "$K/$d.ko"; done\n'

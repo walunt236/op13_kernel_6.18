@@ -225,4 +225,10 @@ edit("drivers/nvmem/core.c",
      "\t\t\t    info.nbits < 1) {\n",
      done="op13: bits past reg")
 
+# M23: make AUDITSYSCALL selectable so opt/gki.conf can disable syscall audit hooks while keeping AUDIT=y for Android logd/SELinux
+edit("init/Kconfig",
+     "config AUDITSYSCALL\n\tdef_bool y\n\tdepends on AUDIT && HAVE_ARCH_AUDITSYSCALL\n\tselect FSNOTIFY\n",
+     "config AUDITSYSCALL\n\tbool \"Enable system-call auditing support\"\n\tdefault y\n\tdepends on AUDIT && HAVE_ARCH_AUDITSYSCALL\n\tselect FSNOTIFY\n",
+     done="Enable system-call auditing support")
+
 print(f"common_fix: {len(changed)} changes" + (f" ({', '.join(changed)})" if changed else ""))
