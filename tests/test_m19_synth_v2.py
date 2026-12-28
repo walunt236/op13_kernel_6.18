@@ -235,18 +235,28 @@ class TestM19SynthV2(unittest.TestCase):
             "diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h",
             "diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c",
             "diff --git a/mm/cache_ext.c b/mm/cache_ext.c",
-            "diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c",
             "diff --git a/kernel/chaos_causal.c b/kernel/chaos_causal.c",
             "diff --git a/security/selinux/avc.c b/security/selinux/avc.c",
             "CHAOS_SYNTH_SLOT_DVFS",
             "CHAOS_SYNTH_SLOT_CE_EVICT",
-            "CHAOS_SYNTH_SLOT_MARKOV",
             "CHAOS_SYNTH_SLOT_AVC",
-            "CHAOS_SYNTH_MAX_AVC_ENTRIES",
+            "CHAOS_SYNTH_MAX_AVC_ENTRIES\t64U",
+            "CS_BIG_SLOT_BYTES\t3072U",
             "CS_ARENA_PAGES",
+            "ver=2.2",
             "DEFINE_PER_CPU(struct cs_pcpu_stats, cs_pcpu_stats)",
+            "AVC_SYNTH_SETS",
+            "AVC_SYNTH_WAYS",
+            "avc_synth_maybe_sample(ssid, tsid, tclass);",
+            "!memcmp(&cs_dvfs_snap.cls[i], tbl, sizeof(*tbl))",
+            "OPTIMIZER_HIDE_VAR(ap);",
         ):
             self.assertIn(expected, txt)
+        # Verify empirically disproven mk_pred hook is retired from 0051
+        self.assertNotIn("diff --git a/mm/markov_prefault.c", txt)
+        self.assertNotIn("CHAOS_SYNTH_SLOT_MARKOV", txt)
+        # Verify unbiased AVC sampling on BOTH JIT hit and miss paths
+        self.assertEqual(txt.count("avc_synth_maybe_sample(ssid, tsid, tclass);"), 2)
 
     def test_dvfs_opp_bst_exhaustive_0_to_1024(self):
         # Mirror SM8750 C0 (16 OPPs) + C1 (16 OPPs) compressed step tables
@@ -381,59 +391,44 @@ class TestM19SynthV2(unittest.TestCase):
                                 ref_ce(packed, uid, pages),
                             )
 
-    def test_markov_64bit_bst_16_edges(self):
-        pairs = sorted(
-            ((0x9E3779B97F4A7C15 * (i + 1)) & 0xFFFFFFFFFFFFFFFF, 1000 + i * 73)
-            for i in range(16)
-        )
-        buf = [BTI_C]
-        miss_patches = []
+    def test_heavy_hitter_4way_sampler_resists_cold_eviction(self):
+        """Verify 4-way decrement-before-replace Heavy-Hitter retains hot keys under cold flood."""
+        sets, ways = 64, 4
+        tbl = [[[0, 0] for _ in range(ways)] for _ in range(sets)]
 
-        def emit_mk(lo: int, hi: int) -> None:
-            mid = (lo + hi) >> 1
-            if lo == hi:
-                emit_mov_u64(buf, 9, pairs[lo][0])
-                buf.append(enc_subs_reg(ZR, 0, 9, True))
-                miss_patches.append(len(buf)); buf.append(NOP)
-                emit_mov_u32(buf, 0, pairs[lo][1])
-                buf.append(RET_LR)
-                return
-            emit_mov_u64(buf, 9, pairs[mid][0])
-            buf.append(enc_subs_reg(ZR, 0, 9, True))
-            hi_br = len(buf); buf.append(NOP)
-            if mid == lo:
-                miss_patches.append(len(buf)); buf.append(NOP)
-                emit_mov_u32(buf, 0, pairs[mid][1])
-                buf.append(RET_LR)
+        def sample(k: int) -> None:
+            s = (((k * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF) >> 58) & (sets - 1)
+            row = tbl[s]
+            min_w, min_h = 0, 1 << 32
+            for w in range(ways):
+                if row[w][0] == k:
+                    row[w][1] += 1
+                    return
+                if row[w][1] < min_h:
+                    min_h, min_w = row[w][1], w
+            if min_h <= 1:
+                row[min_w][0] = k
+                row[min_w][1] = 2
             else:
-                eq_br = len(buf); buf.append(NOP)
-                emit_mk(lo, mid - 1)
-                hit_lbl = len(buf)
-                emit_mov_u32(buf, 0, pairs[mid][1])
-                buf.append(RET_LR)
-                buf[eq_br] = enc_bcond(eq_br, hit_lbl, COND_EQ)
-            right_lbl = len(buf)
-            emit_mk(mid + 1, hi)
-            buf[hi_br] = enc_bcond(hi_br, right_lbl, COND_HI)
+                row[min_w][1] = min_h - 1
 
-        emit_mk(0, len(pairs) - 1)
-        miss_lbl = len(buf)
-        buf.append(enc_movn(0, 0, 0, False))
-        buf.append(RET_LR)
-        for m in miss_patches:
-            buf[m] = enc_bcond(m, miss_lbl, COND_NE)
+        hot_keys = [(100 + i) << 32 | (200 + i) << 16 | (1 + (i % 16)) for i in range(64)]
+        # Interleave heavy traffic on 64 hot keys with 5000 unique 1-hit cold keys
+        for round_idx in range(40):
+            for hk in hot_keys:
+                sample(hk)
+            for c in range(125):
+                cold_k = (0x8000 | round_idx) << 32 | (c + 1) << 16 | 7
+                sample(cold_k)
 
-        self.assertLessEqual(len(buf), 200)
-        for k, d in pairs:
-            self.assertEqual(exec_arm64_leaf(buf, k), d)
-            self.assertEqual(exec_arm64_leaf(buf, k ^ 1), 0xFFFFFFFF)
-        self.assertEqual(exec_arm64_leaf(buf, 0), 0xFFFFFFFF)
-        self.assertEqual(exec_arm64_leaf(buf, 0xFFFFFFFFFFFFFFFF), 0xFFFFFFFF)
+        retained = {k for row in tbl for k, h in row if h >= 2}
+        hot_retained = sum(1 for hk in hot_keys if hk in retained)
+        self.assertGreaterEqual(hot_retained, 60, f"Expected >=60/64 hot keys retained, got {hot_retained}")
 
-    def test_selinux_avc_32_entry_48bit_bst(self):
-        # 32-entry 48-bit key ((u64)ssid << 32) | ((u64)tsid << 16) | tclass -> allowed (u32, 0=miss)
+    def test_selinux_avc_64_entry_48bit_bst(self):
+        # 64-entry 48-bit key ((u64)ssid << 32) | ((u64)tsid << 16) | tclass -> allowed (u32, 0=miss)
         entries = []
-        for i in range(32):
+        for i in range(64):
             ssid = 100 + i * 17
             tsid = 500 + ((i * 31) & 0x7FF)
             tclass = 1 + (i % 64)
@@ -479,16 +474,16 @@ class TestM19SynthV2(unittest.TestCase):
         for m in miss_patches:
             buf[m] = enc_bcond(m, miss_lbl, COND_NE)
 
-        # Fits comfortably inside the 2048-byte (512-insn) slot[6] bank with margin
-        self.assertLessEqual(len(buf), 340)
+        # Fits comfortably inside the 3072-byte (768-insn) slot[5] bank with >180 insns margin
+        self.assertLessEqual(len(buf), 580)
         for k, allowed in entries:
-            self.assertEqual(exec_arm64_leaf(buf, k, max_insns=510), allowed)
+            self.assertEqual(exec_arm64_leaf(buf, k, max_insns=766), allowed)
             # Neighboring keys (different tclass / tsid / ssid) must return 0 (miss -> slow path)
-            self.assertEqual(exec_arm64_leaf(buf, k ^ 1, max_insns=510), 0)
-            self.assertEqual(exec_arm64_leaf(buf, k ^ (1 << 16), max_insns=510), 0)
-            self.assertEqual(exec_arm64_leaf(buf, k ^ (1 << 32), max_insns=510), 0)
-        self.assertEqual(exec_arm64_leaf(buf, 0, max_insns=510), 0)
-        self.assertEqual(exec_arm64_leaf(buf, 0x0000FFFFFFFFFFFF, max_insns=510), 0)
+            self.assertEqual(exec_arm64_leaf(buf, k ^ 1, max_insns=766), 0)
+            self.assertEqual(exec_arm64_leaf(buf, k ^ (1 << 16), max_insns=766), 0)
+            self.assertEqual(exec_arm64_leaf(buf, k ^ (1 << 32), max_insns=766), 0)
+        self.assertEqual(exec_arm64_leaf(buf, 0, max_insns=766), 0)
+        self.assertEqual(exec_arm64_leaf(buf, 0x0000FFFFFFFFFFFF, max_insns=766), 0)
 
 
 if __name__ == "__main__":

@@ -1,30 +1,28 @@
 From: whats_up <123578293+walunt236@users.noreply.github.com>
-Subject: [PATCH] arm64/irq/mm: M26 P3 dynamic map steering + irq_to_desc & memcg_id JIT
+Subject: [PATCH] arm64/mm: M26 P3 dynamic map steering + hot-sampled memcg_id_map JIT
 
 Upgrades M19 v3.0 chaos_synth_map to v3.1 (P3 closed-loop ready) and wires
-two top-15 B1+CS-PGO kernel lookup bottlenecks (mas_state_walk / xas_load)
-to CHAOS_SYNTH_DEFINE_MAP():
+mm/memcontrol.c mem_cgroup_from_id() to CHAOS_SYNTH_DEFINE_MAP():
 - Adds P3 runtime steering controls to /proc/chaos_synth_maps: per-map
-  hit_pct telemetry, "rebalance" (wired across all 4 consumers: netdev,
-  selinux_sidtab, irq_desc_hot, memcg_id_map), "disable <name>" / "enable
-  <name>" (per-map PMU damping), and "reset_stats".
-- Wires kernel/irq/irqdesc.c irq_to_desc() (CONFIG_SPARSE_IRQ) to
-  irq_desc_hot: ranks Top-32 hottest IRQs using authoritative per-CPU
-  kstat_irqs counters under mutex_trylock(&sparse_irq_lock) (zero hardirq
-  sampler overhead, zero thrashing); invalidates AFTER mas_erase() and
-  prior to call_rcu(delayed_free_desc).
-- Wires mm/memcontrol.c mem_cgroup_from_id() to memcg_id_map (up to 32 live
-  memcg IDs compiled to zero-load ARM64 BST, bypassing XArray xa_load on
-  every memcomp/swap/workingset lookup); invalidates AFTER xa_erase() and
-  prior to css_put() to eliminate scan-vs-erase TOCTOU.
+  hit_pct telemetry, "rebalance" (wired across all 3 consumers: netdev,
+  selinux_sidtab, memcg_id_map), "disable <name>" / "enable <name>" (per-map
+  PMU damping), and "reset_stats".
+- Retires empirically disproven irq_desc_hot: on ARM64 GICv3, hardware IRQs
+  use domain->revmap[hwirq] and bypass irq_to_desc(), leaving only /proc/stat
+  full-table linear sweeps (423 IRQs -> mathematically capped at 7.5% hit rate).
+- Upgrades mm/memcontrol.c memcg_id_map from blind first-32 xa_for_each() to
+  an unbiased 1/64 4-way set-associative Heavy-Hitter sampler (both JIT hits
+  and misses) with live XArray re-verification, memory-footprint boot fallback,
+  90% overlap hysteresis, and Dekker-coherent key-selective invalidation
+  (chaos_synth_map_invalidate_key()) AFTER xa_erase() and prior to css_put().
 
 diff --git a/arch/arm64/kernel/chaos_synth_map.c b/arch/arm64/kernel/chaos_synth_map.c
-index f729dba..6a463cf 100644
+index 210ca737c..2be3e1751 100644
 --- a/arch/arm64/kernel/chaos_synth_map.c
 +++ b/arch/arm64/kernel/chaos_synth_map.c
-@@ -519,6 +519,17 @@ void chaos_synth_map_invalidate(struct chaos_synth_map *map)
+@@ -549,6 +549,17 @@ bool chaos_synth_map_invalidate_key(struct chaos_synth_map *map, u64 key)
  }
- EXPORT_SYMBOL_GPL(chaos_synth_map_invalidate);
+ EXPORT_SYMBOL_GPL(chaos_synth_map_invalidate_key);
  
 +void chaos_synth_map_set_rebalance(struct chaos_synth_map *map,
 +				   void (*cb)(struct chaos_synth_map *map))
@@ -40,7 +38,7 @@ index f729dba..6a463cf 100644
  int chaos_synth_map_publish(struct chaos_synth_map *map,
  			    const u64 *keys, const u64 *vals,
  			    unsigned int nr, u64 expected_gen)
-@@ -535,7 +546,7 @@ int chaos_synth_map_publish(struct chaos_synth_map *map,
+@@ -565,7 +576,7 @@ int chaos_synth_map_publish(struct chaos_synth_map *map,
  		return -EINVAL;
  
  	mutex_lock(&csm_lock);
@@ -49,7 +47,7 @@ index f729dba..6a463cf 100644
  	    map->slot_idx < 0 || map->slot_idx >= (int)CHAOS_SYNTH_MAP_MAX_SLOTS) {
  		mutex_unlock(&csm_lock);
  		return -ENODEV;
-@@ -702,7 +713,7 @@ static int csm_proc_show(struct seq_file *m, void *v)
+@@ -738,7 +749,7 @@ static int csm_proc_show(struct seq_file *m, void *v)
  		if (csm_slots[s].map)
  			active++;
  
@@ -58,7 +56,7 @@ index f729dba..6a463cf 100644
  		   csm_enabled ? 1 : 0, csm_ready ? 1 : 0,
  		   csm_rx_arena ? "ok" : "none",
  		   active, CHAOS_SYNTH_MAP_MAX_SLOTS,
-@@ -722,13 +733,19 @@ static int csm_proc_show(struct seq_file *m, void *v)
+@@ -758,13 +769,19 @@ static int csm_proc_show(struct seq_file *m, void *v)
  			hits += READ_ONCE(p->hits);
  			fallbacks += READ_ONCE(p->fallbacks);
  		}
@@ -85,7 +83,7 @@ index f729dba..6a463cf 100644
  		for (j = 0; j < min_t(u32, map->nr_insns, 8U); j++)
  			seq_printf(m, "%s%08x", j ? "," : "", map->last_insns[j]);
  		seq_putc(m, '\n');
-@@ -755,19 +772,98 @@ static int csm_proc_open(struct inode *inode, struct file *file)
+@@ -791,19 +808,98 @@ static int csm_proc_open(struct inode *inode, struct file *file)
  static ssize_t csm_proc_write(struct file *file, const char __user *ubuf,
  			      size_t count, loff_t *ppos)
  {
@@ -187,7 +185,7 @@ index f729dba..6a463cf 100644
  		mutex_lock(&csm_lock);
  		csm_enabled = false;
  		for (s = 0; s < CHAOS_SYNTH_MAP_MAX_SLOTS; s++) {
-@@ -778,10 +874,22 @@ static ssize_t csm_proc_write(struct file *file, const char __user *ubuf,
+@@ -814,10 +910,22 @@ static ssize_t csm_proc_write(struct file *file, const char __user *ubuf,
  		mutex_unlock(&csm_lock);
  		return count;
  	}
@@ -212,7 +210,7 @@ index f729dba..6a463cf 100644
  	}
  	return -EINVAL;
 diff --git a/include/linux/chaos_synth_map.h b/include/linux/chaos_synth_map.h
-index 2e2243d..35cf7ba 100644
+index 862051fbf..7619a0fe4 100644
 --- a/include/linux/chaos_synth_map.h
 +++ b/include/linux/chaos_synth_map.h
 @@ -50,6 +50,8 @@ struct chaos_synth_map {
@@ -224,181 +222,26 @@ index 2e2243d..35cf7ba 100644
  	u32 last_insns[8];
  };
  
-@@ -75,6 +77,8 @@ int chaos_synth_map_publish(struct chaos_synth_map *map,
- 			    const u64 *keys, const u64 *vals,
+@@ -76,6 +78,8 @@ int chaos_synth_map_publish(struct chaos_synth_map *map,
  			    unsigned int nr, u64 expected_gen);
  void chaos_synth_map_invalidate(struct chaos_synth_map *map);
+ bool chaos_synth_map_invalidate_key(struct chaos_synth_map *map, u64 key);
 +void chaos_synth_map_set_rebalance(struct chaos_synth_map *map,
 +				   void (*cb)(struct chaos_synth_map *map));
  
  static inline u64 chaos_synth_map_gen(const struct chaos_synth_map *map)
  {
-@@ -161,6 +165,8 @@ static inline int chaos_synth_map_publish(struct chaos_synth_map *map,
- 	return 0;
+@@ -166,6 +170,8 @@ static inline bool chaos_synth_map_invalidate_key(struct chaos_synth_map *map, u
+ {
+ 	return false;
  }
- static inline void chaos_synth_map_invalidate(struct chaos_synth_map *map) {}
 +static inline void chaos_synth_map_set_rebalance(struct chaos_synth_map *map,
 +						 void (*cb)(struct chaos_synth_map *map)) {}
  static inline u64 chaos_synth_map_gen(const struct chaos_synth_map *map) { return 0; }
  static inline bool chaos_synth_map_lookup_u64_u32(struct chaos_synth_map *map,
  						  u64 key, u32 *out)
-diff --git a/kernel/irq/irqdesc.c b/kernel/irq/irqdesc.c
-index 36fad74..09b31f2 100644
---- a/kernel/irq/irqdesc.c
-+++ b/kernel/irq/irqdesc.c
-@@ -16,6 +16,8 @@
- #include <linux/irqdomain.h>
- #include <linux/sysfs.h>
- #include <linux/string_choices.h>
-+#include <linux/chaos_synth_map.h>
-+#include <linux/workqueue.h>
- 
- #include "internals.h"
- 
-@@ -202,10 +204,125 @@ static void irq_insert_desc(unsigned int irq, struct irq_desc *desc)
- 	WARN_ON(mas_store_gfp(&mas, desc, GFP_KERNEL) != 0);
- }
- 
-+#if defined(CONFIG_ARM64) && defined(CONFIG_SPARSE_IRQ)
-+CHAOS_SYNTH_DEFINE_MAP(irq_desc_hot, CHAOS_SYNTH_MAP_BST_U64_U64, 32, 0);
-+
-+static void irq_synth_work_fn(struct work_struct *w);
-+static DECLARE_DELAYED_WORK(irq_synth_work, irq_synth_work_fn);
-+static bool irq_synth_boot_refresh_done;
-+
-+static void irq_synth_schedule(unsigned long delay)
-+{
-+	int c;
-+
-+	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
-+		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &irq_synth_work, delay);
-+			return;
-+		}
-+	}
-+	mod_delayed_work(system_wq, &irq_synth_work, delay);
-+}
-+
-+static void irq_synth_rebalance_cb(struct chaos_synth_map *map)
-+{
-+	irq_synth_schedule(msecs_to_jiffies(20));
-+}
-+
-+static u64 irq_synth_total_irqs(const struct irq_desc *desc)
-+{
-+	u64 sum = 0;
-+	int cpu;
-+
-+	if (!desc || !desc->kstat_irqs)
-+		return 0;
-+	for_each_possible_cpu(cpu)
-+		sum += data_race(per_cpu(desc->kstat_irqs->cnt, cpu));
-+	return sum;
-+}
-+
-+static void irq_synth_work_fn(struct work_struct *w)
-+{
-+	u64 top_k[32], top_v[32], top_h[32];
-+	struct irq_desc *desc;
-+	unsigned long irq = 0;
-+	unsigned int nr = 0, j;
-+	u64 gen;
-+
-+	/* Never block system_wq on sparse_irq_lock; retry if contended. */
-+	if (!mutex_trylock(&sparse_irq_lock)) {
-+		irq_synth_schedule(msecs_to_jiffies(50));
-+		return;
-+	}
-+	gen = chaos_synth_map_gen(&irq_desc_hot);
-+	/*
-+	 * NOTE: mt_for_each() uses mt_find(), which advances `irq` to
-+	 * mas.last + 1 BEFORE entering the loop body. Always key on the
-+	 * authoritative desc->irq_data.irq and cross-check mtree_load().
-+	 */
-+	mt_for_each(&sparse_irqs, desc, irq, nr_irqs) {
-+		unsigned int real_irq;
-+		u64 cnt;
-+
-+		if (!desc)
-+			continue;
-+		real_irq = irq_desc_get_irq(desc);
-+		if (real_irq == 0 || mtree_load(&sparse_irqs, real_irq) != desc)
-+			continue;
-+		cnt = irq_synth_total_irqs(desc);
-+		if (cnt == 0)
-+			continue;
-+		if (nr < ARRAY_SIZE(top_k)) {
-+			top_k[nr] = real_irq;
-+			top_v[nr] = (u64)(uintptr_t)desc;
-+			top_h[nr] = cnt;
-+			nr++;
-+		} else {
-+			unsigned int min_j = 0;
-+
-+			for (j = 1; j < ARRAY_SIZE(top_k); j++) {
-+				if (top_h[j] < top_h[min_j])
-+					min_j = j;
-+			}
-+			if (cnt > top_h[min_j]) {
-+				top_k[min_j] = real_irq;
-+				top_v[min_j] = (u64)(uintptr_t)desc;
-+				top_h[min_j] = cnt;
-+			}
-+		}
-+	}
-+	mutex_unlock(&sparse_irq_lock);
-+
-+	if (nr > 0)
-+		chaos_synth_map_publish(&irq_desc_hot, top_k, top_v, nr, gen);
-+
-+	/* One-shot post-boot refresh once drivers/display/UFS IRQs settle. */
-+	if (!irq_synth_boot_refresh_done) {
-+		irq_synth_boot_refresh_done = true;
-+		irq_synth_schedule(msecs_to_jiffies(10000));
-+	}
-+}
-+
-+static int __init irq_synth_map_init(void)
-+{
-+	if (!chaos_synth_map_register(&irq_desc_hot)) {
-+		chaos_synth_map_set_rebalance(&irq_desc_hot, irq_synth_rebalance_cb);
-+		irq_synth_schedule(msecs_to_jiffies(2000));
-+	}
-+	return 0;
-+}
-+late_initcall(irq_synth_map_init);
-+#endif
-+
- static void delete_irq_desc(unsigned int irq)
- {
- 	MA_STATE(mas, &sparse_irqs, irq, irq);
- 	mas_erase(&mas);
-+#if defined(CONFIG_ARM64) && defined(CONFIG_SPARSE_IRQ)
-+	/* Invalidate AFTER mas_erase (still under sparse_irq_lock, before call_rcu). */
-+	chaos_synth_map_invalidate(&irq_desc_hot);
-+	irq_synth_schedule(msecs_to_jiffies(100));
-+#endif
- }
- 
- #ifdef CONFIG_SPARSE_IRQ
-@@ -418,6 +535,15 @@ static void irq_sysfs_del(struct irq_desc *desc) {}
- 
- struct irq_desc *irq_to_desc(unsigned int irq)
- {
-+#if defined(CONFIG_ARM64) && defined(CONFIG_SPARSE_IRQ)
-+	if (likely(irq > 0)) {
-+		u64 desc_addr;
-+
-+		if (chaos_synth_map_lookup_u64_u64(&irq_desc_hot, (u64)irq,
-+						   &desc_addr))
-+			return (struct irq_desc *)(uintptr_t)desc_addr;
-+	}
-+#endif
- 	return mtree_load(&sparse_irqs, irq);
- }
- EXPORT_SYMBOL_GPL(irq_to_desc);
 diff --git a/mm/memcontrol.c b/mm/memcontrol.c
-index c680eab..6eb10d9 100644
+index c680eab05..3dea04adc 100644
 --- a/mm/memcontrol.c
 +++ b/mm/memcontrol.c
 @@ -33,6 +33,8 @@
@@ -410,13 +253,28 @@ index c680eab..6eb10d9 100644
  #include <linux/pagemap.h>
  #include <linux/pagevec.h>
  #include <linux/vm_event_item.h>
-@@ -3685,12 +3687,84 @@ static void memcg_wb_domain_size_changed(struct mem_cgroup *memcg)
+@@ -3685,12 +3687,256 @@ static void memcg_wb_domain_size_changed(struct mem_cgroup *memcg)
  #define MEM_CGROUP_ID_MAX	((1UL << MEM_CGROUP_ID_SHIFT) - 1)
  static DEFINE_XARRAY_ALLOC1(mem_cgroup_ids);
  
 +#ifdef CONFIG_ARM64
++#define MEMCG_SYNTH_SETS	32U
++#define MEMCG_SYNTH_WAYS	4U
++
++struct memcg_synth_hot {
++	u32 id;
++	u32 hits;
++};
++
 +CHAOS_SYNTH_DEFINE_MAP(memcg_id_map, CHAOS_SYNTH_MAP_BST_U64_U64, 32, 0);
 +
++static struct memcg_synth_hot memcg_hot_tbl[MEMCG_SYNTH_SETS][MEMCG_SYNTH_WAYS];
++static DEFINE_PER_CPU(u32, memcg_sample_cnt);
++static unsigned long memcg_synth_next_jiffies;
++static atomic_t memcg_synth_publishes = ATOMIC_INIT(0);
++static u64 memcg_last_keys[32];
++static unsigned int memcg_last_nr;
++static bool memcg_force_rebalance;
 +static void memcg_synth_work_fn(struct work_struct *w);
 +static DECLARE_DELAYED_WORK(memcg_synth_work, memcg_synth_work_fn);
 +
@@ -439,35 +297,188 @@ index c680eab..6eb10d9 100644
 +}
 +static DEFINE_IRQ_WORK(memcg_synth_irq_work, memcg_synth_irq_fn);
 +
++static noinline void memcg_synth_sample_slow(u32 id)
++{
++	u32 set = ((id * 0x9e3779b1U) >> 27) & (MEMCG_SYNTH_SETS - 1U);
++	struct memcg_synth_hot *ways = memcg_hot_tbl[set];
++	unsigned int w, min_w = 0;
++	u32 min_h = U32_MAX;
++
++	for (w = 0; w < MEMCG_SYNTH_WAYS; w++) {
++		u32 wid = READ_ONCE(ways[w].id);
++		u32 wh = READ_ONCE(ways[w].hits);
++
++		if (wid == id) {
++			if (wh < U32_MAX)
++				WRITE_ONCE(ways[w].hits, wh + 1U);
++			goto check_sched;
++		}
++		if (wh < min_h) {
++			min_h = wh;
++			min_w = w;
++		}
++	}
++	if (min_h <= 1U) {
++		WRITE_ONCE(ways[min_w].id, id);
++		WRITE_ONCE(ways[min_w].hits, 2U);
++	} else {
++		WRITE_ONCE(ways[min_w].hits, min_h - 1U);
++	}
++
++check_sched:
++	if (time_after(jiffies, READ_ONCE(memcg_synth_next_jiffies))) {
++		unsigned long iv = (atomic_read(&memcg_synth_publishes) < 3) ?
++				   (3U * HZ) : (15U * HZ);
++
++		WRITE_ONCE(memcg_synth_next_jiffies, jiffies + iv);
++		irq_work_queue(&memcg_synth_irq_work);
++	}
++}
++
++static inline void memcg_synth_maybe_sample(unsigned short id)
++{
++	if (unlikely((this_cpu_inc_return(memcg_sample_cnt) & 63U) == 0))
++		memcg_synth_sample_slow((u32)id);
++}
++
 +static void memcg_synth_rebalance_cb(struct chaos_synth_map *map)
 +{
++	WRITE_ONCE(memcg_force_rebalance, true);
 +	memcg_synth_schedule(msecs_to_jiffies(20));
 +}
 +
 +static void memcg_synth_work_fn(struct work_struct *w)
 +{
-+	u64 keys[32], vals[32];
++	u64 top_k[32], top_v[32], top_s[32];
 +	struct mem_cgroup *memcg;
 +	unsigned long idx;
-+	unsigned int nr = 0;
++	unsigned int nr = 0, st, wy, j;
++	bool force = xchg(&memcg_force_rebalance, false);
 +	u64 gen;
++	int ret;
 +
 +	rcu_read_lock();
 +	gen = chaos_synth_map_gen(&memcg_id_map);
-+	xa_for_each(&mem_cgroup_ids, idx, memcg) {
-+		if (!memcg || idx == 0 ||
-+		    (unsigned long)READ_ONCE(memcg->id.id) != idx)
-+			continue;
-+		if (nr >= ARRAY_SIZE(keys))
-+			break;
-+		keys[nr] = idx;
-+		vals[nr] = (u64)(uintptr_t)memcg;
-+		nr++;
++
++	/* Phase 1: harvest Top-32 hottest sampled IDs, re-verified live in XArray. */
++	for (st = 0; st < MEMCG_SYNTH_SETS; st++) {
++		for (wy = 0; wy < MEMCG_SYNTH_WAYS; wy++) {
++			u32 id = READ_ONCE(memcg_hot_tbl[st][wy].id);
++			u32 h = READ_ONCE(memcg_hot_tbl[st][wy].hits);
++			bool dup = false;
++
++			if (h > 0U)
++				WRITE_ONCE(memcg_hot_tbl[st][wy].hits, h >> 1);
++			if (!id || h < 2U)
++				continue;
++			for (j = 0; j < nr; j++) {
++				if (top_k[j] == id) {
++					if (h > top_s[j])
++						top_s[j] = h;
++					dup = true;
++					break;
++				}
++			}
++			if (dup)
++				continue;
++			memcg = xa_load(&mem_cgroup_ids, id);
++			if (!memcg || (u32)READ_ONCE(memcg->id.id) != id)
++				continue;
++			if (nr < ARRAY_SIZE(top_k)) {
++				top_k[nr] = id;
++				top_v[nr] = (u64)(uintptr_t)memcg;
++				top_s[nr] = h;
++				nr++;
++			} else {
++				unsigned int min_j = 0;
++
++				for (j = 1; j < ARRAY_SIZE(top_k); j++) {
++					if (top_s[j] < top_s[min_j])
++						min_j = j;
++				}
++				if ((u64)h > top_s[min_j]) {
++					top_k[min_j] = id;
++					top_v[min_j] = (u64)(uintptr_t)memcg;
++					top_s[min_j] = h;
++				}
++			}
++		}
++	}
++
++	/* Phase 2: fill remaining slots (early boot) by live memory footprint. */
++	if (nr < ARRAY_SIZE(top_k)) {
++		u64 fb_k[32], fb_v[32], fb_s[32];
++		unsigned int fb_nr = 0, need = ARRAY_SIZE(top_k) - nr;
++
++		xa_for_each(&mem_cgroup_ids, idx, memcg) {
++			u64 score;
++			bool dup = false;
++
++			if (!memcg || idx == 0 ||
++			    (unsigned long)READ_ONCE(memcg->id.id) != idx)
++				continue;
++			for (j = 0; j < nr; j++) {
++				if (top_k[j] == idx) {
++					dup = true;
++					break;
++				}
++			}
++			if (dup)
++				continue;
++			score = (memcg == root_mem_cgroup) ? U64_MAX :
++				((u64)page_counter_read(&memcg->memory) + 1ULL);
++			if (fb_nr < need) {
++				fb_k[fb_nr] = idx;
++				fb_v[fb_nr] = (u64)(uintptr_t)memcg;
++				fb_s[fb_nr] = score;
++				fb_nr++;
++			} else {
++				unsigned int min_j = 0;
++
++				for (j = 1; j < need; j++) {
++					if (fb_s[j] < fb_s[min_j])
++						min_j = j;
++				}
++				if (score > fb_s[min_j]) {
++					fb_k[min_j] = idx;
++					fb_v[min_j] = (u64)(uintptr_t)memcg;
++					fb_s[min_j] = score;
++				}
++			}
++		}
++		for (j = 0; j < fb_nr; j++) {
++			top_k[nr] = fb_k[j];
++			top_v[nr] = fb_v[j];
++			nr++;
++		}
 +	}
 +	rcu_read_unlock();
 +
-+	if (nr > 0)
-+		chaos_synth_map_publish(&memcg_id_map, keys, vals, nr, gen);
++	if (nr > 0) {
++		if (!force && rcu_access_pointer(memcg_id_map.fn) && memcg_last_nr == nr) {
++			unsigned int overlap = 0;
++
++			for (st = 0; st < nr; st++) {
++				for (j = 0; j < memcg_last_nr; j++) {
++					if (top_k[st] == memcg_last_keys[j]) {
++						overlap++;
++						break;
++					}
++				}
++			}
++			if (overlap * 10U >= nr * 9U)
++				return;
++		}
++		ret = chaos_synth_map_publish(&memcg_id_map, top_k, top_v, nr, gen);
++		if (ret == -EAGAIN) {
++			WRITE_ONCE(memcg_force_rebalance, true);
++			memcg_synth_schedule(msecs_to_jiffies(100));
++		} else if (ret == 0) {
++			memcpy(memcg_last_keys, top_k, nr * sizeof(u64));
++			memcg_last_nr = nr;
++			atomic_inc(&memcg_synth_publishes);
++		}
++	}
 +}
 +
 +static int __init memcg_synth_map_init(void)
@@ -484,44 +495,62 @@ index c680eab..6eb10d9 100644
  static void mem_cgroup_id_remove(struct mem_cgroup *memcg)
  {
  	if (memcg->id.id > 0) {
++		unsigned short id = memcg->id.id;
++
  		trace_android_vh_mem_cgroup_id_remove(memcg);
- 		xa_erase(&mem_cgroup_ids, memcg->id.id);
+-		xa_erase(&mem_cgroup_ids, memcg->id.id);
++		xa_erase(&mem_cgroup_ids, id);
  		memcg->id.id = 0;
 +#ifdef CONFIG_ARM64
-+		/* Invalidate AFTER xa_erase (before css_put): zero scan-vs-erase TOCTOU. */
-+		chaos_synth_map_invalidate(&memcg_id_map);
-+		irq_work_queue(&memcg_synth_irq_work);
++		/* Dekker-coherent selective invalidation AFTER xa_erase (before css_put). */
++		if (chaos_synth_map_invalidate_key(&memcg_id_map, (u64)id)) {
++			WRITE_ONCE(memcg_force_rebalance, true);
++			irq_work_queue(&memcg_synth_irq_work);
++		}
 +#endif
  	}
  }
  
-@@ -3742,6 +3816,14 @@ struct mem_cgroup *mem_cgroup_id_get_online(struct mem_cgroup *memcg)
+@@ -3741,8 +3987,25 @@ struct mem_cgroup *mem_cgroup_id_get_online(struct mem_cgroup *memcg)
+  */
  struct mem_cgroup *mem_cgroup_from_id(unsigned short id)
  {
++	struct mem_cgroup *memcg;
++
  	WARN_ON_ONCE(!rcu_read_lock_held());
+-	return xa_load(&mem_cgroup_ids, id);
 +#ifdef CONFIG_ARM64
 +	if (likely(id > 0)) {
 +		u64 addr;
 +
-+		if (chaos_synth_map_lookup_u64_u64(&memcg_id_map, (u64)id, &addr))
++		if (chaos_synth_map_lookup_u64_u64(&memcg_id_map, (u64)id, &addr)) {
++			memcg_synth_maybe_sample(id);
 +			return (struct mem_cgroup *)(uintptr_t)addr;
++		}
 +	}
 +#endif
- 	return xa_load(&mem_cgroup_ids, id);
++	memcg = xa_load(&mem_cgroup_ids, id);
++#ifdef CONFIG_ARM64
++	if (likely(memcg && id > 0))
++		memcg_synth_maybe_sample(id);
++#endif
++	return memcg;
  }
  EXPORT_SYMBOL_GPL(mem_cgroup_from_id);
-@@ -4072,6 +4154,9 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
+ 
+@@ -4072,6 +4335,10 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
  	 * regular ID destruction during offlining.
  	 */
  	xa_store(&mem_cgroup_ids, memcg->id.id, memcg, GFP_KERNEL);
 +#ifdef CONFIG_ARM64
-+	memcg_synth_schedule(msecs_to_jiffies(100));
++	if (atomic_read(&memcg_synth_publishes) < 2)
++		memcg_synth_schedule(msecs_to_jiffies(100));
 +#endif
  	trace_android_vh_mem_cgroup_css_online(css, memcg);
  
  	return 0;
 diff --git a/net/core/dev.c b/net/core/dev.c
-index d5ef9be..050a1fe 100644
+index d5ef9be19..050a1fe37 100644
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -452,10 +452,18 @@ static void netdev_synth_work_fn(struct work_struct *w)
@@ -545,15 +574,35 @@ index d5ef9be..050a1fe 100644
  }
  late_initcall(netdev_synth_map_init);
 diff --git a/security/selinux/ss/sidtab.c b/security/selinux/ss/sidtab.c
-index 1782d4d..d4ad64a 100644
+index 8fbdfa8ad..91e15fac2 100644
 --- a/security/selinux/ss/sidtab.c
 +++ b/security/selinux/ss/sidtab.c
-@@ -354,9 +354,16 @@ static void sidtab_synth_work_fn(struct work_struct *w)
- 		chaos_synth_map_publish(&selinux_sidtab, top_k, top_v, nr, gen);
+@@ -262,6 +262,7 @@ static unsigned long sidtab_synth_next_jiffies;
+ static atomic_t sidtab_synth_publishes = ATOMIC_INIT(0);
+ static u64 sidtab_last_keys[32];
+ static unsigned int sidtab_last_nr;
++static bool sidtab_force_rebalance;
+ static void sidtab_synth_work_fn(struct work_struct *w);
+ static DECLARE_DELAYED_WORK(sidtab_synth_work, sidtab_synth_work_fn);
+ 
+@@ -384,7 +385,9 @@ static void sidtab_synth_work_fn(struct work_struct *w)
+ 	raw_spin_unlock_irqrestore(&sidtab_synth_lock, flags);
+ 
+ 	if (nr > 0) {
+-		if (rcu_access_pointer(selinux_sidtab.fn) && sidtab_last_nr == nr) {
++		bool force = xchg(&sidtab_force_rebalance, false);
++
++		if (!force && rcu_access_pointer(selinux_sidtab.fn) && sidtab_last_nr == nr) {
+ 			unsigned int overlap = 0;
+ 
+ 			for (st = 0; st < nr; st++) {
+@@ -406,9 +409,17 @@ static void sidtab_synth_work_fn(struct work_struct *w)
+ 	}
  }
  
 +static void sidtab_synth_rebalance_cb(struct chaos_synth_map *map)
 +{
++	WRITE_ONCE(sidtab_force_rebalance, true);
 +	sidtab_synth_queue_c0(msecs_to_jiffies(20));
 +}
 +

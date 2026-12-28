@@ -12,19 +12,20 @@ standalone open-source extraction:
   * CHAOS_SYNTH_MAP_BST_U64_U64 (balanced O(log N) 64-bit/ptr BST, up to 32)
   * CHAOS_SYNTH_MAP_PGO_U32_U32 (PGO hot-first frequency chain, up to 32)
 - Enforces strict ARM64 opcode whitelist verification, exhaustive C-equivalence
-  shadow self-test, Dekker inval_gen coherence against IRQ/RTNL invalidation,
-  and synchronize_rcu() bank retirement; exposes /proc/chaos_synth_maps
-  (telemetry, 0/1 toggle, cntvct_el0 A/B bench).
+  shadow self-test, Dekker inval_gen coherence (including key-selective
+  chaos_synth_map_invalidate_key()), same-KV skip to avoid redundant
+  synchronize_rcu() stalls, and /proc/chaos_synth_maps telemetry & A/B bench.
 - Wires the first two built-in kernel consumers:
   1) net/core/dev.c: init_net ifindex -> struct net_device* fast-path in
      dev_get_by_index_rcu() / __dev_get_by_index() (RTNL-trylock rebuild,
      immediate invalidation in unlist_netdevice() before RCU grace period).
   2) security/selinux/ss/sidtab.c: top-32 hot SID -> struct sidtab_entry*
-     fast-path in sidtab_search_core() bypassing 4-level radix tree walks
-     (atomic snapshot lock + immediate invalidation in sidtab_destroy()).
+     fast-path in sidtab_search_core() with unbiased 1/32 4-way Heavy-Hitter
+     sampling (both JIT hits & misses), exponential aging, and 90% overlap
+     hysteresis.
 
 diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
-index 975a3be..27d1287 100644
+index 975a3beb3..27d1287e9 100644
 --- a/arch/arm64/kernel/Makefile
 +++ b/arch/arm64/kernel/Makefile
 @@ -73,6 +73,7 @@ obj-$(CONFIG_VMCORE_INFO)		+= vmcore_info.o
@@ -35,12 +36,12 @@ index 975a3be..27d1287 100644
  obj-$(CONFIG_SCHED_CLASS_EXT)		+= chaos_synth.o
  obj-y					+= vdso-wrap.o
  obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
-diff --git b/arch/arm64/kernel/chaos_synth_map.c b/arch/arm64/kernel/chaos_synth_map.c
+diff --git a/arch/arm64/kernel/chaos_synth_map.c b/arch/arm64/kernel/chaos_synth_map.c
 new file mode 100644
-index 0000000..f729dba
+index 000000000..210ca737c
 --- /dev/null
 +++ b/arch/arm64/kernel/chaos_synth_map.c
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,870 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * M19 v3.0 Synthesis-ARM64 Generic Declarative Runtime Map Engine.
@@ -562,6 +563,36 @@ index 0000000..f729dba
 +}
 +EXPORT_SYMBOL_GPL(chaos_synth_map_invalidate);
 +
++/*
++ * Dekker-coherent key-selective invalidation: always bumps inval_gen + smp_mb()
++ * to abort any racing publish() that observed the erased object, but keeps the
++ * active RX bank live if it does not contain `key` (returns true iff cleared).
++ */
++bool chaos_synth_map_invalidate_key(struct chaos_synth_map *map, u64 key)
++{
++	bool cleared = false;
++
++	if (!map)
++		return false;
++	atomic64_inc(&map->inval_gen);
++	smp_mb();
++	rcu_read_lock();
++	if (map->kind == CHAOS_SYNTH_MAP_BST_U64_U64) {
++		u64 (*fn)(u64) = (u64 (*)(u64))rcu_dereference(map->fn);
++
++		if (fn && fn(key) != map->miss_val) {
++			RCU_INIT_POINTER(map->fn, NULL);
++			cleared = true;
++		}
++	} else if (rcu_access_pointer(map->fn)) {
++		RCU_INIT_POINTER(map->fn, NULL);
++		cleared = true;
++	}
++	rcu_read_unlock();
++	return cleared;
++}
++EXPORT_SYMBOL_GPL(chaos_synth_map_invalidate_key);
++
 +int chaos_synth_map_publish(struct chaos_synth_map *map,
 +			    const u64 *keys, const u64 *vals,
 +			    unsigned int nr, u64 expected_gen)
@@ -618,6 +649,12 @@ index 0000000..f729dba
 +		}
 +		out_nr = dst;
 +	}
++
++	if (rcu_access_pointer(map->fn) &&
++	    csm_slots[map->slot_idx].last_nr == out_nr &&
++	    (out_nr == 0 || !memcmp(csm_slots[map->slot_idx].last_kv, kv,
++				    out_nr * sizeof(kv[0]))))
++		goto out_unlock;
 +
 +	t0 = ktime_get_mono_fast_ns();
 +
@@ -875,12 +912,12 @@ index 0000000..f729dba
 +	return 0;
 +}
 +subsys_initcall(chaos_synth_map_init);
-diff --git b/include/linux/chaos_synth_map.h b/include/linux/chaos_synth_map.h
+diff --git a/include/linux/chaos_synth_map.h b/include/linux/chaos_synth_map.h
 new file mode 100644
-index 0000000..3c97630
+index 000000000..862051fbf
 --- /dev/null
 +++ b/include/linux/chaos_synth_map.h
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,187 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * M19 v3.0 Synthesis-ARM64 Generic Declarative Runtime Map Framework.
@@ -958,6 +995,7 @@ index 0000000..3c97630
 +			    const u64 *keys, const u64 *vals,
 +			    unsigned int nr, u64 expected_gen);
 +void chaos_synth_map_invalidate(struct chaos_synth_map *map);
++bool chaos_synth_map_invalidate_key(struct chaos_synth_map *map, u64 key);
 +
 +static inline u64 chaos_synth_map_gen(const struct chaos_synth_map *map)
 +{
@@ -1044,6 +1082,10 @@ index 0000000..3c97630
 +	return 0;
 +}
 +static inline void chaos_synth_map_invalidate(struct chaos_synth_map *map) {}
++static inline bool chaos_synth_map_invalidate_key(struct chaos_synth_map *map, u64 key)
++{
++	return false;
++}
 +static inline u64 chaos_synth_map_gen(const struct chaos_synth_map *map) { return 0; }
 +static inline bool chaos_synth_map_lookup_u64_u32(struct chaos_synth_map *map,
 +						  u64 key, u32 *out)
@@ -1064,7 +1106,7 @@ index 0000000..3c97630
 +#endif /* CONFIG_ARM64 */
 +#endif /* _LINUX_CHAOS_SYNTH_MAP_H */
 diff --git a/net/core/dev.c b/net/core/dev.c
-index a0b0d54..d5ef9be 100644
+index a0b0d5420..d5ef9be19 100644
 --- a/net/core/dev.c
 +++ b/net/core/dev.c
 @@ -90,6 +90,7 @@
@@ -1207,7 +1249,7 @@ index a0b0d54..d5ef9be 100644
  	hlist_for_each_entry_rcu(dev, head, index_hlist)
  		if (dev->ifindex == ifindex)
 diff --git a/security/selinux/ss/sidtab.c b/security/selinux/ss/sidtab.c
-index 59f8c09..1782d4d 100644
+index 59f8c0915..8fbdfa8ad 100644
 --- a/security/selinux/ss/sidtab.c
 +++ b/security/selinux/ss/sidtab.c
 @@ -15,6 +15,10 @@
@@ -1221,12 +1263,13 @@ index 59f8c09..1782d4d 100644
  #include <asm/barrier.h>
  #include "flask.h"
  #include "security.h"
-@@ -238,16 +242,151 @@ static struct sidtab_entry *sidtab_lookup_initial(struct sidtab *s, u32 sid)
+@@ -238,16 +242,206 @@ static struct sidtab_entry *sidtab_lookup_initial(struct sidtab *s, u32 sid)
  	return s->isids[sid - 1].set ? &s->isids[sid - 1].entry : NULL;
  }
  
 +#ifdef CONFIG_ARM64
-+#define SIDTAB_SYNTH_SAMPLE_SLOTS	64U
++#define SIDTAB_SYNTH_SETS	32U
++#define SIDTAB_SYNTH_WAYS	4U
 +
 +struct sidtab_synth_hot {
 +	u32 sid;
@@ -1238,9 +1281,12 @@ index 59f8c09..1782d4d 100644
 +
 +static DEFINE_RAW_SPINLOCK(sidtab_synth_lock);
 +static struct sidtab *sidtab_synth_owner;
-+static struct sidtab_synth_hot sidtab_hot_tbl[SIDTAB_SYNTH_SAMPLE_SLOTS];
++static struct sidtab_synth_hot sidtab_hot_tbl[SIDTAB_SYNTH_SETS][SIDTAB_SYNTH_WAYS];
 +static DEFINE_PER_CPU(u32, sidtab_sample_cnt);
 +static unsigned long sidtab_synth_next_jiffies;
++static atomic_t sidtab_synth_publishes = ATOMIC_INIT(0);
++static u64 sidtab_last_keys[32];
++static unsigned int sidtab_last_nr;
 +static void sidtab_synth_work_fn(struct work_struct *w);
 +static DECLARE_DELAYED_WORK(sidtab_synth_work, sidtab_synth_work_fn);
 +
@@ -1263,78 +1309,126 @@ index 59f8c09..1782d4d 100644
 +}
 +static DEFINE_IRQ_WORK(sidtab_synth_irq_work, sidtab_synth_irq_fn);
 +
-+static void sidtab_synth_sample(struct sidtab *s, u32 sid,
-+				struct sidtab_entry *entry)
++static noinline void sidtab_synth_sample_slow(struct sidtab *s, u32 sid,
++					      struct sidtab_entry *entry)
 +{
 +	unsigned long flags;
-+	u32 slot;
++	u32 set;
++	unsigned int w, min_w = 0;
++	u32 min_h = U32_MAX;
 +
-+	if ((this_cpu_inc_return(sidtab_sample_cnt) & 31U) != 0)
-+		return;
 +	if (!raw_spin_trylock_irqsave(&sidtab_synth_lock, flags))
 +		return;
 +	if (!sidtab_synth_owner)
 +		WRITE_ONCE(sidtab_synth_owner, s);
 +	if (sidtab_synth_owner == s) {
-+		slot = (sid * 0x9e3779b1U) >> 26;
-+		if (sidtab_hot_tbl[slot].sid == sid) {
-+			if (sidtab_hot_tbl[slot].hits < U32_MAX)
-+				sidtab_hot_tbl[slot].hits++;
-+		} else {
-+			sidtab_hot_tbl[slot].sid = sid;
-+			sidtab_hot_tbl[slot].hits = 1;
-+			sidtab_hot_tbl[slot].entry_addr = (u64)(uintptr_t)entry;
++		struct sidtab_synth_hot *ways;
++
++		set = ((sid * 0x9e3779b1U) >> 27) & (SIDTAB_SYNTH_SETS - 1U);
++		ways = sidtab_hot_tbl[set];
++		for (w = 0; w < SIDTAB_SYNTH_WAYS; w++) {
++			if (ways[w].sid == sid) {
++				if (ways[w].hits < U32_MAX)
++					ways[w].hits++;
++				goto check_sched;
++			}
++			if (ways[w].hits < min_h) {
++				min_h = ways[w].hits;
++				min_w = w;
++			}
 +		}
++		if (min_h <= 1U) {
++			ways[min_w].sid = sid;
++			ways[min_w].hits = 2U;
++			ways[min_w].entry_addr = (u64)(uintptr_t)entry;
++		} else {
++			ways[min_w].hits = min_h - 1U;
++		}
++
++check_sched:
 +		if (time_after(jiffies, READ_ONCE(sidtab_synth_next_jiffies))) {
-+			WRITE_ONCE(sidtab_synth_next_jiffies, jiffies + 2U * HZ);
++			unsigned long iv = (atomic_read(&sidtab_synth_publishes) < 3) ?
++					   (3U * HZ) : (15U * HZ);
++
++			WRITE_ONCE(sidtab_synth_next_jiffies, jiffies + iv);
 +			irq_work_queue(&sidtab_synth_irq_work);
 +		}
 +	}
 +	raw_spin_unlock_irqrestore(&sidtab_synth_lock, flags);
 +}
 +
++static inline void sidtab_synth_sample(struct sidtab *s, u32 sid,
++				       struct sidtab_entry *entry)
++{
++	if (unlikely((this_cpu_inc_return(sidtab_sample_cnt) & 31U) == 0))
++		sidtab_synth_sample_slow(s, sid, entry);
++}
++
 +static void sidtab_synth_work_fn(struct work_struct *w)
 +{
 +	u64 top_k[32], top_v[32];
 +	u32 top_h[32];
-+	unsigned int nr = 0, i, j;
++	unsigned int nr = 0, st, wy, j;
 +	unsigned long flags;
 +	u64 gen;
 +
 +	raw_spin_lock_irqsave(&sidtab_synth_lock, flags);
 +	gen = chaos_synth_map_gen(&selinux_sidtab);
 +	if (sidtab_synth_owner) {
-+		for (i = 0; i < SIDTAB_SYNTH_SAMPLE_SLOTS; i++) {
-+			u32 sid = sidtab_hot_tbl[i].sid;
-+			u32 h = sidtab_hot_tbl[i].hits;
-+			u64 addr = sidtab_hot_tbl[i].entry_addr;
++		for (st = 0; st < SIDTAB_SYNTH_SETS; st++) {
++			for (wy = 0; wy < SIDTAB_SYNTH_WAYS; wy++) {
++				u32 sid = sidtab_hot_tbl[st][wy].sid;
++				u32 h = sidtab_hot_tbl[st][wy].hits;
++				u64 addr = sidtab_hot_tbl[st][wy].entry_addr;
 +
-+			if (!sid || !addr || h < 2U)
-+				continue;
-+			if (nr < ARRAY_SIZE(top_k)) {
-+				top_k[nr] = sid;
-+				top_v[nr] = addr;
-+				top_h[nr] = h;
-+				nr++;
-+			} else {
-+				unsigned int min_j = 0;
++				if (h > 0U)
++					sidtab_hot_tbl[st][wy].hits = h >> 1;
++				if (!sid || !addr || h < 2U)
++					continue;
++				if (nr < ARRAY_SIZE(top_k)) {
++					top_k[nr] = sid;
++					top_v[nr] = addr;
++					top_h[nr] = h;
++					nr++;
++				} else {
++					unsigned int min_j = 0;
 +
-+				for (j = 1; j < ARRAY_SIZE(top_k); j++) {
-+					if (top_h[j] < top_h[min_j])
-+						min_j = j;
-+				}
-+				if (h > top_h[min_j]) {
-+					top_k[min_j] = sid;
-+					top_v[min_j] = addr;
-+					top_h[min_j] = h;
++					for (j = 1; j < ARRAY_SIZE(top_k); j++) {
++						if (top_h[j] < top_h[min_j])
++							min_j = j;
++					}
++					if (h > top_h[min_j]) {
++						top_k[min_j] = sid;
++						top_v[min_j] = addr;
++						top_h[min_j] = h;
++					}
 +				}
 +			}
 +		}
 +	}
 +	raw_spin_unlock_irqrestore(&sidtab_synth_lock, flags);
 +
-+	if (nr > 0)
-+		chaos_synth_map_publish(&selinux_sidtab, top_k, top_v, nr, gen);
++	if (nr > 0) {
++		if (rcu_access_pointer(selinux_sidtab.fn) && sidtab_last_nr == nr) {
++			unsigned int overlap = 0;
++
++			for (st = 0; st < nr; st++) {
++				for (j = 0; j < sidtab_last_nr; j++) {
++					if (top_k[st] == sidtab_last_keys[j]) {
++						overlap++;
++						break;
++					}
++				}
++			}
++			if (overlap * 10U >= nr * 9U)
++				return;
++		}
++		if (!chaos_synth_map_publish(&selinux_sidtab, top_k, top_v, nr, gen)) {
++			memcpy(sidtab_last_keys, top_k, nr * sizeof(u64));
++			sidtab_last_nr = nr;
++			atomic_inc(&sidtab_synth_publishes);
++		}
++	}
 +}
 +
 +static int __init sidtab_synth_map_init(void)
@@ -1359,8 +1453,11 @@ index 59f8c09..1782d4d 100644
 +
 +				if (chaos_synth_map_lookup_u64_u64(&selinux_sidtab,
 +								   (u64)sid,
-+								   &entry_addr))
-+					return (struct sidtab_entry *)(uintptr_t)entry_addr;
++								   &entry_addr)) {
++					entry = (struct sidtab_entry *)(uintptr_t)entry_addr;
++					sidtab_synth_sample(s, sid, entry);
++					return entry;
++				}
 +			}
 +#endif
  			entry = sidtab_lookup(s, sid_to_index(sid));
@@ -1375,7 +1472,7 @@ index 59f8c09..1782d4d 100644
  		if (entry && (!entry->context.len || force))
  			return entry;
  	}
-@@ -541,6 +680,17 @@ static void sidtab_destroy_tree(union sidtab_entry_inner entry, u32 level)
+@@ -541,6 +735,20 @@ static void sidtab_destroy_tree(union sidtab_entry_inner entry, u32 level)
  void sidtab_destroy(struct sidtab *s)
  {
  	u32 i, level;
@@ -1386,6 +1483,9 @@ index 59f8c09..1782d4d 100644
 +	if (sidtab_synth_owner == s) {
 +		chaos_synth_map_invalidate(&selinux_sidtab);
 +		memset(sidtab_hot_tbl, 0, sizeof(sidtab_hot_tbl));
++		sidtab_last_nr = 0;
++		atomic_set(&sidtab_synth_publishes, 0);
++		WRITE_ONCE(sidtab_synth_next_jiffies, jiffies);
 +		WRITE_ONCE(sidtab_synth_owner, NULL);
 +	}
 +	raw_spin_unlock_irqrestore(&sidtab_synth_lock, flags);

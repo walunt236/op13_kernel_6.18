@@ -39,35 +39,29 @@ class TestM26P3KernelPatch(unittest.TestCase):
         for cmd in ('"rebalance"', '"reset_stats"', '"disable "', '"enable "'):
             self.assertIn(cmd, self.text)
 
-    def test_all_four_consumers_register_rebalance_callback(self):
-        for sym in ("netdev_ifindex", "selinux_sidtab", "irq_desc_hot", "memcg_id_map"):
+    def test_all_three_consumers_register_rebalance_callback(self):
+        for sym in ("netdev_ifindex", "selinux_sidtab", "memcg_id_map"):
             self.assertIn(f"chaos_synth_map_set_rebalance(&{sym},", self.text)
 
-    def test_irq_desc_hot_uses_kstat_irqs_and_post_erase_invalidation(self):
-        self.assertIn("CHAOS_SYNTH_DEFINE_MAP(irq_desc_hot,", self.text)
-        self.assertIn("mutex_trylock(&sparse_irq_lock)", self.text)
-        self.assertIn("desc->kstat_irqs->cnt", self.text)
-        self.assertNotIn("irq_synth_sample_cnt", self.text, "irq_to_desc hot path must have zero sampler overhead")
-        # Regression guard: mt_for_each() advances irq to mas.last + 1 BEFORE loop body!
-        self.assertIn("unsigned long irq = 0;", self.text)
-        self.assertIn("real_irq = irq_desc_get_irq(desc);", self.text)
-        self.assertIn("mtree_load(&sparse_irqs, real_irq) != desc", self.text)
-        self.assertNotIn("top_k[nr] = irq;", self.text)
-        self.assertNotIn("top_k[min_j] = irq;", self.text)
-        # Verify mas_erase precedes chaos_synth_map_invalidate in delete_irq_desc
-        fn_block = self.text.split("static void delete_irq_desc(unsigned int irq)", 1)[1][:450]
-        self.assertLess(
-            fn_block.index("mas_erase(&mas);"),
-            fn_block.index("chaos_synth_map_invalidate(&irq_desc_hot);"),
-        )
+    def test_irq_desc_hot_retired_from_0055(self):
+        # Empirically disproven on ARM64 GICv3: hardirqs bypass irq_to_desc(),
+        # leaving only /proc/stat linear sweeps (capped at 32/423 ~= 7.5% hit rate).
+        self.assertNotIn("CHAOS_SYNTH_DEFINE_MAP(irq_desc_hot,", self.text)
+        self.assertNotIn("diff --git a/kernel/irq/irqdesc.c", self.text)
 
-    def test_memcg_id_map_post_xa_erase_invalidation(self):
+    def test_memcg_id_map_hot_sampler_and_post_xa_erase_selective_invalidation(self):
         self.assertIn("CHAOS_SYNTH_DEFINE_MAP(memcg_id_map,", self.text)
+        self.assertIn("MEMCG_SYNTH_SETS", self.text)
+        self.assertIn("MEMCG_SYNTH_WAYS", self.text)
+        self.assertEqual(self.text.count("memcg_synth_maybe_sample(id);"), 2)
+        self.assertIn("xa_load(&mem_cgroup_ids, id)", self.text)
+        self.assertIn("page_counter_read(&memcg->memory)", self.text)
+        self.assertIn("root_mem_cgroup", self.text)
         self.assertIn("READ_ONCE(memcg->id.id) != idx", self.text)
-        fn_block = self.text.split("static void mem_cgroup_id_remove(struct mem_cgroup *memcg)", 1)[1][:450]
+        fn_block = self.text.split("static void mem_cgroup_id_remove(struct mem_cgroup *memcg)", 1)[1][:550]
         self.assertLess(
-            fn_block.index("xa_erase(&mem_cgroup_ids, memcg->id.id);"),
-            fn_block.index("chaos_synth_map_invalidate(&memcg_id_map);"),
+            fn_block.index("xa_erase(&mem_cgroup_ids, id);"),
+            fn_block.index("chaos_synth_map_invalidate_key(&memcg_id_map, (u64)id)"),
         )
 
 

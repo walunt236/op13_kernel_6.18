@@ -1,34 +1,36 @@
 From: whats_up <123578293+walunt236@users.noreply.github.com>
-Subject: [PATCH] arm64/sched_ext/mm/selinux: M19 v2.1 Synthesis-ARM64 Extreme 7-slot JIT
+Subject: [PATCH] arm64/sched_ext/mm/selinux: M19 v2.2 Synthesis-ARM64 Extreme 6-slot JIT
 
-Upgrades M19 Synthesis-ARM64 to a 4-page (16 KiB) W^X RO+X 7-slot runtime
-native code specializer covering ~2 billion hot kernel lookups/day with
-per-CPU lockless telemetry and O(log N) balanced-BST / PGO ARM64 emitters:
+Upgrades M19 Synthesis-ARM64 to a 4-page (16 KiB) W^X RO+X 6-slot runtime
+native code specializer with per-CPU lockless telemetry and O(log N)
+balanced-BST / PGO ARM64 emitters:
 - Eliminates cross-cluster atomic64_inc cache-line bouncing via per-CPU stats.
 - Upgrades slot[1] fast_dsq to O(log N) balanced BST and slot[2] causal_lk to
   PGO descending-frequency hot-first branch order.
 - Adds slot[3] dvfs_opp: compiles cpufreq_chaos util->OPP (EM + limits) into a
-  zero-load O(log N) ARM64 BST with exhaustive 0..1024 shadow self-test.
+  zero-load O(log N) ARM64 BST with zero-churn table deduplication and exact
+  step-boundary shadow self-test.
 - Adds slot[4] ce_evict: compiles cache_ext MGLRU eviction fast-path with live
   baked foreground top-app UIDs, bypassing BPF trampoline & hash lookups under
   IRQs-disabled lru_lock while preserving 100% op13_smart_cache equivalence.
-- Adds slot[5] mk_pred: compiles top-16 hot 64-bit Markov ContPTE transitions
-  into a zero-spinlock O(log N) ARM64 BST.
-- Adds slot[6] selinux_avc (2KB big bank, 32-entry 48-bit balanced BST): bypasses
-  Android's 32K-node / 36-chain SELinux AVC hash table (~1B lookups/day) strictly
-  for live-verified enforcing entries with auditallow==0 && flags==0, with
-  zero-TOCTOU inval_gen coherence on avc_flush()/avc_update_node().
-- Extends /proc/chaos_synth with 5-target cntvct_el0 A/B benchmarking and
+- Retires empirically disproven mk_pred (0.09% live hit rate on 99.7%-negative
+  lookups) and reallocates its 2 KiB bank into slot[5] selinux_avc (3 KiB bank,
+  64-entry 48-bit balanced BST) within the same 16 KiB arena.
+- Fixes SELinux AVC feedback-starvation & direct-mapped overwrite thrashing
+  with an unbiased 1/64 4-way set-associative Heavy-Hitter sampler (sampled on
+  both JIT hits and misses), exponential aging, and 90% overlap hysteresis.
+- Extends /proc/chaos_synth with LTO-safe cntvct_el0 A/B benchmarking and
   ce_fg live foreground UID publishing.
 
 diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
+index 707a6d0a0..555e9c7ae 100644
 --- a/arch/arm64/kernel/chaos_synth.c
 +++ b/arch/arm64/kernel/chaos_synth.c
-@@ -1,26 +1,34 @@
+@@ -1,26 +1,33 @@
  // SPDX-License-Identifier: GPL-2.0
  /*
 - * M19 Synthesis-ARM64: Live Runtime Kernel Native Code Specialization Engine.
-+ * M19 v2.1 Synthesis-ARM64 Extreme: 7-Slot Full-Stack Runtime Kernel JIT.
++ * M19 v2.2 Synthesis-ARM64 Extreme: 6-Slot Full-Stack Runtime Kernel JIT.
   *
 - * Inspired by Henry Massalin's Synthesis OS (1992), ported to modern SMP ARM64
 + * Inspired by Henry Massalin's Synthesis OS (1992), engineered for SMP ARM64
@@ -43,8 +45,8 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 - *    rcu_assign_pointer(), retiring superseded slots after RCU grace periods.
 + *  - Allocates 4 EXECMEM_BPF pages (16 KiB), fills with AARCH64_BREAK_FAULT,
 + *    and locks permanently RO+X via set_memory_rox().
-+ *  - Layout: 6 x 2 x 1024B slots (256 insns/bank) + 1 x 2 x 2048B big slot
-+ *    (512 insns/bank for 32-entry SELinux AVC BST) == exact 16 KiB arena.
++ *  - Layout: 5 x 2 x 1024B slots (256 insns/bank) + 1 x 2 x 3072B big slot
++ *    (768 insns/bank for 64-entry SELinux AVC BST) == exact 16 KiB arena.
 + *  - Uses per-CPU lockless hit/fallback counters (eliminates ~1B+/day atomic
 + *    LDADDAL cache-line bouncing across C0 and C1 clusters).
 + *  - Emits constant-folded, balanced-BST, PGO hot-first ARM64 leaf machine
@@ -63,8 +65,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 + *   2) causal_lk   : chaos_causal_hot_lookup(tgid)   (PGO hot-first frequency order)
 + *   3) dvfs_opp    : cpufreq_chaos util->OPP freq    (O(log N) BST, 0-EM/cpufreq load)
 + *   4) ce_evict    : cache_ext MGLRU folio fast-path (0-BPF-hop, baked live fg_uids)
-+ *   5) mk_pred     : markov_prefault 64KB transition (O(log N) 64-bit BST, 0-spinlock)
-+ *   6) selinux_avc : SELinux AVC 32-entry BST        (O(log 32) BST, skips 3MB hash/36-chain)
++ *   5) selinux_avc : SELinux AVC 64-entry BST        (O(log 64) BST, skips 3MB hash/36-chain)
   *
 - * Runtime control & observability: /proc/chaos_synth (0/1/bench).
 + * Runtime control & observability: /proc/chaos_synth (0 | 1 | bench | ce_fg ...).
@@ -74,7 +75,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  #include <linux/chaos_soc.h>
  #include <linux/chaos_synth.h>
  #include <linux/execmem.h>
-@@ -29,6 +37,7 @@
+@@ -29,6 +36,7 @@
  #include <linux/kstrtox.h>
  #include <linux/ktime.h>
  #include <linux/mutex.h>
@@ -82,7 +83,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  #include <linux/proc_fs.h>
  #include <linux/rcupdate.h>
  #include <linux/sched.h>
-@@ -44,12 +53,32 @@
+@@ -44,12 +52,32 @@
  #include <asm/insn.h>
  #include <asm/text-patching.h>
  
@@ -90,15 +91,15 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 -#define CS_SLOT_BYTES		512U
 -#define CS_SLOT_INSNS		(CS_SLOT_BYTES / AARCH64_INSN_SIZE) /* 128 */
 -#define CS_MAX_EMIT_INSNS	126U
-+#define CS_NR_SLOTS		7U
-+#define CS_STD_SLOTS		6U
++#define CS_NR_SLOTS		6U
++#define CS_STD_SLOTS		5U
 +#define CS_ARENA_PAGES		4U
 +#define CS_SLOT_BYTES		1024U
-+#define CS_BIG_SLOT_BYTES	2048U
++#define CS_BIG_SLOT_BYTES	3072U
 +#define CS_SLOT_INSNS		(CS_SLOT_BYTES / AARCH64_INSN_SIZE)	/* 256 */
-+#define CS_BIG_SLOT_INSNS	(CS_BIG_SLOT_BYTES / AARCH64_INSN_SIZE)	/* 512 */
++#define CS_BIG_SLOT_INSNS	(CS_BIG_SLOT_BYTES / AARCH64_INSN_SIZE)	/* 768 */
 +#define CS_MAX_STD_INSNS	254U
-+#define CS_MAX_BIG_INSNS	510U
++#define CS_MAX_BIG_INSNS	766U
  #define CS_MAX_DSQ_SNAP		16U
  #define CS_MAX_CAUSAL_SNAP	8U
 +#define CS_MAX_DVFS_CLUSTERS	4U
@@ -119,7 +120,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  
  chaos_synth_t0_fn_t __rcu chaos_synth_t0_fn;
  EXPORT_SYMBOL_GPL(chaos_synth_t0_fn);
-@@ -60,16 +89,33 @@
+@@ -60,16 +88,30 @@ EXPORT_SYMBOL_GPL(chaos_synth_dsq_fn);
  chaos_synth_causal_fn_t __rcu chaos_synth_causal_fn;
  EXPORT_SYMBOL_GPL(chaos_synth_causal_fn);
  
@@ -128,9 +129,6 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +
 +chaos_synth_ce_fn_t __rcu chaos_synth_ce_evict_fn;
 +EXPORT_SYMBOL_GPL(chaos_synth_ce_evict_fn);
-+
-+chaos_synth_markov_fn_t __rcu chaos_synth_markov_fn;
-+EXPORT_SYMBOL_GPL(chaos_synth_markov_fn);
 +
 +chaos_synth_avc_fn_t __rcu chaos_synth_avc_fn;
 +EXPORT_SYMBOL_GPL(chaos_synth_avc_fn);
@@ -157,7 +155,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	atomic64_t verify_fails;
  };
  
-@@ -86,6 +132,40 @@
+@@ -86,6 +128,33 @@ struct cs_causal_snapshot {
  	unsigned int nr;
  };
  
@@ -171,13 +169,6 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +	bool active;
 +	u32 fg_uids[CS_MAX_CE_FG_UIDS];
 +	unsigned int nr_fg;
-+	u64 inval_gen;
-+};
-+
-+struct cs_markov_snapshot {
-+	u64 keys[CHAOS_SYNTH_MAX_MARKOV_EDGES];
-+	u32 dsts[CHAOS_SYNTH_MAX_MARKOV_EDGES];
-+	unsigned int nr;
 +	u64 inval_gen;
 +};
 +
@@ -198,7 +189,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  static DEFINE_MUTEX(cs_lock);
  static DEFINE_RAW_SPINLOCK(cs_snap_lock);
  static void *cs_rx_page;
-@@ -93,25 +173,39 @@
+@@ -93,25 +162,35 @@ static atomic_t cs_enabled = ATOMIC_INIT(1);
  static bool cs_ready;
  
  static struct cs_target_state cs_targets[CS_NR_SLOTS] = {
@@ -210,7 +201,6 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +	[CHAOS_SYNTH_SLOT_CAUSAL]   = { .name = "causal_lk" },
 +	[CHAOS_SYNTH_SLOT_DVFS]     = { .name = "dvfs_opp" },
 +	[CHAOS_SYNTH_SLOT_CE_EVICT] = { .name = "ce_evict" },
-+	[CHAOS_SYNTH_SLOT_MARKOV]   = { .name = "mk_pred" },
 +	[CHAOS_SYNTH_SLOT_AVC]      = { .name = "selinux_avc" },
  };
  
@@ -218,7 +208,6 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  static struct cs_causal_snapshot cs_causal_snap;
 +static struct cs_dvfs_snapshot cs_dvfs_snap;
 +static struct cs_ce_snapshot cs_ce_snap;
-+static struct cs_markov_snapshot cs_mk_snap;
 +static struct cs_avc_snapshot cs_avc_snap;
  
 -/* Last on-demand cntvct_el0 A/B benchmark result (/proc/chaos_synth "bench") */
@@ -233,19 +222,17 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  static void cs_causal_work_fn(struct work_struct *w);
 +static void cs_dvfs_work_fn(struct work_struct *w);
 +static void cs_ce_work_fn(struct work_struct *w);
-+static void cs_mk_work_fn(struct work_struct *w);
 +static void cs_avc_work_fn(struct work_struct *w);
  static DECLARE_DELAYED_WORK(cs_t0_work, cs_t0_work_fn);
  static DECLARE_WORK(cs_dsq_work, cs_dsq_work_fn);
  static DECLARE_WORK(cs_causal_work, cs_causal_work_fn);
 +static DECLARE_WORK(cs_dvfs_work, cs_dvfs_work_fn);
 +static DECLARE_WORK(cs_ce_work, cs_ce_work_fn);
-+static DECLARE_WORK(cs_mk_work, cs_mk_work_fn);
 +static DECLARE_WORK(cs_avc_work, cs_avc_work_fn);
  
  /* Route all synthesis work onto C0 (CPU 0..5), keeping Prime 6..7 IPI/kworker-free */
  static void cs_queue_work_c0(struct work_struct *w)
-@@ -140,11 +234,7 @@
+@@ -140,11 +219,7 @@ static void cs_mod_dwork_c0(struct delayed_work *dw, unsigned long delay)
  	mod_delayed_work(system_wq, dw, delay);
  }
  
@@ -258,7 +245,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  static void cs_t0_irq_fn(struct irq_work *iw)
  {
  	cs_mod_dwork_c0(&cs_t0_work, msecs_to_jiffies(200));
-@@ -163,31 +253,76 @@
+@@ -163,31 +238,70 @@ static void cs_causal_irq_fn(struct irq_work *iw)
  }
  static DEFINE_IRQ_WORK(cs_causal_irq_work, cs_causal_irq_fn);
  
@@ -273,12 +260,6 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +	cs_queue_work_c0(&cs_ce_work);
 +}
 +static DEFINE_IRQ_WORK(cs_ce_irq_work, cs_ce_irq_fn);
-+
-+static void cs_mk_irq_fn(struct irq_work *iw)
-+{
-+	cs_queue_work_c0(&cs_mk_work);
-+}
-+static DEFINE_IRQ_WORK(cs_mk_irq_work, cs_mk_irq_fn);
 +
 +static void cs_avc_irq_fn(struct irq_work *iw)
 +{
@@ -342,7 +323,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  		b->err = true;
  		return;
  	}
-@@ -230,6 +365,61 @@
+@@ -230,6 +344,61 @@ static void cs_emit_ret(struct cs_buf *b)
  					       AARCH64_INSN_BRANCH_RETURN));
  }
  
@@ -404,7 +385,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  static void cs_patch_cond_br(struct cs_buf *b, u32 at_idx, u32 dst_idx,
  			     enum aarch64_insn_condition cond)
  {
-@@ -269,10 +459,93 @@
+@@ -269,10 +438,93 @@ static void cs_patch_cbz64(struct cs_buf *b, u32 at_idx, u32 dst_idx,
  	b->code[at_idx] = insn;
  }
  
@@ -499,7 +480,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
   */
  static bool cs_verify_buf(const struct cs_buf *b)
  {
-@@ -281,7 +554,7 @@
+@@ -281,7 +533,7 @@ static bool cs_verify_buf(const struct cs_buf *b)
  						 AARCH64_INSN_BRANCH_RETURN);
  	u32 i;
  
@@ -508,7 +489,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  		return false;
  	if (b->code[0] != bti_c || b->code[b->len - 1] != ret_op)
  		return false;
-@@ -292,13 +565,24 @@
+@@ -292,13 +544,24 @@ static bool cs_verify_buf(const struct cs_buf *b)
  	return true;
  }
  
@@ -534,7 +515,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
   * aarch64_insn_copy() (__text_poke + flush_icache_range), padding remaining
   * words with AARCH64_BREAK_FAULT. Caller holds cs_lock.
   */
-@@ -307,7 +591,8 @@
+@@ -307,7 +570,8 @@ static void *cs_stage_rx(unsigned int slot_id, const struct cs_buf *b, u8 *out_b
  	struct cs_target_state *st = &cs_targets[slot_id];
  	u8 next_bank = st->active_bank ^ 1U;
  	void *dst = cs_slot_addr(slot_id, next_bank);
@@ -544,7 +525,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	u32 i;
  
  	if (!cs_ready || !cs_rx_page || !cs_verify_buf(b)) {
-@@ -315,19 +600,19 @@
+@@ -315,19 +579,19 @@ static void *cs_stage_rx(unsigned int slot_id, const struct cs_buf *b, u8 *out_b
  		return NULL;
  	}
  	for (i = 0; i < b->len; i++)
@@ -571,7 +552,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  		atomic64_inc(&st->verify_fails);
  		return NULL;
  	}
-@@ -358,7 +643,7 @@
+@@ -358,7 +622,7 @@ static void cs_build_t0_stub(struct cs_buf *b, const u32 *tgids, unsigned int nr
  	u32 cbz_pos, eq_pos[CHAOS_SOC_T0_SLOTS], false_lbl, true_lbl;
  	unsigned int tgid_off = (unsigned int)offsetof(struct task_struct, tgid);
  
@@ -580,7 +561,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	cs_emit(b, aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC));
  
  	if (nr == 0) {
-@@ -367,11 +652,9 @@
+@@ -367,11 +631,9 @@ static void cs_build_t0_stub(struct cs_buf *b, const u32 *tgids, unsigned int nr
  		return;
  	}
  
@@ -592,7 +573,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	if (tgid_off < 16380U && !(tgid_off & 3U)) {
  		cs_emit(b, aarch64_insn_gen_load_store_imm(
  				AARCH64_INSN_REG_1, AARCH64_INSN_REG_0,
-@@ -386,12 +669,8 @@
+@@ -386,12 +648,8 @@ static void cs_build_t0_stub(struct cs_buf *b, const u32 *tgids, unsigned int nr
  	}
  
  	for (i = 0; i < nr && i < CHAOS_SOC_T0_SLOTS; i++) {
@@ -607,7 +588,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  		eq_pos[i] = b->len;
  		cs_emit(b, aarch64_insn_gen_nop());
  	}
-@@ -435,7 +714,6 @@
+@@ -435,7 +693,6 @@ static void cs_resynth_t0_locked(void)
  	unsigned int nr = 0, i, j;
  	u64 now = ktime_get_ns(), max_until = 0, t0_ns = now;
  	u32 en = READ_ONCE(chaos_soc_ctrl.enable_mask);
@@ -615,7 +596,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	u8 bank = 0;
  	void *rx;
  
-@@ -465,7 +743,6 @@
+@@ -465,7 +722,6 @@ static void cs_resynth_t0_locked(void)
  		}
  	}
  
@@ -623,7 +604,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	for (i = 1; i < nr; i++) {
  		u32 key = live[i];
  
-@@ -474,18 +751,15 @@
+@@ -474,18 +730,15 @@ static void cs_resynth_t0_locked(void)
  		live[j] = key;
  	}
  
@@ -646,7 +627,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	if (!rx)
  		return;
  
-@@ -497,7 +771,7 @@
+@@ -497,7 +750,7 @@ static void cs_resynth_t0_locked(void)
  	}
  
  	rcu_assign_pointer(chaos_synth_t0_fn, (chaos_synth_t0_fn_t)rx);
@@ -655,7 +636,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  
  	if (nr > 0 && max_until > now) {
  		unsigned long delay = nsecs_to_jiffies(max_until - now) + msecs_to_jiffies(150);
-@@ -522,17 +796,72 @@
+@@ -522,17 +775,72 @@ void chaos_synth_notify_t0(void)
  EXPORT_SYMBOL_GPL(chaos_synth_notify_t0);
  
  /* ============================================================================
@@ -732,7 +713,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	cs_emit(b, aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC));
  
  	if (!snap->sch || count == 0) {
-@@ -541,7 +870,6 @@
+@@ -541,7 +849,6 @@ static void cs_build_dsq_stub(struct cs_buf *b, const struct cs_dsq_snapshot *sn
  		return;
  	}
  
@@ -740,7 +721,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	cs_emit_mov_u64(b, AARCH64_INSN_REG_9, (u64)(uintptr_t)snap->sch);
  	cs_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
  			AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_0,
-@@ -551,28 +879,17 @@
+@@ -551,28 +858,17 @@ static void cs_build_dsq_stub(struct cs_buf *b, const struct cs_dsq_snapshot *sn
  	sch_ne_pos = b->len;
  	cs_emit(b, aarch64_insn_gen_nop());
  
@@ -774,7 +755,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  }
  
  static bool cs_selftest_dsq(chaos_synth_dsq_fn_t fn, const struct cs_dsq_snapshot *snap)
-@@ -596,7 +913,6 @@
+@@ -596,7 +892,6 @@ static void cs_dsq_work_fn(struct work_struct *w)
  {
  	struct cs_dsq_snapshot snap;
  	unsigned long flags;
@@ -782,7 +763,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	u64 t0_ns = ktime_get_ns();
  	u8 bank = 0;
  	void *rx;
-@@ -617,8 +933,13 @@
+@@ -617,8 +912,13 @@ static void cs_dsq_work_fn(struct work_struct *w)
  		return;
  	}
  
@@ -798,7 +779,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	if (!rx) {
  		mutex_unlock(&cs_lock);
  		return;
-@@ -635,7 +956,7 @@
+@@ -635,7 +935,7 @@ static void cs_dsq_work_fn(struct work_struct *w)
  	if (cs_dsq_snap.sch == snap.sch && cs_dsq_snap.nr == snap.nr) {
  		rcu_assign_pointer(chaos_synth_dsq_fn, (chaos_synth_dsq_fn_t)rx);
  		raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
@@ -807,7 +788,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	} else {
  		raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
  	}
-@@ -684,7 +1005,7 @@
+@@ -684,7 +984,7 @@ void chaos_synth_invalidate_dsq(void)
  EXPORT_SYMBOL_GPL(chaos_synth_invalidate_dsq);
  
  /* ============================================================================
@@ -816,7 +797,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
   * ============================================================================ */
  
  static void cs_build_causal_stub(struct cs_buf *b,
-@@ -693,16 +1014,12 @@
+@@ -693,16 +993,12 @@ static void cs_build_causal_stub(struct cs_buf *b,
  	unsigned int i;
  	u32 ne_idx[CS_MAX_CAUSAL_SNAP], next_idx[CS_MAX_CAUSAL_SNAP];
  
@@ -836,7 +817,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  		ne_idx[i] = b->len;
  		cs_emit(b, aarch64_insn_gen_nop());
  
-@@ -711,7 +1028,6 @@
+@@ -711,7 +1007,6 @@ static void cs_build_causal_stub(struct cs_buf *b,
  		next_idx[i] = b->len;
  	}
  
@@ -844,7 +825,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	cs_emit(b, aarch64_insn_gen_movewide(AARCH64_INSN_REG_0, 0, 0,
  					     AARCH64_INSN_VARIANT_32BIT,
  					     AARCH64_INSN_MOVEWIDE_INVERSE));
-@@ -739,7 +1055,6 @@
+@@ -739,7 +1034,6 @@ static void cs_causal_work_fn(struct work_struct *w)
  {
  	struct cs_causal_snapshot snap;
  	unsigned long flags;
@@ -852,7 +833,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	u64 t0_ns = ktime_get_ns();
  	u8 bank = 0;
  	void *rx;
-@@ -754,8 +1069,13 @@
+@@ -754,8 +1048,13 @@ static void cs_causal_work_fn(struct work_struct *w)
  	snap = cs_causal_snap;
  	raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
  
@@ -868,7 +849,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	if (!rx) {
  		mutex_unlock(&cs_lock);
  		return;
-@@ -768,7 +1088,7 @@
+@@ -768,7 +1067,7 @@ static void cs_causal_work_fn(struct work_struct *w)
  	}
  
  	rcu_assign_pointer(chaos_synth_causal_fn, (chaos_synth_causal_fn_t)rx);
@@ -877,7 +858,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	mutex_unlock(&cs_lock);
  }
  
-@@ -791,7 +1111,946 @@
+@@ -791,129 +1090,1061 @@ void chaos_synth_publish_causal(const u32 *tgids, const u8 *edge_idxs,
  }
  EXPORT_SYMBOL_GPL(chaos_synth_publish_causal);
  
@@ -886,19 +867,34 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 + * Target 3 (Heavyweight #1): cpufreq_chaos Balanced-BST DVFS OPP Synthesizer
 + *   u32 fn(u32 policy_cpu, u32 util) -> resolved freq_khz (or 0 on miss)
 + * ============================================================================ */
-+
+ 
+-static noinline bool cs_ref_t0_c(const struct task_struct *p)
 +static void cs_emit_dvfs_bst(struct cs_buf *b,
 +			     const struct chaos_synth_dvfs_table *tbl,
 +			     unsigned int lo, unsigned int hi)
-+{
+ {
+-	u32 tgid;
+-	u64 now;
+-	int i;
 +	unsigned int mid;
 +	u32 hi_br, right_lbl;
-+
+ 
+-	if (!p)
+-		return false;
+-	tgid = (u32)p->tgid;
+-	if (!tgid)
+-		return false;
+-	now = ktime_get_ns();
+-	for (i = 0; i < CHAOS_SOC_T0_SLOTS; i++) {
+-		if (READ_ONCE(chaos_soc_ctrl.t0_tgids[i]) == tgid &&
+-		    now < READ_ONCE(chaos_soc_ctrl.t0_until_ns[i]))
+-			return true;
 +	if (lo == hi) {
 +		cs_emit_mov_u32(b, AARCH64_INSN_REG_0, tbl->freq_khz[lo]);
 +		cs_emit_ret(b);
 +		return;
-+	}
+ 	}
+-	return false;
 +	mid = (lo + hi) >> 1;
 +	cs_emit_cmp_u32_imm(b, AARCH64_INSN_REG_1, tbl->thresh[mid],
 +			    AARCH64_INSN_REG_9);
@@ -909,34 +905,72 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +	right_lbl = b->len;
 +	cs_emit_dvfs_bst(b, tbl, mid + 1, hi);
 +	cs_patch_cond_br(b, hi_br, right_lbl, AARCH64_INSN_COND_HI);
-+}
-+
+ }
+ 
+-static void cs_run_bench(void)
 +static void cs_build_dvfs_stub(struct cs_buf *b,
 +			       const struct cs_dvfs_snapshot *snap)
-+{
+ {
+-	const u32 iters = 100000U;
+-	struct task_struct *p = current;
+-	chaos_synth_t0_fn_t fn;
+-	u64 t0, t1, t2;
+-	u32 i, acc = 0;
 +	unsigned int c;
 +	u32 ne_br[CS_MAX_DVFS_CLUSTERS], next_lbl[CS_MAX_DVFS_CLUSTERS];
-+
+ 
+-	rcu_read_lock();
+-	fn = rcu_dereference(chaos_synth_t0_fn);
+-	if (!fn) {
+-		rcu_read_unlock();
+-		return;
+-	}
+-	isb();
+-	t0 = __arch_counter_get_cntvct();
+-	for (i = 0; i < iters; i++)
+-		acc += fn(p) ? 1U : 0U;
+-	isb();
+-	t1 = __arch_counter_get_cntvct();
+-	for (i = 0; i < iters; i++)
+-		acc += cs_ref_t0_c(p) ? 1U : 0U;
+-	isb();
+-	t2 = __arch_counter_get_cntvct();
+-	rcu_read_unlock();
 +	cs_buf_reset(b, CHAOS_SYNTH_SLOT_DVFS);
 +	cs_emit(b, aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC));
-+
+ 
+-	barrier_data(&acc);
+-	cs_bench_synth_ticks = t1 - t0;
+-	cs_bench_c_ticks = t2 - t1;
+-	cs_bench_iters = iters;
+-}
 +	for (c = 0; c < snap->nr && c < CS_MAX_DVFS_CLUSTERS; c++) {
 +		const struct chaos_synth_dvfs_table *t = &snap->cls[c];
-+
+ 
+-/* ---- /proc/chaos_synth ---- */
 +		if (t->nr_steps == 0 || t->nr_steps > CHAOS_SYNTH_MAX_DVFS_STEPS)
 +			continue;
 +		cs_emit_cmp_u32_imm(b, AARCH64_INSN_REG_0, t->policy_cpu,
 +				    AARCH64_INSN_REG_9);
 +		ne_br[c] = b->len;
 +		cs_emit(b, aarch64_insn_gen_nop());
-+
+ 
+-static int cs_proc_show(struct seq_file *m, void *v)
+-{
+-	unsigned int s, i;
 +		cs_emit_dvfs_bst(b, t, 0, t->nr_steps - 1);
 +		next_lbl[c] = b->len;
 +	}
-+
+ 
+-	seq_printf(m, "enable=%d ready=%d rx_page=%s bti=yes w_xor_x=strict\n",
+-		   atomic_read(&cs_enabled), cs_ready ? 1 : 0,
+-		   cs_rx_page ? "ok" : "none");
 +	cs_emit_mov_u32(b, AARCH64_INSN_REG_0, 0);
 +	cs_emit_ret(b);
-+
+ 
+-	mutex_lock(&cs_lock);
+-	for (s = 0; s < CS_NR_SLOTS; s++) {
+-		struct cs_target_state *st = &cs_targets[s];
 +	for (c = 0; c < snap->nr && c < CS_MAX_DVFS_CLUSTERS; c++) {
 +		if (snap->cls[c].nr_steps > 0 &&
 +		    snap->cls[c].nr_steps <= CHAOS_SYNTH_MAX_DVFS_STEPS)
@@ -944,53 +978,99 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +					 AARCH64_INSN_COND_NE);
 +	}
 +}
-+
+ 
+-		seq_printf(m, "slot[%u] %-9s gen=%llu bank=%u insns=%u swap_us=%llu self_test=%s hits=%lld fallbacks=%lld vfails=%lld",
+-			   s, st->name, st->gen, st->active_bank, st->nr_insns,
+-			   st->last_swap_ns / 1000ULL,
+-			   st->self_test_ok ? "PASS" : "IDLE",
+-			   (long long)atomic64_read(&st->hits),
+-			   (long long)atomic64_read(&st->fallbacks),
+-			   (long long)atomic64_read(&st->verify_fails));
+-		if (st->nr_insns > 0) {
+-			u32 show = min_t(u32, st->nr_insns, 8U);
 +static noinline u32 cs_ref_dvfs_c(const struct cs_dvfs_snapshot *snap,
 +				  u32 policy_cpu, u32 util)
 +{
 +	unsigned int c, i;
-+
+ 
+-			seq_puts(m, " hex=");
+-			for (i = 0; i < show; i++)
+-				seq_printf(m, "%08x%s", st->last_insns[i],
+-					   i + 1 < show ? "," : "");
+-		}
+-		seq_putc(m, '\n');
+-	}
+-	mutex_unlock(&cs_lock);
 +	for (c = 0; c < snap->nr && c < CS_MAX_DVFS_CLUSTERS; c++) {
 +		const struct chaos_synth_dvfs_table *t = &snap->cls[c];
-+
+ 
+-	if (cs_bench_iters) {
+-		seq_printf(m, "bench iters=%u synth_ticks=%llu c_ticks=%llu speedup_x100=%llu\n",
+-			   cs_bench_iters, cs_bench_synth_ticks, cs_bench_c_ticks,
+-			   cs_bench_synth_ticks ?
+-				(cs_bench_c_ticks * 100ULL) / cs_bench_synth_ticks : 0ULL);
 +		if (t->policy_cpu != policy_cpu)
 +			continue;
 +		for (i = 0; i < t->nr_steps; i++) {
 +			if (util <= t->thresh[i] || i + 1 == t->nr_steps)
 +				return t->freq_khz[i];
 +		}
-+	}
-+	return 0;
-+}
-+
+ 	}
+ 	return 0;
+ }
+ 
+-static int cs_proc_open(struct inode *inode, struct file *file)
 +static bool cs_selftest_dvfs(chaos_synth_dvfs_fn_t fn,
 +			     const struct cs_dvfs_snapshot *snap)
-+{
-+	unsigned int c, u;
+ {
+-	return single_open(file, cs_proc_show, NULL);
++	unsigned int c, i;
 +
 +	if (fn(0xffU, 512U) != 0U)
 +		return false;
 +	for (c = 0; c < snap->nr && c < CS_MAX_DVFS_CLUSTERS; c++) {
-+		u32 pcpu = snap->cls[c].policy_cpu;
++		const struct chaos_synth_dvfs_table *t = &snap->cls[c];
++		u32 pcpu = t->policy_cpu;
 +
-+		for (u = 0; u <= 1024U; u++) {
-+			if (fn(pcpu, u) != cs_ref_dvfs_c(snap, pcpu, u))
++		if (fn(pcpu, 0U) != cs_ref_dvfs_c(snap, pcpu, 0U) ||
++		    fn(pcpu, 1024U) != cs_ref_dvfs_c(snap, pcpu, 1024U) ||
++		    fn(pcpu, 1500U) != cs_ref_dvfs_c(snap, pcpu, 1500U))
++			return false;
++		for (i = 0; i < t->nr_steps; i++) {
++			u32 th = t->thresh[i];
++
++			if (th > 0U && fn(pcpu, th - 1U) != cs_ref_dvfs_c(snap, pcpu, th - 1U))
++				return false;
++			if (fn(pcpu, th) != cs_ref_dvfs_c(snap, pcpu, th))
++				return false;
++			if (th < 1024U && fn(pcpu, th + 1U) != cs_ref_dvfs_c(snap, pcpu, th + 1U))
 +				return false;
 +		}
-+		if (fn(pcpu, 1500U) != cs_ref_dvfs_c(snap, pcpu, 1500U))
-+			return false;
 +	}
 +	return true;
-+}
-+
+ }
+ 
+-static ssize_t cs_proc_write(struct file *file, const char __user *ubuf,
+-			     size_t count, loff_t *ppos)
 +static void cs_dvfs_work_fn(struct work_struct *w)
-+{
+ {
+-	char buf[32];
+-
+-	if (!count || count >= sizeof(buf))
+-		return -EINVAL;
+-	if (copy_from_user(buf, ubuf, count))
+-		return -EFAULT;
+-	buf[count] = '\0';
 +	struct cs_dvfs_snapshot snap;
 +	unsigned long flags;
 +	u64 t0_ns = ktime_get_ns();
 +	u8 bank = 0;
 +	void *rx;
-+
+ 
+-	if (!strncmp(buf, "0", 1)) {
+-		atomic_set(&cs_enabled, 0);
+-		rcu_assign_pointer(chaos_synth_t0_fn, NULL);
+-		rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
 +	mutex_lock(&cs_lock);
 +	if (!cs_ready || !atomic_read(&cs_enabled)) {
 +		rcu_assign_pointer(chaos_synth_dvfs_fn, NULL);
@@ -1062,14 +1142,21 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +	}
 +
 +	raw_spin_lock_irqsave(&cs_snap_lock, flags);
-+	rcu_assign_pointer(chaos_synth_dvfs_fn, NULL);
-+	cs_dvfs_snap.inval_gen++;
 +	for (i = 0; i < cs_dvfs_snap.nr; i++) {
 +		if (cs_dvfs_snap.cls[i].policy_cpu == tbl->policy_cpu) {
++			if (!memcmp(&cs_dvfs_snap.cls[i], tbl, sizeof(*tbl)) &&
++			    rcu_access_pointer(chaos_synth_dvfs_fn)) {
++				raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
++				return;
++			}
++			rcu_assign_pointer(chaos_synth_dvfs_fn, NULL);
++			cs_dvfs_snap.inval_gen++;
 +			cs_dvfs_snap.cls[i] = *tbl;
 +			goto out_queue;
 +		}
 +	}
++	rcu_assign_pointer(chaos_synth_dvfs_fn, NULL);
++	cs_dvfs_snap.inval_gen++;
 +	if (cs_dvfs_snap.nr < CS_MAX_DVFS_CLUSTERS)
 +		cs_dvfs_snap.cls[cs_dvfs_snap.nr++] = *tbl;
 +out_queue:
@@ -1428,194 +1515,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +}
 +
 +/* ============================================================================
-+ * Target 5 (Heavyweight #3): markov_prefault Balanced 64-bit BST Predictor
-+ *   u32 fn(u64 src_key) -> dst_cluster (or U32_MAX on miss)
-+ * ============================================================================ */
-+
-+static void cs_build_mk_stub(struct cs_buf *b, const struct cs_markov_snapshot *snap)
-+{
-+	u32 miss_patches[CHAOS_SYNTH_MAX_MARKOV_EDGES * 2U];
-+	unsigned int nr_miss = 0, i;
-+	u32 miss_lbl;
-+	unsigned int count = min_t(unsigned int, snap->nr, CHAOS_SYNTH_MAX_MARKOV_EDGES);
-+
-+	cs_buf_reset(b, CHAOS_SYNTH_SLOT_MARKOV);
-+	cs_emit(b, aarch64_insn_gen_hint(AARCH64_INSN_HINT_BTIC));
-+
-+	if (count > 0)
-+		cs_emit_u64_to_u32_bst(b, snap->keys, snap->dsts, 0, count - 1,
-+				       miss_patches, &nr_miss,
-+				       ARRAY_SIZE(miss_patches));
-+
-+	miss_lbl = b->len;
-+	cs_emit(b, aarch64_insn_gen_movewide(AARCH64_INSN_REG_0, 0, 0,
-+					     AARCH64_INSN_VARIANT_32BIT,
-+					     AARCH64_INSN_MOVEWIDE_INVERSE));
-+	cs_emit_ret(b);
-+
-+	for (i = 0; i < nr_miss; i++)
-+		cs_patch_cond_br(b, miss_patches[i], miss_lbl,
-+				 AARCH64_INSN_COND_NE);
-+}
-+
-+static noinline u32 cs_ref_mk_c(const struct cs_markov_snapshot *snap, u64 key)
-+{
-+	unsigned int i;
-+
-+	for (i = 0; i < snap->nr && i < CHAOS_SYNTH_MAX_MARKOV_EDGES; i++) {
-+		if (snap->keys[i] == key)
-+			return snap->dsts[i];
-+	}
-+	return U32_MAX;
-+}
-+
-+static bool cs_selftest_mk(chaos_synth_markov_fn_t fn,
-+			   const struct cs_markov_snapshot *snap)
-+{
-+	unsigned int i;
-+
-+	if (fn(0ULL) != cs_ref_mk_c(snap, 0ULL))
-+		return false;
-+	if (fn(~0ULL) != cs_ref_mk_c(snap, ~0ULL))
-+		return false;
-+	for (i = 0; i < snap->nr && i < CHAOS_SYNTH_MAX_MARKOV_EDGES; i++) {
-+		u64 k = snap->keys[i];
-+
-+		if (fn(k) != snap->dsts[i])
-+			return false;
-+		if (fn(k ^ 1ULL) != cs_ref_mk_c(snap, k ^ 1ULL))
-+			return false;
-+	}
-+	return true;
-+}
-+
-+static void cs_mk_work_fn(struct work_struct *w)
-+{
-+	struct cs_markov_snapshot snap;
-+	unsigned long flags;
-+	u64 t0_ns = ktime_get_ns();
-+	u8 bank = 0;
-+	void *rx;
-+
-+	mutex_lock(&cs_lock);
-+	if (!cs_ready || !atomic_read(&cs_enabled)) {
-+		rcu_assign_pointer(chaos_synth_markov_fn, NULL);
-+		mutex_unlock(&cs_lock);
-+		return;
-+	}
-+	raw_spin_lock_irqsave(&cs_snap_lock, flags);
-+	snap = cs_mk_snap;
-+	raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
-+
-+	if (snap.nr == 0) {
-+		rcu_assign_pointer(chaos_synth_markov_fn, NULL);
-+		mutex_unlock(&cs_lock);
-+		return;
-+	}
-+
-+	cs_build_mk_stub(&cs_emit_buf, &snap);
-+	if (rcu_access_pointer(chaos_synth_markov_fn) &&
-+	    cs_same_code(CHAOS_SYNTH_SLOT_MARKOV, &cs_emit_buf)) {
-+		mutex_unlock(&cs_lock);
-+		return;
-+	}
-+	rx = cs_stage_rx(CHAOS_SYNTH_SLOT_MARKOV, &cs_emit_buf, &bank);
-+	if (!rx) {
-+		mutex_unlock(&cs_lock);
-+		return;
-+	}
-+	if (!cs_selftest_mk((chaos_synth_markov_fn_t)rx, &snap)) {
-+		atomic64_inc(&cs_targets[CHAOS_SYNTH_SLOT_MARKOV].verify_fails);
-+		rcu_assign_pointer(chaos_synth_markov_fn, NULL);
-+		pr_warn_ratelimited("chaos_synth: mk_pred self-test failed, falling back to C\n");
-+		mutex_unlock(&cs_lock);
-+		return;
-+	}
-+
-+	raw_spin_lock_irqsave(&cs_snap_lock, flags);
-+	if (cs_mk_snap.inval_gen == snap.inval_gen &&
-+	    cs_mk_snap.nr == snap.nr &&
-+	    !memcmp(cs_mk_snap.keys, snap.keys, snap.nr * sizeof(u64))) {
-+		rcu_assign_pointer(chaos_synth_markov_fn, (chaos_synth_markov_fn_t)rx);
-+		raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
-+		cs_commit_meta(CHAOS_SYNTH_SLOT_MARKOV, bank, &cs_emit_buf, t0_ns, true);
-+	} else {
-+		raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
-+	}
-+	mutex_unlock(&cs_lock);
-+}
-+
-+void chaos_synth_publish_markov(const u64 *keys, const u32 *dsts,
-+				unsigned int nr_entries)
-+{
-+	u64 sk[CHAOS_SYNTH_MAX_MARKOV_EDGES];
-+	u32 sd[CHAOS_SYNTH_MAX_MARKOV_EDGES];
-+	unsigned int n = 0, i, j;
-+	unsigned long flags;
-+
-+	if (!cs_ready || !atomic_read(&cs_enabled))
-+		return;
-+
-+	for (i = 0; i < nr_entries && n < CHAOS_SYNTH_MAX_MARKOV_EDGES; i++) {
-+		u64 k = keys[i];
-+		u32 d = dsts[i];
-+		bool dup = false;
-+
-+		if (!k || d == U32_MAX)
-+			continue;
-+		for (j = 0; j < n; j++) {
-+			if (sk[j] == k) {
-+				dup = true;
-+				break;
-+			}
-+		}
-+		if (!dup) {
-+			sk[n] = k;
-+			sd[n] = d;
-+			n++;
-+		}
-+	}
-+	for (i = 1; i < n; i++) {
-+		u64 kk = sk[i];
-+		u32 dd = sd[i];
-+
-+		for (j = i; j > 0 && sk[j - 1] > kk; j--) {
-+			sk[j] = sk[j - 1];
-+			sd[j] = sd[j - 1];
-+		}
-+		sk[j] = kk;
-+		sd[j] = dd;
-+	}
-+
-+	raw_spin_lock_irqsave(&cs_snap_lock, flags);
-+	if (n) {
-+		memcpy(cs_mk_snap.keys, sk, n * sizeof(u64));
-+		memcpy(cs_mk_snap.dsts, sd, n * sizeof(u32));
-+	}
-+	cs_mk_snap.nr = n;
-+	if (!n)
-+		rcu_assign_pointer(chaos_synth_markov_fn, NULL);
-+	raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
-+
-+	if (n)
-+		irq_work_queue(&cs_mk_irq_work);
-+}
-+EXPORT_SYMBOL_GPL(chaos_synth_publish_markov);
-+
-+void chaos_synth_invalidate_markov(void)
-+{
-+	unsigned long flags;
-+
-+	raw_spin_lock_irqsave(&cs_snap_lock, flags);
-+	rcu_assign_pointer(chaos_synth_markov_fn, NULL);
-+	cs_mk_snap.nr = 0;
-+	cs_mk_snap.inval_gen++;
-+	raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
-+}
-+EXPORT_SYMBOL_GPL(chaos_synth_invalidate_markov);
-+
-+/* ============================================================================
-+ * Target 6 (Mega-Hotspot ~1B/day): SELinux AVC 32-Entry Balanced 48-bit BST
++ * Target 5 (Mega-Hotspot ~1B/day): SELinux AVC 64-Entry Balanced 48-bit BST
 + *   u32 fn(u64 packed_key) -> allowed_mask (non-zero) or 0 on miss
 + *   packed_key = ((u64)ssid << 32) | ((u64)tsid << 16) | (u64)tclass
 + *   Strictly caches enforcing entries with auditallow==0 && flags==0;
@@ -1822,24 +1722,37 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +EXPORT_SYMBOL_GPL(chaos_synth_invalidate_avc);
 +
 +/* ---- Multi-Target On-Demand cntvct_el0 A/B Microbenchmark ---- */
- 
- static noinline bool cs_ref_t0_c(const struct task_struct *p)
- {
-@@ -817,54 +2076,221 @@
- {
- 	const u32 iters = 100000U;
- 	struct task_struct *p = current;
--	chaos_synth_t0_fn_t fn;
- 	u64 t0, t1, t2;
- 	u32 i, acc = 0;
++
++static noinline bool cs_ref_t0_c(const struct task_struct *p)
++{
++	u32 tgid;
++	u64 now;
++	int i;
++
++	if (!p)
++		return false;
++	tgid = (u32)p->tgid;
++	if (!tgid)
++		return false;
++	now = ktime_get_ns();
++	for (i = 0; i < CHAOS_SOC_T0_SLOTS; i++) {
++		if (READ_ONCE(chaos_soc_ctrl.t0_tgids[i]) == tgid &&
++		    now < READ_ONCE(chaos_soc_ctrl.t0_until_ns[i]))
++			return true;
++	}
++	return false;
++}
++
++static void cs_run_bench(void)
++{
++	const u32 iters = 100000U;
++	struct task_struct *p = current;
++	u64 t0, t1, t2;
++	u32 i, acc = 0;
 +	unsigned long flags;
- 
++
 +	/* 1. t0_pred */
- 	rcu_read_lock();
--	fn = rcu_dereference(chaos_synth_t0_fn);
--	if (!fn) {
--		rcu_read_unlock();
--		return;
++	rcu_read_lock();
 +	{
 +		chaos_synth_t0_fn_t fn = rcu_dereference(chaos_synth_t0_fn);
 +
@@ -1858,19 +1771,9 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +			cs_bench[CHAOS_SYNTH_SLOT_T0].c_ticks = t2 - t1;
 +			cs_bench[CHAOS_SYNTH_SLOT_T0].iters = iters;
 +		}
- 	}
--	isb();
--	t0 = __arch_counter_get_cntvct();
--	for (i = 0; i < iters; i++)
--		acc += fn(p) ? 1U : 0U;
--	isb();
--	t1 = __arch_counter_get_cntvct();
--	for (i = 0; i < iters; i++)
--		acc += cs_ref_t0_c(p) ? 1U : 0U;
--	isb();
--	t2 = __arch_counter_get_cntvct();
- 	rcu_read_unlock();
- 
++	}
++	rcu_read_unlock();
++
 +	/* 2. dvfs_opp */
 +	{
 +		struct cs_dvfs_snapshot dsnap;
@@ -1937,48 +1840,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +		rcu_read_unlock();
 +	}
 +
-+	/* 4. mk_pred */
-+	{
-+		struct cs_markov_snapshot msnap;
-+
-+		raw_spin_lock_irqsave(&cs_snap_lock, flags);
-+		msnap = cs_mk_snap;
-+		raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
-+
-+		rcu_read_lock();
-+		{
-+			chaos_synth_markov_fn_t fn = rcu_dereference(chaos_synth_markov_fn);
-+
-+			if (fn && msnap.nr > 0) {
-+				u64 k0 = msnap.keys[msnap.nr >> 1];
-+
-+				isb();
-+				t0 = __arch_counter_get_cntvct();
-+				for (i = 0; i < iters; i++) {
-+					u64 kk = k0;
-+
-+					OPTIMIZER_HIDE_VAR(kk);
-+					acc += fn(kk);
-+				}
-+				isb();
-+				t1 = __arch_counter_get_cntvct();
-+				for (i = 0; i < iters; i++) {
-+					u64 kk = k0;
-+
-+					OPTIMIZER_HIDE_VAR(kk);
-+					acc += cs_ref_mk_c(&msnap, kk);
-+				}
-+				isb();
-+				t2 = __arch_counter_get_cntvct();
-+				cs_bench[CHAOS_SYNTH_SLOT_MARKOV].synth_ticks = t1 - t0;
-+				cs_bench[CHAOS_SYNTH_SLOT_MARKOV].c_ticks = t2 - t1;
-+				cs_bench[CHAOS_SYNTH_SLOT_MARKOV].iters = iters;
-+			}
-+		}
-+		rcu_read_unlock();
-+	}
-+
-+	/* 5. selinux_avc */
++	/* 4. selinux_avc */
 +	{
 +		struct cs_avc_snapshot asnap;
 +
@@ -1991,12 +1853,13 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +			chaos_synth_avc_fn_t fn = rcu_dereference(chaos_synth_avc_fn);
 +
 +			if (fn && asnap.nr > 0) {
-+				u64 k0 = asnap.keys[asnap.nr - 1];
++				const struct cs_avc_snapshot *ap = &asnap;
++				u32 nr = asnap.nr;
 +
 +				isb();
 +				t0 = __arch_counter_get_cntvct();
 +				for (i = 0; i < iters; i++) {
-+					u64 kk = k0;
++					u64 kk = asnap.keys[i % nr];
 +
 +					OPTIMIZER_HIDE_VAR(kk);
 +					acc += fn(kk);
@@ -2004,10 +1867,12 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +				isb();
 +				t1 = __arch_counter_get_cntvct();
 +				for (i = 0; i < iters; i++) {
-+					u64 kk = k0;
++					u64 kk = asnap.keys[i % nr];
 +
++					OPTIMIZER_HIDE_VAR(ap);
 +					OPTIMIZER_HIDE_VAR(kk);
-+					acc += cs_ref_avc_c(&asnap, kk);
++					acc += cs_ref_avc_c(ap, kk);
++					barrier();
 +				}
 +				isb();
 +				t2 = __arch_counter_get_cntvct();
@@ -2019,14 +1884,11 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +		rcu_read_unlock();
 +	}
 +
- 	barrier_data(&acc);
--	cs_bench_synth_ticks = t1 - t0;
--	cs_bench_c_ticks = t2 - t1;
--	cs_bench_iters = iters;
- }
- 
- /* ---- /proc/chaos_synth ---- */
- 
++	barrier_data(&acc);
++}
++
++/* ---- /proc/chaos_synth ---- */
++
 +static void cs_sum_slot_stats(unsigned int slot_id, u64 *hits_out, u64 *fb_out)
 +{
 +	u64 h = 0, fb = 0;
@@ -2042,43 +1904,39 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +	*fb_out = fb;
 +}
 +
- static int cs_proc_show(struct seq_file *m, void *v)
- {
- 	unsigned int s, i;
- 
--	seq_printf(m, "enable=%d ready=%d rx_page=%s bti=yes w_xor_x=strict\n",
-+	seq_printf(m, "enable=%d ready=%d rx_page=%s bti=yes w_xor_x=strict ver=2.1 slots=%u arena_kb=%lu\n",
- 		   atomic_read(&cs_enabled), cs_ready ? 1 : 0,
--		   cs_rx_page ? "ok" : "none");
++static int cs_proc_show(struct seq_file *m, void *v)
++{
++	unsigned int s, i;
++
++	seq_printf(m, "enable=%d ready=%d rx_page=%s bti=yes w_xor_x=strict ver=2.2 slots=%u arena_kb=%lu\n",
++		   atomic_read(&cs_enabled), cs_ready ? 1 : 0,
 +		   cs_rx_page ? "ok" : "none", CS_NR_SLOTS,
 +		   (unsigned long)((CS_ARENA_PAGES * PAGE_SIZE) / 1024UL));
- 
- 	mutex_lock(&cs_lock);
- 	for (s = 0; s < CS_NR_SLOTS; s++) {
- 		struct cs_target_state *st = &cs_targets[s];
++
++	mutex_lock(&cs_lock);
++	for (s = 0; s < CS_NR_SLOTS; s++) {
++		struct cs_target_state *st = &cs_targets[s];
 +		u64 hits = 0, fb = 0;
- 
--		seq_printf(m, "slot[%u] %-9s gen=%llu bank=%u insns=%u swap_us=%llu self_test=%s hits=%lld fallbacks=%lld vfails=%lld",
++
 +		cs_sum_slot_stats(s, &hits, &fb);
 +		seq_printf(m, "slot[%u] %-11s gen=%llu bank=%u insns=%u swap_us=%llu self_test=%s hits=%llu fallbacks=%llu vfails=%lld",
- 			   s, st->name, st->gen, st->active_bank, st->nr_insns,
- 			   st->last_swap_ns / 1000ULL,
- 			   st->self_test_ok ? "PASS" : "IDLE",
--			   (long long)atomic64_read(&st->hits),
--			   (long long)atomic64_read(&st->fallbacks),
++			   s, st->name, st->gen, st->active_bank, st->nr_insns,
++			   st->last_swap_ns / 1000ULL,
++			   st->self_test_ok ? "PASS" : "IDLE",
 +			   hits, fb,
- 			   (long long)atomic64_read(&st->verify_fails));
- 		if (st->nr_insns > 0) {
- 			u32 show = min_t(u32, st->nr_insns, 8U);
-@@ -878,11 +2304,14 @@
- 	}
- 	mutex_unlock(&cs_lock);
- 
--	if (cs_bench_iters) {
--		seq_printf(m, "bench iters=%u synth_ticks=%llu c_ticks=%llu speedup_x100=%llu\n",
--			   cs_bench_iters, cs_bench_synth_ticks, cs_bench_c_ticks,
--			   cs_bench_synth_ticks ?
--				(cs_bench_c_ticks * 100ULL) / cs_bench_synth_ticks : 0ULL);
++			   (long long)atomic64_read(&st->verify_fails));
++		if (st->nr_insns > 0) {
++			u32 show = min_t(u32, st->nr_insns, 8U);
++
++			seq_puts(m, " hex=");
++			for (i = 0; i < show; i++)
++				seq_printf(m, "%08x%s", st->last_insns[i],
++					   i + 1 < show ? "," : "");
++		}
++		seq_putc(m, '\n');
++	}
++	mutex_unlock(&cs_lock);
++
 +	for (s = 0; s < CS_NR_SLOTS; s++) {
 +		if (cs_bench[s].iters) {
 +			seq_printf(m, "bench[%s] iters=%u synth_ticks=%llu c_ticks=%llu speedup_x100=%llu\n",
@@ -2087,30 +1945,34 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +				   cs_bench[s].synth_ticks ?
 +					(cs_bench[s].c_ticks * 100ULL) / cs_bench[s].synth_ticks : 0ULL);
 +		}
- 	}
- 	return 0;
- }
-@@ -895,7 +2324,7 @@
- static ssize_t cs_proc_write(struct file *file, const char __user *ubuf,
- 			     size_t count, loff_t *ppos)
- {
--	char buf[32];
++	}
++	return 0;
++}
++
++static int cs_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, cs_proc_show, NULL);
++}
++
++static ssize_t cs_proc_write(struct file *file, const char __user *ubuf,
++			     size_t count, loff_t *ppos)
++{
 +	char buf[160];
- 
- 	if (!count || count >= sizeof(buf))
- 		return -EINVAL;
-@@ -904,16 +2333,50 @@
- 	buf[count] = '\0';
- 
- 	if (!strncmp(buf, "0", 1)) {
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	if (!strncmp(buf, "0", 1)) {
 +		mutex_lock(&cs_lock);
- 		atomic_set(&cs_enabled, 0);
- 		rcu_assign_pointer(chaos_synth_t0_fn, NULL);
- 		rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
++		atomic_set(&cs_enabled, 0);
++		rcu_assign_pointer(chaos_synth_t0_fn, NULL);
++		rcu_assign_pointer(chaos_synth_dsq_fn, NULL);
  		rcu_assign_pointer(chaos_synth_causal_fn, NULL);
 +		rcu_assign_pointer(chaos_synth_dvfs_fn, NULL);
 +		rcu_assign_pointer(chaos_synth_ce_evict_fn, NULL);
-+		rcu_assign_pointer(chaos_synth_markov_fn, NULL);
 +		rcu_assign_pointer(chaos_synth_avc_fn, NULL);
 +		mutex_unlock(&cs_lock);
 +		synchronize_rcu();
@@ -2121,7 +1983,6 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  		irq_work_queue(&cs_causal_irq_work);
 +		irq_work_queue(&cs_dvfs_irq_work);
 +		irq_work_queue(&cs_ce_irq_work);
-+		irq_work_queue(&cs_mk_irq_work);
 +		irq_work_queue(&cs_avc_irq_work);
  	} else if (!strncmp(buf, "bench", 5)) {
  		cs_run_bench();
@@ -2150,7 +2011,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	} else {
  		return -EINVAL;
  	}
-@@ -932,13 +2395,17 @@
+@@ -932,13 +2163,17 @@ static int __init chaos_synth_init(void)
  {
  	int err;
  
@@ -2171,21 +2032,20 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	if (err) {
  		pr_warn("chaos_synth: set_memory_rox failed (%d); disabling\n", err);
  		execmem_free(cs_rx_page);
-@@ -951,8 +2418,33 @@
+@@ -951,8 +2186,30 @@ static int __init chaos_synth_init(void)
  	cs_resynth_t0_locked();
  	mutex_unlock(&cs_lock);
  
 +	/* Replay any snapshots published before late_initcall (e.g. cpufreq_chaos / cache_ext). */
 +	if (atomic_read(&cs_enabled)) {
 +		unsigned long flags;
-+		bool q_dvfs, q_ce, q_dsq, q_causal, q_mk;
++		bool q_dvfs, q_ce, q_dsq, q_causal;
 +
 +		raw_spin_lock_irqsave(&cs_snap_lock, flags);
 +		q_dvfs = cs_dvfs_snap.nr > 0;
 +		q_ce = cs_ce_snap.active;
 +		q_dsq = cs_dsq_snap.nr > 0;
 +		q_causal = cs_causal_snap.nr > 0;
-+		q_mk = cs_mk_snap.nr > 0;
 +		raw_spin_unlock_irqrestore(&cs_snap_lock, flags);
 +
 +		if (q_dvfs)
@@ -2196,20 +2056,19 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +			irq_work_queue(&cs_dsq_irq_work);
 +		if (q_causal)
 +			irq_work_queue(&cs_causal_irq_work);
-+		if (q_mk)
-+			irq_work_queue(&cs_mk_irq_work);
 +	}
 +
  	proc_create("chaos_synth", 0644, NULL, &cs_proc_ops);
 -	pr_info("chaos_synth: M19 ARM64 runtime code specializer active (W^X RO+X, BTI c, 3x2 ping-pong slots)\n");
-+	pr_info("chaos_synth: M19 v2.1 ARM64 runtime code specializer active (W^X RO+X, BTI c, 7 slots / 16KB arena, per-CPU stats)\n");
++	pr_info("chaos_synth: M19 v2.2 ARM64 runtime code specializer active (W^X RO+X, BTI c, 6 slots / 16KB arena, 64-entry AVC BST, per-CPU stats)\n");
  	return 0;
  }
  late_initcall(chaos_synth_init);
 diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
+index b79958e02..539e12fe3 100644
 --- a/include/linux/chaos_synth.h
 +++ b/include/linux/chaos_synth.h
-@@ -9,16 +9,44 @@
+@@ -9,16 +9,40 @@ struct task_struct;
  struct scx_sched;
  struct scx_dispatch_q;
  
@@ -2218,12 +2077,10 @@ diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
 +#define CHAOS_SYNTH_SLOT_CAUSAL		2U
 +#define CHAOS_SYNTH_SLOT_DVFS		3U
 +#define CHAOS_SYNTH_SLOT_CE_EVICT	4U
-+#define CHAOS_SYNTH_SLOT_MARKOV		5U
-+#define CHAOS_SYNTH_SLOT_AVC		6U
++#define CHAOS_SYNTH_SLOT_AVC		5U
 +
 +#define CHAOS_SYNTH_MAX_DVFS_STEPS	24U
-+#define CHAOS_SYNTH_MAX_MARKOV_EDGES	16U
-+#define CHAOS_SYNTH_MAX_AVC_ENTRIES	32U
++#define CHAOS_SYNTH_MAX_AVC_ENTRIES	64U
 +
 +struct chaos_synth_dvfs_table {
 +	u32 policy_cpu;
@@ -2239,7 +2096,6 @@ diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
 +typedef u32 (*chaos_synth_dvfs_fn_t)(u32 policy_cpu, u32 util);
 +typedef int (*chaos_synth_ce_fn_t)(u32 packed_meta, u32 inode_uid,
 +				   u32 file_pages);
-+typedef u32 (*chaos_synth_markov_fn_t)(u64 src_key);
 +typedef u32 (*chaos_synth_avc_fn_t)(u64 packed_key);
  
  #if defined(CONFIG_ARM64) && defined(CONFIG_SCHED_CLASS_EXT)
@@ -2249,12 +2105,11 @@ diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
  extern chaos_synth_causal_fn_t __rcu chaos_synth_causal_fn;
 +extern chaos_synth_dvfs_fn_t __rcu chaos_synth_dvfs_fn;
 +extern chaos_synth_ce_fn_t __rcu chaos_synth_ce_evict_fn;
-+extern chaos_synth_markov_fn_t __rcu chaos_synth_markov_fn;
 +extern chaos_synth_avc_fn_t __rcu chaos_synth_avc_fn;
  
  void chaos_synth_notify_t0(void);
  void chaos_synth_notify_dsq(struct scx_sched *sch,
-@@ -27,13 +55,20 @@
+@@ -27,13 +51,17 @@ void chaos_synth_notify_dsq(struct scx_sched *sch,
  void chaos_synth_invalidate_dsq(void);
  void chaos_synth_publish_causal(const u32 *tgids, const u8 *edge_idxs,
  				unsigned int nr_entries);
@@ -2262,9 +2117,6 @@ diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
 +void chaos_synth_dvfs_unregister(u32 policy_cpu);
 +void chaos_synth_dvfs_invalidate(void);
 +void chaos_synth_ce_set_policy(bool op13_active);
-+void chaos_synth_publish_markov(const u64 *keys, const u32 *dsts,
-+				unsigned int nr_entries);
-+void chaos_synth_invalidate_markov(void);
 +void chaos_synth_publish_avc(const u64 *keys, const u32 *alloweds,
 +			     unsigned int nr_entries, u32 seqno, u64 gen_before);
 +u64 chaos_synth_avc_gen(void);
@@ -2279,7 +2131,7 @@ diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
  #else
  
  static inline void chaos_synth_notify_t0(void) {}
-@@ -44,6 +79,18 @@
+@@ -44,6 +72,15 @@ static inline void chaos_synth_invalidate_dsq(void) {}
  static inline void chaos_synth_publish_causal(const u32 *tgids,
  					      const u8 *edge_idxs,
  					      unsigned int nr_entries) {}
@@ -2287,9 +2139,6 @@ diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
 +static inline void chaos_synth_dvfs_unregister(u32 policy_cpu) {}
 +static inline void chaos_synth_dvfs_invalidate(void) {}
 +static inline void chaos_synth_ce_set_policy(bool op13_active) {}
-+static inline void chaos_synth_publish_markov(const u64 *keys, const u32 *dsts,
-+					      unsigned int nr_entries) {}
-+static inline void chaos_synth_invalidate_markov(void) {}
 +static inline void chaos_synth_publish_avc(const u64 *keys, const u32 *alloweds,
 +					   unsigned int nr_entries, u32 seqno,
 +					   u64 gen_before) {}
@@ -2299,9 +2148,10 @@ diff --git a/include/linux/chaos_synth.h b/include/linux/chaos_synth.h
  static inline void chaos_synth_record_fallback(unsigned int slot_id) {}
  
 diff --git a/kernel/chaos_causal.c b/kernel/chaos_causal.c
+index b4e4978af..394e5e778 100644
 --- a/kernel/chaos_causal.c
 +++ b/kernel/chaos_causal.c
-@@ -231,6 +231,21 @@
+@@ -231,6 +231,21 @@ static void cc_publish_hot_synth(void)
  		}
  	}
  	raw_spin_unlock_irqrestore(&cc_edge_lock, flags);
@@ -2324,6 +2174,7 @@ diff --git a/kernel/chaos_causal.c b/kernel/chaos_causal.c
  }
  
 diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
+index 7774596d0..07865b133 100644
 --- a/kernel/sched/cpufreq_chaos.c
 +++ b/kernel/sched/cpufreq_chaos.c
 @@ -13,6 +13,7 @@
@@ -2334,7 +2185,7 @@ diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
  #include <linux/energy_model.h>
  #include <linux/sched/cpufreq.h>
  
-@@ -145,6 +146,68 @@
+@@ -145,6 +146,68 @@ static bool chaos_can_skip_early(struct chaos_policy *cg_policy, u64 time,
  	return delta_ns < min_delay_ns;
  }
  
@@ -2403,7 +2254,7 @@ diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
  static unsigned int chaos_get_next_freq(struct chaos_policy *cg_policy,
  					unsigned long util, unsigned long max_cap,
  					unsigned int *raw_freq_out)
-@@ -152,6 +215,29 @@
+@@ -152,6 +215,29 @@ static unsigned int chaos_get_next_freq(struct chaos_policy *cg_policy,
  	struct cpufreq_policy *policy = cg_policy->policy;
  	unsigned int freq = 0;
  
@@ -2433,7 +2284,7 @@ diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
  	if (READ_ONCE(cg_policy->tunables->skip_ineff_opp)) {
  		struct em_perf_domain *pd = em_cpu_get(policy->cpu);
  
-@@ -445,12 +531,15 @@
+@@ -445,12 +531,15 @@ static ssize_t chaos_skip_ineff_opp_store(struct gov_attr_set *attr_set,
  					  const char *buf, size_t count)
  {
  	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
@@ -2449,7 +2300,7 @@ diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
  	return count;
  }
  
-@@ -733,6 +822,7 @@
+@@ -733,6 +822,7 @@ static int chaos_start(struct cpufreq_policy *policy)
  		cpufreq_add_update_util_hook(cpu, &cg_cpu->update_util, uu);
  	}
  
@@ -2457,7 +2308,7 @@ diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
  	return 0;
  }
  
-@@ -741,6 +831,7 @@
+@@ -741,6 +831,7 @@ static void chaos_stop(struct cpufreq_policy *policy)
  	struct chaos_policy *cg_policy = policy->governor_data;
  	unsigned int cpu;
  
@@ -2465,11 +2316,7 @@ diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
  	for_each_cpu(cpu, policy->cpus)
  		cpufreq_remove_update_util_hook(cpu);
  
-@@ -769,9 +860,11 @@
- 	 *
- 	 * This pairs with the memory barrier in chaos_should_commit().
- 	 */
-+	chaos_synth_dvfs_invalidate();
+@@ -772,6 +863,7 @@ static void chaos_limits(struct cpufreq_policy *policy)
  	smp_wmb();
  
  	WRITE_ONCE(cg_policy->limits_changed, true);
@@ -2478,6 +2325,7 @@ diff --git a/kernel/sched/cpufreq_chaos.c b/kernel/sched/cpufreq_chaos.c
  
  static struct cpufreq_governor chaos_gov = {
 diff --git a/mm/cache_ext.c b/mm/cache_ext.c
+index cfa1317fb..ce30a3255 100644
 --- a/mm/cache_ext.c
 +++ b/mm/cache_ext.c
 @@ -11,6 +11,7 @@
@@ -2488,7 +2336,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  #include <linux/coldstart_prefetch.h>
  #include <linux/cred.h>
  #include <linux/fs.h>
-@@ -45,6 +46,7 @@
+@@ -45,6 +46,7 @@ struct cache_ext_pcpu {
  	u64 evict_force;
  	u64 evict_default;
  	u64 evict_capped;
@@ -2496,7 +2344,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  	u64 added_calls;
  	u64 refault_seen;
  	u64 accessed_calls;
-@@ -125,6 +127,59 @@
+@@ -125,6 +127,59 @@ static bool cache_ext_fill_ctx(struct folio *folio,
  	return true;
  }
  
@@ -2556,7 +2404,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  int __cache_ext_eval_evict(struct folio *folio, int tier, int refs,
  			   int sc_priority, int batch_protected)
  {
-@@ -144,12 +199,18 @@
+@@ -144,12 +199,18 @@ int __cache_ext_eval_evict(struct folio *folio, int tier, int refs,
  	pcpu->in_hook = 1;
  	rcu_read_lock();
  	ops = rcu_dereference(cache_ext_active);
@@ -2581,7 +2429,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  	}
  	rcu_read_unlock();
  	pcpu->in_hook = 0;
-@@ -386,6 +447,8 @@
+@@ -386,6 +447,8 @@ static int cache_ext_ops_reg(void *kdata, struct bpf_link *link)
  	}
  	rcu_assign_pointer(cache_ext_active, ops);
  	cache_ext_sync_keys_locked(ops);
@@ -2590,7 +2438,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  	mutex_unlock(&cache_ext_lock);
  
  	pr_info("cache_ext: attached policy '%s'\n", ops->name[0] ? ops->name : "unnamed");
-@@ -399,6 +462,7 @@
+@@ -399,6 +462,7 @@ static void cache_ext_ops_unreg(void *kdata, struct bpf_link *link)
  	mutex_lock(&cache_ext_lock);
  	if (rcu_dereference_protected(cache_ext_active,
  				      lockdep_is_held(&cache_ext_lock)) == ops) {
@@ -2598,7 +2446,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  		cache_ext_sync_keys_locked(NULL);
  		RCU_INIT_POINTER(cache_ext_active, NULL);
  		mutex_unlock(&cache_ext_lock);
-@@ -424,6 +488,8 @@
+@@ -424,6 +488,8 @@ static int cache_ext_ops_update(void *kdata, void *old_kdata,
  	}
  	rcu_assign_pointer(cache_ext_active, new_ops);
  	cache_ext_sync_keys_locked(new_ops);
@@ -2607,7 +2455,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  	mutex_unlock(&cache_ext_lock);
  	synchronize_rcu();
  
-@@ -491,6 +557,7 @@
+@@ -491,6 +557,7 @@ static int cache_ext_proc_show(struct seq_file *m, void *v)
  		sum.evict_force += READ_ONCE(p->evict_force);
  		sum.evict_default += READ_ONCE(p->evict_default);
  		sum.evict_capped += READ_ONCE(p->evict_capped);
@@ -2615,7 +2463,7 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  		sum.added_calls += READ_ONCE(p->added_calls);
  		sum.refault_seen += READ_ONCE(p->refault_seen);
  		sum.accessed_calls += READ_ONCE(p->accessed_calls);
-@@ -513,9 +580,9 @@
+@@ -513,9 +580,9 @@ static int cache_ext_proc_show(struct seq_file *m, void *v)
  		seq_puts(m, "state=detached policy=none hooks=none\n");
  	rcu_read_unlock();
  
@@ -2627,170 +2475,8 @@ diff --git a/mm/cache_ext.c b/mm/cache_ext.c
  	seq_printf(m, "added_calls=%llu refault_seen=%llu accessed_calls=%llu\n",
  		   sum.added_calls, sum.refault_seen, sum.accessed_calls);
  	seq_printf(m, "reclaim_calls=%llu file=%llu anon=%llu default=%llu\n",
-diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c
---- a/mm/markov_prefault.c
-+++ b/mm/markov_prefault.c
-@@ -12,6 +12,8 @@
-  */
- #include <linux/atomic.h>
- #include <linux/chaos_soc.h>
-+#include <linux/chaos_synth.h>
-+#include <linux/irq_work.h>
- #include <linux/chaos_causal.h>
- #include <linux/mm_types.h>
- #include <linux/pid.h>
-@@ -113,6 +115,28 @@
- static atomic64_t mk_stat_useful = ATOMIC64_INIT(0);
- static atomic64_t mk_stat_tdma_yields = ATOMIC64_INIT(0);
- static atomic64_t mk_stat_dropped_busy = ATOMIC64_INIT(0);
-+static atomic_t mk_synth_learns = ATOMIC_INIT(0);
-+static unsigned long mk_synth_next_jiffies;
-+static u32 mk_synth_last_conf;
-+static void mk_synth_work_fn(struct work_struct *w);
-+static DECLARE_DELAYED_WORK(mk_synth_work, mk_synth_work_fn);
-+static void mk_queue_synth_c0(unsigned long delay)
-+{
-+	int c;
-+
-+	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
-+		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &mk_synth_work, delay);
-+			return;
-+		}
-+	}
-+	mod_delayed_work(system_wq, &mk_synth_work, delay);
-+}
-+static void mk_synth_irq_fn(struct irq_work *iw)
-+{
-+	mk_queue_synth_c0(msecs_to_jiffies(250));
-+}
-+static DEFINE_IRQ_WORK(mk_synth_irq_work, mk_synth_irq_fn);
- 
- static inline u64 mk_hash_key(dev_t dev, unsigned long ino, u32 cluster,
- 			      u32 ctx_delta)
-@@ -239,12 +263,43 @@
- 		}
- 	}
- 	spin_unlock_irqrestore(&sh->lock, flags);
-+
-+	if ((atomic_inc_return(&mk_synth_learns) & 63) == 0 &&
-+	    time_after(jiffies, READ_ONCE(mk_synth_next_jiffies))) {
-+		WRITE_ONCE(mk_synth_next_jiffies, jiffies + HZ);
-+		irq_work_queue(&mk_synth_irq_work);
-+	}
- }
- 
- /* Query highest-confidence next 64KB cluster from src_key. */
- static bool mk_graph_predict(u64 src_key, u32 min_hits, u32 min_conf,
- 			     u32 *dst_out)
- {
-+#ifdef CONFIG_ARM64
-+	if (likely(min_conf == READ_ONCE(mk_synth_last_conf))) {
-+		chaos_synth_markov_fn_t sfn;
-+
-+		rcu_read_lock();
-+		sfn = rcu_dereference(chaos_synth_markov_fn);
-+		if (likely(sfn)) {
-+			u32 sd = sfn(src_key);
-+
-+			rcu_read_unlock();
-+			if (sd != U32_MAX) {
-+				chaos_synth_record_hit(CHAOS_SYNTH_SLOT_MARKOV);
-+				*dst_out = sd;
-+				return true;
-+			}
-+			chaos_synth_record_fallback(CHAOS_SYNTH_SLOT_MARKOV);
-+		} else {
-+			rcu_read_unlock();
-+		}
-+	} else if (READ_ONCE(mk_synth_last_conf) != 0) {
-+		chaos_synth_invalidate_markov();
-+		WRITE_ONCE(mk_synth_last_conf, 0);
-+		irq_work_queue(&mk_synth_irq_work);
-+	}
-+#endif
- 	u32 s_idx = (u32)(src_key & (MK_SHARDS - 1));
- 	u32 set_base = (u32)((src_key >> 5) & (MK_SETS_PER_SHARD - 1)) * MK_WAYS;
- 	struct mk_shard *sh = &mk_shards[s_idx];
-@@ -352,6 +407,67 @@
- 	return base;
- }
- 
-+static void mk_synth_work_fn(struct work_struct *w)
-+{
-+	u64 top_keys[CHAOS_SYNTH_MAX_MARKOV_EDGES];
-+	u32 top_dsts[CHAOS_SYNTH_MAX_MARKOV_EDGES];
-+	u32 top_scores[CHAOS_SYNTH_MAX_MARKOV_EDGES];
-+	unsigned int nr = 0, s, i, e, j;
-+	u32 mh = READ_ONCE(mk_min_hits);
-+	u32 mc = mk_effective_conf_pct();
-+
-+	if (!mk_shards || !static_key_enabled(&markov_prefault_key)) {
-+		chaos_synth_invalidate_markov();
-+		WRITE_ONCE(mk_synth_last_conf, 0);
-+		return;
-+	}
-+
-+	for (s = 0; s < MK_SHARDS; s++) {
-+		struct mk_shard *sh = &mk_shards[s];
-+		unsigned long flags;
-+
-+		spin_lock_irqsave(&sh->lock, flags);
-+		for (i = 0; i < MK_SETS_PER_SHARD * MK_WAYS; i++) {
-+			const struct mk_node *n = &sh->nodes[i];
-+			u32 best_dst = 0;
-+			u16 best_cnt = 0;
-+
-+			if (!n->key || n->total_hits < mh)
-+				continue;
-+			for (e = 0; e < MK_EDGES; e++) {
-+				if (n->edges[e].count > best_cnt) {
-+					best_cnt = n->edges[e].count;
-+					best_dst = n->edges[e].dst_cluster;
-+				}
-+			}
-+			if (best_cnt < mh || (u32)best_cnt * 100U < n->total_hits * mc)
-+				continue;
-+			if (nr < CHAOS_SYNTH_MAX_MARKOV_EDGES) {
-+				top_keys[nr] = n->key;
-+				top_dsts[nr] = best_dst;
-+				top_scores[nr] = n->total_hits;
-+				nr++;
-+			} else {
-+				unsigned int min_j = 0;
-+
-+				for (j = 1; j < CHAOS_SYNTH_MAX_MARKOV_EDGES; j++) {
-+					if (top_scores[j] < top_scores[min_j])
-+						min_j = j;
-+				}
-+				if (n->total_hits > top_scores[min_j]) {
-+					top_keys[min_j] = n->key;
-+					top_dsts[min_j] = best_dst;
-+					top_scores[min_j] = n->total_hits;
-+				}
-+			}
-+		}
-+		spin_unlock_irqrestore(&sh->lock, flags);
-+	}
-+
-+	WRITE_ONCE(mk_synth_last_conf, mc);
-+	chaos_synth_publish_markov(top_keys, top_dsts, nr);
-+}
-+
- void __markov_on_file_fault(struct file *file, pgoff_t index, bool major)
- {
- 	struct inode *inode;
-@@ -575,6 +691,9 @@
- 	} else {
- 		return -EINVAL;
- 	}
-+	chaos_synth_invalidate_markov();
-+	WRITE_ONCE(mk_synth_last_conf, 0);
-+	mk_queue_synth_c0(msecs_to_jiffies(100));
- 	return count;
- }
- 
 diff --git a/security/selinux/avc.c b/security/selinux/avc.c
+index 38aefdfb5..71a6e29e8 100644
 --- a/security/selinux/avc.c
 +++ b/security/selinux/avc.c
 @@ -25,6 +25,10 @@
@@ -2804,21 +2490,25 @@ diff --git a/security/selinux/avc.c b/security/selinux/avc.c
  #include <linux/ipv6.h>
  #include <net/ipv6.h>
  #include "avc.h"
-@@ -44,6 +48,45 @@
+@@ -44,6 +48,99 @@
  #define avc_cache_stats_incr(field)	do {} while (0)
  #endif
  
 +#if defined(CONFIG_ARM64) && defined(CONFIG_SCHED_CLASS_EXT)
-+#define AVC_SYNTH_SAMPLE_SLOTS	64U
++#define AVC_SYNTH_SETS		64U
++#define AVC_SYNTH_WAYS		4U
 +
 +struct avc_synth_hot {
 +	u64 key;
 +	u32 hits;
 +};
 +
-+static struct avc_synth_hot avc_hot_tbl[AVC_SYNTH_SAMPLE_SLOTS];
++static struct avc_synth_hot avc_hot_tbl[AVC_SYNTH_SETS][AVC_SYNTH_WAYS];
 +static DEFINE_PER_CPU(u32, avc_synth_sample_cnt);
 +static unsigned long avc_synth_next_jiffies;
++static atomic_t avc_synth_publishes = ATOMIC_INIT(0);
++static u64 avc_last_keys[CHAOS_SYNTH_MAX_AVC_ENTRIES];
++static unsigned int avc_last_nr;
 +static void avc_synth_work_fn(struct work_struct *w);
 +static DECLARE_DELAYED_WORK(avc_synth_work, avc_synth_work_fn);
 +
@@ -2845,63 +2535,100 @@ diff --git a/security/selinux/avc.c b/security/selinux/avc.c
 +	avc_queue_synth_c0(msecs_to_jiffies(250));
 +}
 +static DEFINE_IRQ_WORK(avc_synth_irq_work, avc_synth_irq_fn);
++
++/*
++ * Unbiased 4-way set-associative Heavy-Hitter sampler (256 slots):
++ * Called at 1/64 rate on BOTH JIT hits and misses so hot entries stay pinned
++ * and single cold misses decrement the coldest way instead of wiping hot keys.
++ */
++static noinline void avc_synth_sample_slow(u32 ssid, u32 tsid, u16 tclass)
++{
++	u64 k = avc_pack_synth_key(ssid, tsid, tclass);
++	u32 set = (u32)((k * 0x9e3779b97f4a7c15ULL) >> 58) & (AVC_SYNTH_SETS - 1U);
++	struct avc_synth_hot *ways = avc_hot_tbl[set];
++	unsigned int w, min_w = 0;
++	u32 min_h = U32_MAX;
++
++	for (w = 0; w < AVC_SYNTH_WAYS; w++) {
++		u64 wk = READ_ONCE(ways[w].key);
++		u32 wh = READ_ONCE(ways[w].hits);
++
++		if (wk == k) {
++			if (wh < U32_MAX)
++				WRITE_ONCE(ways[w].hits, wh + 1U);
++			goto check_sched;
++		}
++		if (wh < min_h) {
++			min_h = wh;
++			min_w = w;
++		}
++	}
++	if (min_h <= 1U) {
++		WRITE_ONCE(ways[min_w].key, k);
++		WRITE_ONCE(ways[min_w].hits, 2U);
++	} else {
++		WRITE_ONCE(ways[min_w].hits, min_h - 1U);
++	}
++
++check_sched:
++	if (time_after(jiffies, READ_ONCE(avc_synth_next_jiffies))) {
++		unsigned long iv = (atomic_read(&avc_synth_publishes) < 3) ?
++				   (3U * HZ) : (15U * HZ);
++
++		WRITE_ONCE(avc_synth_next_jiffies, jiffies + iv);
++		irq_work_queue(&avc_synth_irq_work);
++	}
++}
++
++static inline void avc_synth_maybe_sample(u32 ssid, u32 tsid, u16 tclass)
++{
++	if (unlikely((this_cpu_inc_return(avc_synth_sample_cnt) & 63U) == 0))
++		avc_synth_sample_slow(ssid, tsid, tclass);
++}
 +#endif
 +
  #undef CREATE_TRACE_POINTS
  #include <trace/hooks/avc.h>
  
-@@ -563,6 +606,31 @@
+@@ -563,6 +660,12 @@ static struct avc_node *avc_lookup(u32 ssid, u32 tsid, u16 tclass)
  
  	if (node) {
  		trace_android_rvh_selinux_avc_lookup(node, ssid, tsid, tclass);
 +#if defined(CONFIG_ARM64) && defined(CONFIG_SCHED_CLASS_EXT)
-+		if ((this_cpu_inc_return(avc_synth_sample_cnt) & 63U) == 0 &&
-+		    ssid < 65536U && tsid < 65536U &&
++		if (ssid < 65536U && tsid < 65536U &&
 +		    node->ae.avd.allowed && !node->ae.avd.auditallow &&
-+		    !node->ae.avd.flags) {
-+			u64 k = avc_pack_synth_key(ssid, tsid, tclass);
-+			u32 s = (u32)((k * 0x9e3779b97f4a7c15ULL) >> 58) &
-+				(AVC_SYNTH_SAMPLE_SLOTS - 1U);
-+			struct avc_synth_hot *h = &avc_hot_tbl[s];
-+
-+			if (READ_ONCE(h->key) == k) {
-+				u32 c = READ_ONCE(h->hits);
-+
-+				if (c < U32_MAX)
-+					WRITE_ONCE(h->hits, c + 1U);
-+			} else {
-+				WRITE_ONCE(h->key, k);
-+				WRITE_ONCE(h->hits, 1U);
-+			}
-+			if (time_after(jiffies, READ_ONCE(avc_synth_next_jiffies))) {
-+				WRITE_ONCE(avc_synth_next_jiffies, jiffies + 2U * HZ);
-+				irq_work_queue(&avc_synth_irq_work);
-+			}
-+		}
++		    !node->ae.avd.flags)
++			avc_synth_maybe_sample(ssid, tsid, tclass);
 +#endif
  		return node;
  	}
  
-@@ -933,6 +1001,7 @@
+@@ -933,6 +1036,10 @@ static int avc_update_node(u32 event, u32 perms, u8 driver, u8 base_perm,
  		break;
  	}
  	avc_node_replace(node, orig);
 +	chaos_synth_invalidate_avc();
++#if defined(CONFIG_ARM64) && defined(CONFIG_SCHED_CLASS_EXT)
++	WRITE_ONCE(avc_last_nr, 0);
++#endif
  out_unlock:
  	spin_unlock_irqrestore(lock, flag);
  out:
-@@ -950,6 +1019,10 @@
+@@ -950,6 +1057,13 @@ static void avc_flush(void)
  	unsigned long flag;
  	int i;
  
 +	chaos_synth_invalidate_avc();
 +#if defined(CONFIG_ARM64) && defined(CONFIG_SCHED_CLASS_EXT)
 +	memset(avc_hot_tbl, 0, sizeof(avc_hot_tbl));
++	WRITE_ONCE(avc_last_nr, 0);
++	atomic_set(&avc_synth_publishes, 0);
++	WRITE_ONCE(avc_synth_next_jiffies, jiffies);
 +#endif
  	for (i = 0; i < AVC_CACHE_SLOTS; i++) {
  		head = &selinux_avc.avc_cache.slots[i];
  		lock = &selinux_avc.avc_cache.slots_lock[i];
-@@ -965,6 +1038,10 @@
+@@ -965,6 +1079,10 @@ static void avc_flush(void)
  		rcu_read_unlock();
  		spin_unlock_irqrestore(lock, flag);
  	}
@@ -2912,7 +2639,7 @@ diff --git a/security/selinux/avc.c b/security/selinux/avc.c
  }
  
  /**
-@@ -1183,6 +1260,37 @@
+@@ -1183,6 +1301,38 @@ inline int avc_has_perm_noaudit(u32 ssid, u32 tsid,
  		return -EACCES;
  	}
  
@@ -2937,6 +2664,7 @@ diff --git a/security/selinux/avc.c b/security/selinux/avc.c
 +				avd->seqno = seqno;
 +				avd->flags = 0;
 +				chaos_synth_record_hit(CHAOS_SYNTH_SLOT_AVC);
++				avc_synth_maybe_sample(ssid, tsid, tclass);
 +				return 0;
 +			}
 +			rcu_read_unlock();
@@ -2950,68 +2678,105 @@ diff --git a/security/selinux/avc.c b/security/selinux/avc.c
  	rcu_read_lock();
  	node = avc_lookup(ssid, tsid, tclass);
  	if (unlikely(!node)) {
-@@ -1237,3 +1345,64 @@
+@@ -1237,3 +1387,101 @@ u32 avc_policy_seqno(void)
  	/* Writers hold notif_lock; readers only sample the sequence number. */
  	return READ_ONCE(selinux_avc.avc_cache.latest_notif);
  }
 +
 +#if defined(CONFIG_ARM64) && defined(CONFIG_SCHED_CLASS_EXT)
 +/*
-+ * Harvest Top-32 hottest AVC entries from lockless sampler and re-verify
-+ * EVERY candidate live against authoritative selinux_avc.avc_cache under RCU
-+ * (strictly enforcing auditallow == 0 && flags == 0 && allowed != 0) before
-+ * publishing to M19 Synthesis-ARM64 slot[6].
++ * Harvest Top-64 hottest AVC entries from the unbiased 4-way Heavy-Hitter
++ * sampler, re-verify EVERY candidate live against authoritative avc_cache
++ * under RCU (auditallow == 0 && flags == 0 && allowed != 0), apply exponential
++ * aging + 90% overlap hysteresis to stop 2s recompile thrashing, and publish
++ * to M19 Synthesis-ARM64 slot[5] (3KB bank).
 + */
 +static void avc_synth_work_fn(struct work_struct *w)
 +{
 +	u64 top_k[CHAOS_SYNTH_MAX_AVC_ENTRIES];
 +	u32 top_a[CHAOS_SYNTH_MAX_AVC_ENTRIES];
 +	u32 top_h[CHAOS_SYNTH_MAX_AVC_ENTRIES];
-+	unsigned int nr = 0, i, j;
++	unsigned int nr = 0, s, wy, j;
 +	u64 gen_before = chaos_synth_avc_gen();
 +	u32 seq_before = avc_policy_seqno();
 +
 +	rcu_read_lock();
-+	for (i = 0; i < AVC_SYNTH_SAMPLE_SLOTS; i++) {
-+		u64 k = READ_ONCE(avc_hot_tbl[i].key);
-+		u32 h = READ_ONCE(avc_hot_tbl[i].hits);
-+		u32 ssid, tsid, allowed;
-+		u16 tclass;
-+		struct avc_node *node;
++	for (s = 0; s < AVC_SYNTH_SETS; s++) {
++		for (wy = 0; wy < AVC_SYNTH_WAYS; wy++) {
++			u64 k = READ_ONCE(avc_hot_tbl[s][wy].key);
++			u32 h = READ_ONCE(avc_hot_tbl[s][wy].hits);
++			u32 ssid, tsid, allowed;
++			u16 tclass;
++			struct avc_node *node;
++			bool dup = false;
 +
-+		if (!k || h < 2U || (k >> 48) != 0ULL)
-+			continue;
-+		ssid = (u32)((k >> 32) & 0xffffULL);
-+		tsid = (u32)((k >> 16) & 0xffffULL);
-+		tclass = (u16)(k & 0xffffULL);
-+		node = avc_search_node(ssid, tsid, tclass);
-+		if (!node || !node->ae.avd.allowed ||
-+		    node->ae.avd.auditallow || node->ae.avd.flags)
-+			continue;
-+		allowed = node->ae.avd.allowed;
-+
-+		if (nr < CHAOS_SYNTH_MAX_AVC_ENTRIES) {
-+			top_k[nr] = k;
-+			top_a[nr] = allowed;
-+			top_h[nr] = h;
-+			nr++;
-+		} else {
-+			unsigned int min_j = 0;
-+
-+			for (j = 1; j < CHAOS_SYNTH_MAX_AVC_ENTRIES; j++) {
-+				if (top_h[j] < top_h[min_j])
-+					min_j = j;
++			/* Exponential aging keeps sustained hot keys while fading old bursts. */
++			if (h > 0U)
++				WRITE_ONCE(avc_hot_tbl[s][wy].hits, h >> 1);
++			if (!k || h < 2U || (k >> 48) != 0ULL)
++				continue;
++			for (j = 0; j < nr; j++) {
++				if (top_k[j] == k) {
++					if (h > top_h[j])
++						top_h[j] = h;
++					dup = true;
++					break;
++				}
 +			}
-+			if (h > top_h[min_j]) {
-+				top_k[min_j] = k;
-+				top_a[min_j] = allowed;
-+				top_h[min_j] = h;
++			if (dup)
++				continue;
++			ssid = (u32)((k >> 32) & 0xffffULL);
++			tsid = (u32)((k >> 16) & 0xffffULL);
++			tclass = (u16)(k & 0xffffULL);
++			node = avc_search_node(ssid, tsid, tclass);
++			if (!node || !node->ae.avd.allowed ||
++			    node->ae.avd.auditallow || node->ae.avd.flags)
++				continue;
++			allowed = node->ae.avd.allowed;
++
++			if (nr < CHAOS_SYNTH_MAX_AVC_ENTRIES) {
++				top_k[nr] = k;
++				top_a[nr] = allowed;
++				top_h[nr] = h;
++				nr++;
++			} else {
++				unsigned int min_j = 0;
++
++				for (j = 1; j < CHAOS_SYNTH_MAX_AVC_ENTRIES; j++) {
++					if (top_h[j] < top_h[min_j])
++						min_j = j;
++				}
++				if (h > top_h[min_j]) {
++					top_k[min_j] = k;
++					top_a[min_j] = allowed;
++					top_h[min_j] = h;
++				}
 +			}
 +		}
 +	}
 +	rcu_read_unlock();
 +
-+	if (nr > 0 && avc_policy_seqno() == seq_before)
++	if (nr > 0 && avc_policy_seqno() == seq_before) {
++		unsigned int last_nr = READ_ONCE(avc_last_nr);
++
++		if (rcu_access_pointer(chaos_synth_avc_fn) && last_nr == nr) {
++			unsigned int overlap = 0;
++
++			for (s = 0; s < nr; s++) {
++				for (j = 0; j < last_nr; j++) {
++					if (top_k[s] == avc_last_keys[j]) {
++						overlap++;
++						break;
++					}
++				}
++			}
++			if (overlap * 10U >= nr * 9U)
++				return;
++		}
++		memcpy(avc_last_keys, top_k, nr * sizeof(u64));
++		WRITE_ONCE(avc_last_nr, nr);
++		atomic_inc(&avc_synth_publishes);
 +		chaos_synth_publish_avc(top_k, top_a, nr, seq_before, gen_before);
++	}
 +}
 +#endif

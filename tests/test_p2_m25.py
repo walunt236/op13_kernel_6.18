@@ -157,6 +157,12 @@ class TestM25DeclarativeSynthMap(unittest.TestCase):
         self.assertIn("CHAOS_SYNTH_DEFINE_MAP(selinux_sidtab,", self.text)
         self.assertIn("chaos_synth_map_invalidate(&selinux_sidtab);", self.text)
         self.assertIn("raw_spin_trylock_irqsave(&sidtab_synth_lock", self.text)
+        # Verify same-KV deduplication, Dekker key-selective invalidation, and unbiased 4-way sidtab sampler
+        self.assertIn("chaos_synth_map_invalidate_key(", self.text)
+        self.assertIn("!memcmp(csm_slots[map->slot_idx].last_kv, kv,", self.text)
+        self.assertIn("SIDTAB_SYNTH_SETS", self.text)
+        self.assertIn("SIDTAB_SYNTH_WAYS", self.text)
+        self.assertEqual(self.text.count("sidtab_synth_sample(s, sid, entry);"), 2)
 
 
 if __name__ == "__main__":
