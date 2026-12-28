@@ -48,6 +48,12 @@ class TestM26P3KernelPatch(unittest.TestCase):
         self.assertIn("mutex_trylock(&sparse_irq_lock)", self.text)
         self.assertIn("desc->kstat_irqs->cnt", self.text)
         self.assertNotIn("irq_synth_sample_cnt", self.text, "irq_to_desc hot path must have zero sampler overhead")
+        # Regression guard: mt_for_each() advances irq to mas.last + 1 BEFORE loop body!
+        self.assertIn("unsigned long irq = 0;", self.text)
+        self.assertIn("real_irq = irq_desc_get_irq(desc);", self.text)
+        self.assertIn("mtree_load(&sparse_irqs, real_irq) != desc", self.text)
+        self.assertNotIn("top_k[nr] = irq;", self.text)
+        self.assertNotIn("top_k[min_j] = irq;", self.text)
         # Verify mas_erase precedes chaos_synth_map_invalidate in delete_irq_desc
         fn_block = self.text.split("static void delete_irq_desc(unsigned int irq)", 1)[1][:450]
         self.assertLess(
@@ -57,6 +63,7 @@ class TestM26P3KernelPatch(unittest.TestCase):
 
     def test_memcg_id_map_post_xa_erase_invalidation(self):
         self.assertIn("CHAOS_SYNTH_DEFINE_MAP(memcg_id_map,", self.text)
+        self.assertIn("READ_ONCE(memcg->id.id) != idx", self.text)
         fn_block = self.text.split("static void mem_cgroup_id_remove(struct mem_cgroup *memcg)", 1)[1][:450]
         self.assertLess(
             fn_block.index("xa_erase(&mem_cgroup_ids, memcg->id.id);"),

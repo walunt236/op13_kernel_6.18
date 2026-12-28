@@ -255,7 +255,7 @@ index 36fad74..09b31f2 100644
  
  #include "internals.h"
  
-@@ -202,10 +204,116 @@ static void irq_insert_desc(unsigned int irq, struct irq_desc *desc)
+@@ -202,10 +204,125 @@ static void irq_insert_desc(unsigned int irq, struct irq_desc *desc)
  	WARN_ON(mas_store_gfp(&mas, desc, GFP_KERNEL) != 0);
  }
  
@@ -300,7 +300,7 @@ index 36fad74..09b31f2 100644
 +{
 +	u64 top_k[32], top_v[32], top_h[32];
 +	struct irq_desc *desc;
-+	unsigned long irq;
++	unsigned long irq = 0;
 +	unsigned int nr = 0, j;
 +	u64 gen;
 +
@@ -310,16 +310,25 @@ index 36fad74..09b31f2 100644
 +		return;
 +	}
 +	gen = chaos_synth_map_gen(&irq_desc_hot);
++	/*
++	 * NOTE: mt_for_each() uses mt_find(), which advances `irq` to
++	 * mas.last + 1 BEFORE entering the loop body. Always key on the
++	 * authoritative desc->irq_data.irq and cross-check mtree_load().
++	 */
 +	mt_for_each(&sparse_irqs, desc, irq, nr_irqs) {
++		unsigned int real_irq;
 +		u64 cnt;
 +
-+		if (!desc || irq == 0)
++		if (!desc)
++			continue;
++		real_irq = irq_desc_get_irq(desc);
++		if (real_irq == 0 || mtree_load(&sparse_irqs, real_irq) != desc)
 +			continue;
 +		cnt = irq_synth_total_irqs(desc);
 +		if (cnt == 0)
 +			continue;
 +		if (nr < ARRAY_SIZE(top_k)) {
-+			top_k[nr] = irq;
++			top_k[nr] = real_irq;
 +			top_v[nr] = (u64)(uintptr_t)desc;
 +			top_h[nr] = cnt;
 +			nr++;
@@ -331,7 +340,7 @@ index 36fad74..09b31f2 100644
 +					min_j = j;
 +			}
 +			if (cnt > top_h[min_j]) {
-+				top_k[min_j] = irq;
++				top_k[min_j] = real_irq;
 +				top_v[min_j] = (u64)(uintptr_t)desc;
 +				top_h[min_j] = cnt;
 +			}
@@ -372,7 +381,7 @@ index 36fad74..09b31f2 100644
  }
  
  #ifdef CONFIG_SPARSE_IRQ
-@@ -418,6 +526,15 @@ static void irq_sysfs_del(struct irq_desc *desc) {}
+@@ -418,6 +535,15 @@ static void irq_sysfs_del(struct irq_desc *desc) {}
  
  struct irq_desc *irq_to_desc(unsigned int irq)
  {
@@ -401,7 +410,7 @@ index c680eab..6eb10d9 100644
  #include <linux/pagemap.h>
  #include <linux/pagevec.h>
  #include <linux/vm_event_item.h>
-@@ -3685,12 +3687,83 @@ static void memcg_wb_domain_size_changed(struct mem_cgroup *memcg)
+@@ -3685,12 +3687,84 @@ static void memcg_wb_domain_size_changed(struct mem_cgroup *memcg)
  #define MEM_CGROUP_ID_MAX	((1UL << MEM_CGROUP_ID_SHIFT) - 1)
  static DEFINE_XARRAY_ALLOC1(mem_cgroup_ids);
  
@@ -446,7 +455,8 @@ index c680eab..6eb10d9 100644
 +	rcu_read_lock();
 +	gen = chaos_synth_map_gen(&memcg_id_map);
 +	xa_for_each(&mem_cgroup_ids, idx, memcg) {
-+		if (!memcg || idx == 0)
++		if (!memcg || idx == 0 ||
++		    (unsigned long)READ_ONCE(memcg->id.id) != idx)
 +			continue;
 +		if (nr >= ARRAY_SIZE(keys))
 +			break;
@@ -485,7 +495,7 @@ index c680eab..6eb10d9 100644
  	}
  }
  
-@@ -3742,6 +3815,14 @@ struct mem_cgroup *mem_cgroup_id_get_online(struct mem_cgroup *memcg)
+@@ -3742,6 +3816,14 @@ struct mem_cgroup *mem_cgroup_id_get_online(struct mem_cgroup *memcg)
  struct mem_cgroup *mem_cgroup_from_id(unsigned short id)
  {
  	WARN_ON_ONCE(!rcu_read_lock_held());
@@ -500,7 +510,7 @@ index c680eab..6eb10d9 100644
  	return xa_load(&mem_cgroup_ids, id);
  }
  EXPORT_SYMBOL_GPL(mem_cgroup_from_id);
-@@ -4072,6 +4153,9 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
+@@ -4072,6 +4154,9 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
  	 * regular ID destruction during offlining.
  	 */
  	xa_store(&mem_cgroup_ids, memcg->id.id, memcg, GFP_KERNEL);
