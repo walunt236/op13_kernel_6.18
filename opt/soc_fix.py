@@ -459,7 +459,9 @@ for _edit in (
     ("drivers/clk/qcom/gdsc.c", _GDSC,
      "\tsc->pd.flags |= GENPD_FLAG_NO_STAY_ON;\t/* op13: 6.18 stay_on fix */\n" + _GDSC,
      "GENPD_FLAG_NO_STAY_ON"),
-    # upstream/dev 219eae2: avoid double qdss clock disable on AMBA CoreSight funnel/replicator
+    # upstream/dev 219eae2 + op13 s2idle fix: avoid double qdss clock disable on AMBA CoreSight
+    # funnel/replicator/stm AND prevent PM core smart_suspend from marking 10963000.funnel active
+    # during s2idle resume without re-enabling AMBA pcdev->pclk (fixes 900+ qdss WARN floods).
     ("drivers/hwtracing/coresight/coresight-funnel.c",
      "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
      "\tif (IS_ERR(drvdata->pclk))\n"
@@ -470,7 +472,27 @@ for _edit in (
      "\t\t\treturn -ENODEV;\n"
      "\t}\n",
      "AMBA bus already manages pcdev->pclk"),
+    ("drivers/hwtracing/coresight/coresight-funnel.c",
+     "static const struct dev_pm_ops funnel_dev_pm_ops = {\n"
+     "\tSET_RUNTIME_PM_OPS(funnel_runtime_suspend, funnel_runtime_resume, NULL)\n"
+     "};\n",
+     "static const struct dev_pm_ops funnel_dev_pm_ops = {\n"
+     "\tSET_RUNTIME_PM_OPS(funnel_runtime_suspend, funnel_runtime_resume, NULL)\n"
+     "\t/* op13: keep suspended AMBA funnel suspended across s2idle (no unmatched qdss disable) */\n"
+     "\tSET_NOIRQ_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)\n"
+     "};\n",
+     "pm_runtime_force_suspend"),
     ("drivers/hwtracing/coresight/coresight-replicator.c",
+     "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\tif (IS_ERR(drvdata->pclk))\n"
+     "\t\treturn -ENODEV;\n",
+     "\tif (dev_is_platform(dev)) {\t/* op13: AMBA bus already manages pcdev->pclk (qdss) */\n"
+     "\t\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+     "\t\tif (IS_ERR(drvdata->pclk))\n"
+     "\t\t\treturn -ENODEV;\n"
+     "\t}\n",
+     "AMBA bus already manages pcdev->pclk"),
+    ("drivers/hwtracing/coresight/coresight-stm.c",
      "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
      "\tif (IS_ERR(drvdata->pclk))\n"
      "\t\treturn -ENODEV;\n",

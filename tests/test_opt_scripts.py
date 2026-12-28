@@ -207,8 +207,16 @@ class TestSocFix(unittest.TestCase):
                 "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
                 "\tif (IS_ERR(drvdata->pclk))\n"
                 "\t\treturn -ENODEV;\n"
+                "static const struct dev_pm_ops funnel_dev_pm_ops = {\n"
+                "\tSET_RUNTIME_PM_OPS(funnel_runtime_suspend, funnel_runtime_resume, NULL)\n"
+                "};\n"
             ),
             "drivers/hwtracing/coresight/coresight-replicator.c": (
+                "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
+                "\tif (IS_ERR(drvdata->pclk))\n"
+                "\t\treturn -ENODEV;\n"
+            ),
+            "drivers/hwtracing/coresight/coresight-stm.c": (
                 "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
                 "\tif (IS_ERR(drvdata->pclk))\n"
                 "\t\treturn -ENODEV;\n"
@@ -259,7 +267,7 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 22 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 24 edits applied", r1.stdout)
                 self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
                 self.assertIn("WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);", (root / "drivers/soc/qcom/llcc_heuristics.c").read_text())
                 dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()
@@ -267,7 +275,10 @@ class TestSocFix(unittest.TestCase):
                 self.assertNotIn("proactive DDR/LLCC boost", dcvs)
                 self.assertIn("WRITE_ONCE(chaos_dcvs_fp_kick_fn, chaos_dcvs_fp_apply);", dcvs)
                 self.assertIn("op13 M18: cap bwmon secondary DDR spike", dcvs)
-                self.assertIn("AMBA bus already manages pcdev->pclk", (root / "drivers/hwtracing/coresight/coresight-funnel.c").read_text())
+                funnel_txt = (root / "drivers/hwtracing/coresight/coresight-funnel.c").read_text()
+                self.assertIn("AMBA bus already manages pcdev->pclk", funnel_txt)
+                self.assertIn("SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)", funnel_txt)
+                self.assertIn("AMBA bus already manages pcdev->pclk", (root / "drivers/hwtracing/coresight/coresight-stm.c").read_text())
                 self.assertIn("op13_rpmh_regulator_sync_state", (root / "drivers/regulator/rpmh-regulator.c").read_text())
                 self.assertIn("GENPD_FLAG_NO_STAY_ON", (root / "drivers/clk/qcom/gdsc.c").read_text())
                 self.assertIn("of_device_is_available(node)", (root / "drivers/remoteproc/qcom_q6v5_pas.c").read_text())

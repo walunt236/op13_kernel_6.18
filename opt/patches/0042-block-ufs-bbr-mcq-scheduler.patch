@@ -14,7 +14,7 @@ diff --git a/block/ufs_bbr.c b/block/ufs_bbr.c
 new file mode 100644
 --- /dev/null
 +++ b/block/ufs_bbr.c
-@@ -0,0 +1,698 @@
+@@ -0,0 +1,709 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * ufs_bbr - UFS 4.0 MCQ physical-aware block I/O scheduler (M4).
@@ -460,17 +460,6 @@ new file mode 100644
 +		u64 rtt = (issue && now > issue) ? (now - issue) : 0;
 +
 +		if (rtt >= 10000ULL && rtt <= 200ULL * NSEC_PER_MSEC) {
-+			/* Windowed min read RTT (resets every 10s so aging drift never sticks). */
-+			if (!ub->min_rd_rtt_ns || rtt < ub->min_rd_rtt_ns ||
-+			    (now > ub->min_rd_rtt_ts &&
-+			     (now - ub->min_rd_rtt_ts) >= UB_RTT_WIN_NS)) {
-+				ub->min_rd_rtt_ns = rtt;
-+				ub->min_rd_rtt_ts = max(ub->min_rd_rtt_ts, now);
-+			}
-+			ub->ewma_rd_rtt_ns = ub->ewma_rd_rtt_ns
-+				? ((ub->ewma_rd_rtt_ns * 7ULL + rtt) >> 3)
-+				: rtt;
-+
 +			/* Estimate delivery bandwidth (KB/s) on >=16KB reads. */
 +			if (bytes >= 16384ULL) {
 +				u64 bw = div64_u64(bytes * 1000000ULL,
@@ -481,16 +470,38 @@ new file mode 100644
 +			}
 +
 +			/*
-+			 * BBR queue-depth control law:
-+			 *  - RTT > 1.5x min_rtt => queue standing delay detected -> shrink write_cwnd
-+			 *  - RTT <= 1.25x min_rtt => clean UFS channel -> probe write_cwnd upward
++			 * Restrict BBR RTT tracking to <=32KB reads so 512KB-1MB sequential
++			 * transfers never inflate ewma_rd_rtt against 4KB cached min_rd_rtt.
 +			 */
-+			if (ub->ewma_rd_rtt_ns > (ub->min_rd_rtt_ns * 3ULL) >> 1) {
-+				if (ub->write_cwnd > ub->min_write_depth)
-+					ub->write_cwnd--;
-+			} else if (ub->ewma_rd_rtt_ns <= (ub->min_rd_rtt_ns * 5ULL) >> 2) {
-+				if (ub->write_cwnd < ub->max_write_depth)
-+					ub->write_cwnd++;
++			if (bytes <= 32768ULL) {
++				unsigned int wr_inflight = ub->inflight[UB_LANE_SYNC_WRITE] +
++							   ub->inflight[UB_LANE_BG_WRITE];
++
++				/* Windowed min read RTT (resets every 10s so aging drift never sticks). */
++				if (!ub->min_rd_rtt_ns || rtt < ub->min_rd_rtt_ns ||
++				    (now > ub->min_rd_rtt_ts &&
++				     (now - ub->min_rd_rtt_ts) >= UB_RTT_WIN_NS)) {
++					ub->min_rd_rtt_ns = rtt;
++					ub->min_rd_rtt_ts = max(ub->min_rd_rtt_ts, now);
++				}
++				ub->ewma_rd_rtt_ns = ub->ewma_rd_rtt_ns
++					? ((ub->ewma_rd_rtt_ns * 7ULL + rtt) >> 3)
++					: rtt;
++
++				/*
++				 * BBR queue-depth control law:
++				 *  - Only shrink write_cwnd when concurrent writes are inflight
++				 *    AND RTT > 2.0x min_rtt (real write-induced standing delay).
++				 *  - Probe write_cwnd upward when RTT <= 1.5x min_rtt.
++				 */
++				if (wr_inflight > 0 &&
++				    ub->ewma_rd_rtt_ns > (ub->min_rd_rtt_ns << 1)) {
++					if (ub->write_cwnd > ub->min_write_depth)
++						ub->write_cwnd--;
++				} else if (ub->ewma_rd_rtt_ns <= (ub->min_rd_rtt_ns * 3ULL) >> 1) {
++					if (ub->write_cwnd < ub->max_write_depth)
++						ub->write_cwnd++;
++				}
 +			}
 +		}
 +	}

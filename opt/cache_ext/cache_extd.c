@@ -228,15 +228,28 @@ static void read_movable_orders(uint32_t *order2_out, uint32_t *order4_out)
 		if (!p)
 			p = strstr(line, "type Movable");
 		if (p) {
-			unsigned int o[11] = { 0 };
-			int n;
+			unsigned long o[11] = { 0 };
+			int n = 0;
 
 			p = strstr(p, "Movable");
 			if (!p)
 				continue;
-			n = sscanf(p + 7, "%u %u %u %u %u %u %u %u %u %u %u",
-				   &o[0], &o[1], &o[2], &o[3], &o[4], &o[5],
-				   &o[6], &o[7], &o[8], &o[9], &o[10]);
+			p += 7;
+			/* Linux 6.18 /proc/pagetypeinfo prints ">100000" when free count exceeds 100k. */
+			while (*p && n < 11) {
+				while (*p == ' ' || *p == '\t')
+					p++;
+				if (!*p || *p == '\n')
+					break;
+				if (*p == '>')
+					p++;
+				char *end = NULL;
+				unsigned long v = strtoul(p, &end, 10);
+				if (end == p)
+					break;
+				o[n++] = v;
+				p = end;
+			}
 			if (n >= 5) {
 				sum_o2 += o[2];
 				for (int k = 4; k < n && k <= 10; k++)

@@ -172,6 +172,20 @@ pub fn next_arc_corner_up(arc_corners: &[u16], cur_uv: u16, orig_vlvl: u16) -> u
     orig_vlvl
 }
 
+/// Enforce monotonic V/F ordering (lvl 0 = highest freq -> lvl N-1 = lowest freq):
+/// a higher frequency level must never run at a lower ARC corner than a lower frequency.
+pub fn enforce_monotonic_shadow(table: &mut [u16], levels: &[GpuUvLevel]) {
+    if table.len() < 2 || table.len() != levels.len() {
+        return;
+    }
+    for i in (0..table.len() - 1).rev() {
+        let floor = table[i + 1];
+        if table[i] < floor {
+            table[i] = floor.min(levels[i].orig_vlvl);
+        }
+    }
+}
+
 pub fn format_shadow_table(table: &[u16]) -> String {
     table
         .iter()
@@ -282,6 +296,7 @@ impl ShadowGpuSurfer {
             if s.learned_shadow.len() != s.cached_levels.len() && s.shadow_enabled {
                 s.learned_shadow = s.cached_levels.iter().map(|l| l.uv_vlvl).collect();
             }
+            enforce_monotonic_shadow(&mut s.learned_shadow, &s.cached_levels);
         }
         s
     }
@@ -360,6 +375,7 @@ impl ShadowGpuSurfer {
                             lvl.orig_vlvl,
                         );
                         self.learned_shadow[idx] = new_vlvl;
+                        enforce_monotonic_shadow(&mut self.learned_shadow, &self.cached_levels);
                         let any_uv_left = self
                             .cached_levels
                             .iter()
@@ -741,6 +757,19 @@ mod tests {
         let rb3 = parse_gpu_uv_snapshot(&sample_sysfs(false, false, 3, 416, 384));
         assert_eq!(s.decide(12_000_000_000, Some(&rb3), 36.0, 40, 1100, true), None);
         assert_eq!(s.decide(20_000_000_000, None, 35.0, 20, 900, true), None);
+    }
+
+    #[test]
+    fn test_m22_monotonic_shadow_floor_enforced() {
+        let levels = vec![
+            GpuUvLevel { idx: 0, freq_mhz: 734, orig_vlvl: 192, cur_vlvl: 192, uv_vlvl: 144 },
+            GpuUvLevel { idx: 1, freq_mhz: 660, orig_vlvl: 144, cur_vlvl: 144, uv_vlvl: 128 },
+            GpuUvLevel { idx: 2, freq_mhz: 607, orig_vlvl: 128, cur_vlvl: 128, uv_vlvl: 64 },
+            GpuUvLevel { idx: 3, freq_mhz: 525, orig_vlvl: 80, cur_vlvl: 80, uv_vlvl: 80 },
+        ];
+        let mut table = vec![144, 128, 64, 80];
+        enforce_monotonic_shadow(&mut table, &levels);
+        assert_eq!(table, vec![144, 128, 80, 80]);
     }
 
     #[test]
