@@ -225,6 +225,24 @@ edit("drivers/nvmem/core.c",
      "\t\t\t    info.nbits < 1) {\n",
      done="op13: bits past reg")
 
+# android17-6.18-lts 9a2b741e3 added nvmem_reg_{read,write} OOB checks against
+# nvmem->size, but qcom-spmi-sdam leaves config.size == 0 (all 12 spmi_sdam0..11
+# validate 0x40..0x40+size-1 and PBS triggers 0xE5/0xE6 in sdam_is_valid).
+# Guard with nvmem->size != 0 so sized nvmem devices keep OOB protection while
+# unsized providers like qcom-spmi-sdam do not fail every access with -ERANGE.
+_nvmem_t = _rw("drivers/nvmem/core.c")
+_nvmem_oob = "\tif (offset > nvmem->size || bytes > nvmem->size - offset)\n\t\treturn -ERANGE;\n"
+_nvmem_guarded = (
+    "\t/* op13: allow unsized providers (qcom-spmi-sdam, size=0) to validate in reg_read/write (opt/common_fix.py) */\n"
+    "\tif (nvmem->size && (offset > nvmem->size || bytes > nvmem->size - offset))\n"
+    "\t\treturn -ERANGE;\n"
+)
+if "op13: allow unsized providers" not in _nvmem_t and _nvmem_oob in _nvmem_t:
+    if _nvmem_t.count(_nvmem_oob) != 2:
+        sys.exit(f"common_fix: drivers/nvmem/core.c: expected 2 nvmem->size OOB checks, found {_nvmem_t.count(_nvmem_oob)}")
+    _rw("drivers/nvmem/core.c", _nvmem_t.replace(_nvmem_oob, _nvmem_guarded))
+    changed.append("drivers/nvmem/core.c")
+
 # M23: make AUDITSYSCALL selectable so opt/gki.conf can disable syscall audit hooks while keeping AUDIT=y for Android logd/SELinux
 edit("init/Kconfig",
      "config AUDITSYSCALL\n\tdef_bool y\n\tdepends on AUDIT && HAVE_ARCH_AUDITSYSCALL\n\tselect FSNOTIFY\n",

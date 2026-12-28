@@ -443,6 +443,10 @@ class TestCommonFix(unittest.TestCase):
                 "\t} while (read_seqcount_retry(&vtime->seqcount, seq));\n\n\treturn ret;\n}\n"
             ),
             "drivers/nvmem/core.c": (
+                "static int nvmem_reg_read(struct nvmem_device *nvmem, unsigned int offset, void *val, size_t bytes)\n{\n"
+                "\tif (offset > nvmem->size || bytes > nvmem->size - offset)\n\t\treturn -ERANGE;\n\treturn 0;\n}\n"
+                "static int nvmem_reg_write(struct nvmem_device *nvmem, unsigned int offset, void *val, size_t bytes)\n{\n"
+                "\tif (offset > nvmem->size || bytes > nvmem->size - offset)\n\t\treturn -ERANGE;\n\treturn 0;\n}\n"
                 "\t\t\tif (info.bit_offset >= BITS_PER_BYTE * info.bytes ||\n"
                 "\t\t\t    info.nbits < 1 ||\n"
                 "\t\t\t    info.bit_offset + info.nbits > BITS_PER_BYTE * info.bytes) {\n"
@@ -457,8 +461,10 @@ class TestCommonFix(unittest.TestCase):
             root = pathlib.Path(td)
             self._fixture(root)
             r1 = run_opt("common_fix.py", root)
-            self.assertIn("common_fix: 25 changes", r1.stdout)
-            self.assertIn("op13: bits past reg", (root / "drivers/nvmem/core.c").read_text())
+            self.assertIn("common_fix: 26 changes", r1.stdout)
+            nvmem_txt = (root / "drivers/nvmem/core.c").read_text()
+            self.assertIn("op13: bits past reg", nvmem_txt)
+            self.assertEqual(nvmem_txt.count("if (nvmem->size && (offset > nvmem->size || bytes > nvmem->size - offset))"), 2)
             self.assertIn('bool "Enable system-call auditing support"', (root / "init/Kconfig").read_text())
             cputime = (root / "kernel/sched/cputime.c").read_text()
             self.assertIn("EXPORT_SYMBOL_GPL(task_cputime);", cputime)
