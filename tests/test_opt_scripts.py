@@ -259,6 +259,79 @@ class TestSocFix(unittest.TestCase):
                 "\t\t\tufs_qcom_update_esi_affinity_mask(host, num_cqs);\n\n"
                 "\t\t/* Ensure the esi-mask only includes possible CPUs. */\n"
             ),
+            "drivers/soc/qcom/mpam/cpu_mpam.c": (
+                "#include <linux/sched/walt.h>\n"
+                "static void cpu_mpam_partition_transfer(int old, int new)\n"
+                "{\n"
+                "\tstruct task_struct *p, *t;\n"
+                "\tstruct walt_task_struct *wts;\n\n"
+                "\tif (old == new)\n"
+                "\t\treturn;\n\n"
+                "\trcu_read_lock();\n"
+                "\tfor_each_process_thread(p, t) {\n"
+                "\t\twts = (struct walt_task_struct *)android_task_vendor_data(t);\n"
+                "\t\tif (wts->mpam_part_id == old)\n"
+                "\t\t\twts->mpam_part_id = new;\n"
+                "\t}\n"
+                "\trcu_read_unlock();\n"
+                "}\n"
+                "static ssize_t cpu_mpam_tasks_show(struct config_item *item, char *page)\n"
+                "{\n"
+                "\tint part_id;\n"
+                "\tssize_t len = 0;\n"
+                "\tstruct task_struct *p, *t;\n"
+                "\tstruct walt_task_struct *wts;\n\n"
+                "\tpart_id = get_part_id(item);\n"
+                "\trcu_read_lock();\n"
+                "\tfor_each_process_thread(p, t) {\n"
+                "\t\twts = (struct walt_task_struct *)android_task_vendor_data(t);\n"
+                "\t\tif (wts->mpam_part_id == part_id)\n"
+                "\t\t\tlen += scnprintf(page + len, PAGE_SIZE - len, \"%d \", t->pid);\n"
+                "\t}\n"
+                "\trcu_read_unlock();\n"
+                "\treturn len;\n}\n"
+                "static ssize_t cpu_mpam_tasks_store(struct config_item *item, const char *page, size_t count)\n{\n"
+                "\tstruct task_struct *p;\n"
+                "\tstruct walt_task_struct *wts;\n\n"
+                "\tpart_id = get_part_id(item);\n"
+                "\tkbuf = (char *)page;\n"
+                "\twhile ((token = strsep(&kbuf, \" \")) != NULL) {\n"
+                "\t\tret = kstrtouint(token, 10, &pid_input);\n"
+                "\t\tif (ret < 0) {\n"
+                "\t\t\tpr_err(\"invalid argument\\n\");\n"
+                "\t\t\tgoto err;\n"
+                "\t\t}\n\n"
+                "\t\tp = find_task_by_vpid(pid_input);\n"
+                "\t\tif (IS_ERR_OR_NULL(p)) {\n"
+                "\t\t\tpr_err(\"pid %d not exist\\n\", pid_input);\n"
+                "\t\t\tcontinue;\n"
+                "\t\t}\n\n"
+                "\t\twts = (struct walt_task_struct *)android_task_vendor_data(p);\n"
+                "\t\twts->mpam_part_id = part_id;\n"
+                "\t}\n"
+                "err:\n\treturn count;\n}\n"
+                "static void cpu_mpam_write_partid(u8 part_id)\n"
+                "{\n"
+                "\tu64 reg;\n\n"
+                "\tpart_id += PARTID_RESERVED;\n"
+                "\treg = (part_id << PARTID_I_SHIFT) | (part_id << PARTID_D_SHIFT);\n\n"
+                "\twrite_sysreg_s(reg, SYS_MPAM0_EL1);\n"
+                "\twrite_sysreg_s(reg, SYS_MPAM1_EL1);\n"
+                "}\n\n"
+                "static void cpu_mpam_switch_task(void *unused, struct task_struct *prev,\n"
+                "\t\t\t\t\t\t\tstruct task_struct *next)\n"
+                "{\n"
+                "\tstruct walt_task_struct *wts;\n\n"
+                "\twts = (struct walt_task_struct *)android_task_vendor_data(next);\n"
+                "\tcpu_mpam_write_partid(wts->mpam_part_id);\n"
+                "}\n"
+                "static int cpu_mpam_probe(struct platform_device *pdev)\n{\n"
+                "\tif (!is_mpam_available()) {\n"
+                "\t\tdev_err(&pdev->dev, \"MPAM feature is not available\\n\");\n"
+                "\t\treturn -ENODEV;\n"
+                "\t}\n"
+                "\treturn 0;\n}\n"
+            ),
         })
 
     def test_apply_idempotent_and_v1_upgrade(self):
@@ -267,7 +340,7 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 24 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 30 edits applied", r1.stdout)
                 self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
                 self.assertIn("WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);", (root / "drivers/soc/qcom/llcc_heuristics.c").read_text())
                 dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()
@@ -286,6 +359,12 @@ class TestSocFix(unittest.TestCase):
                 ufs_txt = (root / "drivers/ufs/host/ufs-qcom.c").read_text()
                 self.assertIn("op13 M22: keep UFS perf/def IRQ masks off nohz_full Prime cores", ufs_txt)
                 self.assertIn("op13 M22: remap UFS MCQ ESI queues off nohz_full Prime cores", ufs_txt)
+                mpam_txt = (root / "drivers/soc/qcom/mpam/cpu_mpam.c").read_text()
+                self.assertIn("op13 M27: WALT-free cpu_mpam", mpam_txt)
+                self.assertNotIn("walt_task_struct", mpam_txt)
+                self.assertNotIn("sched/walt.h", mpam_txt)
+                self.assertIn("__this_cpu_read(cpu_mpam_last_partid)", mpam_txt)
+                self.assertIn("cpu_mpam1_en_bit = read_sysreg_s", mpam_txt)
 
                 r2 = run_opt("soc_fix.py", root)
                 self.assertIn("soc_fix: 0 edits applied", r2.stdout)

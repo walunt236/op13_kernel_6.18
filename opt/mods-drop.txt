@@ -62,4 +62,3 @@ oplus_bsp_omrg
 oplus_bsp_schedtune
 oplus_bsp_task_sched
 hung_task_enh
-cpu_mpam

@@ -3,6 +3,7 @@ mod bench;
 mod energy;
 mod frame;
 mod gpu_surf;
+mod mpam;
 mod mpc;
 mod sensors;
 mod sysfs;
@@ -66,6 +67,7 @@ use frame::{
     FramePackedSummary, CHAOS_M12_PAUSE_FILE, M12_S_ACTIVE, M12_S_COMP, M12_S_ENABLED,
     M12_S_OBS_OK, M12_S_SDE_SRC, M12_S_WARMUP,
 };
+use mpam::{MpamController, CHAOS_M27_PAUSE_FILE, CHAOS_M27_STATUS_FILE};
 use mpc::{regime_name, MpcController, REGIME_GAME};
 use sensors::{
     monotonic_ns, read_battery_power, read_frame_hdr_pinned, read_mpc_lut_pinned, SensorHub,
@@ -434,6 +436,7 @@ fn cmd_guard(args: &[String]) -> i32 {
         .unwrap_or(false);
     let mut vrs_ctl = VrsController::new();
     let mut wakeup_gov = WakeupGovernor::new();
+    let mut mpam_ctl = MpamController::discover();
     let mut gpu_surfer = ShadowGpuSurfer::new();
     let mut gpu_max_guard = GpuMaxFreqGuard::discover();
     let mut last_unclamps = 0u64;
@@ -485,6 +488,15 @@ fn cmd_guard(args: &[String]) -> i32 {
                     frame_active,
                     is_game,
                     tel.c0_busy_cores + tel.c1_busy_cores,
+                );
+                mpam_ctl.step(
+                    tel.now_ns,
+                    lut.regime_id,
+                    tel.screen_on,
+                    tel.gpu_busy_pct,
+                    tel.touch_active,
+                    frame_active,
+                    fsum.bottleneck,
                 );
                 gpu_surfer.step(
                     tel.now_ns,
@@ -1316,6 +1328,37 @@ fn cmd_wakeup(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_mpam(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => {
+            match read_sysfs(CHAOS_M27_STATUS_FILE) {
+                Ok(s) => println!("mpam: {s}"),
+                Err(_) => println!("mpam: status unavailable (guard not running?)"),
+            }
+            0
+        }
+        "on" => {
+            let _ = fs::remove_file(CHAOS_M27_PAUSE_FILE);
+            println!("chaos mpam: enabled (M27 hardware MPAM active)");
+            0
+        }
+        "off" => {
+            ensure_state_dirs();
+            if write_text_file(CHAOS_M27_PAUSE_FILE, "1").is_err() {
+                eprintln!("chaos mpam: failed to create {CHAOS_M27_PAUSE_FILE}");
+                return 1;
+            }
+            println!("chaos mpam: paused (restoring stock MPAM gears)");
+            0
+        }
+        other => {
+            eprintln!("chaos mpam: unknown subcommand '{other}' (expected status|on|off)");
+            1
+        }
+    }
+}
+
 fn cmd_gpu_uv(args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     if sub == "learn-reset" {
@@ -1662,6 +1705,10 @@ fn cmd_audit() -> i32 {
         let ok = w_line.contains("m15=true");
         report(if ok { "PASS" } else { "WARN" }, "m15_wakeup_gov", &w_line);
     }
+    if let Ok(m_line) = read_sysfs(CHAOS_M27_STATUS_FILE) {
+        let ok = m_line.contains("m27=true") && m_line.contains("paused=false");
+        report(if ok { "PASS" } else { "WARN" }, "m27_hw_mpam", &m_line);
+    }
     if let Ok(sy_txt) = fs::read_to_string("/proc/chaos_synth") {
         let mut lines = sy_txt.lines();
         let hdr = lines.next().unwrap_or("");
@@ -1721,6 +1768,7 @@ fn usage() {
          \x20 chaos frame <status|watch [secs]|on|off|audit [secs]>\n\
          \x20 chaos vrs <status|auto|1x1|2x1|2x2|off|app <pkg>|clear>\n\
          \x20 chaos wakeup <status|on|off>\n\
+         \x20 chaos mpam <status|on|off>\n\
          \x20 chaos gpu-uv <status|shadow <1..6>|strict <1..6>|surf <0|1>|step <0..8>|apply-learned|reset|learn-reset>\n\
          \x20 chaos bench abba [--secs N]"
     );
@@ -1773,6 +1821,7 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         "frame" => cmd_frame(&args[2..]),
         "vrs" => cmd_vrs(&args[2..]),
         "wakeup" => cmd_wakeup(&args[2..]),
+        "mpam" => cmd_mpam(&args[2..]),
         "gpu-uv" => cmd_gpu_uv(&args[2..]),
         "bench" => {
             if args.get(2).map(|s| s.as_str()) == Some("abba") {

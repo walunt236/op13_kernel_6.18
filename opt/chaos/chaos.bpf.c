@@ -857,22 +857,16 @@ int tp_lock_contention_end_prog(struct tp_lock_contention_end *ctx)
 	return 0;
 }
 
-/* /sys/kernel/tracing/events/raw_syscalls/sys_enter/format:
- *   common: 8B, s64 id @8, u64 args[6] @16; ARM64 __NR_futex = 98
- */
-struct tp_raw_sys_enter {
-	u64 pad0;
-	s64 id;
-	u64 args[6];
-};
-
 /*
- * Zero-trap tracepoint on raw_syscalls/sys_enter filtered to __NR_futex (98):
+ * Zero-trap, zero-copy raw tracepoint on sys_enter filtered to __NR_futex (98):
+ * avoids perf_trace_buf_alloc() + 64B event copy across all non-futex syscalls,
  * immune to Full-LTO inlining and ARM64 CFI/PAC kprobe traps.
+ * TP_PROTO(struct pt_regs *regs, long id) -> args[0]=regs, args[1]=id.
  */
-SEC("tp/raw_syscalls/sys_enter")
-int tp_sys_enter_futex_prog(struct tp_raw_sys_enter *ctx)
+SEC("raw_tp/sys_enter")
+int tp_sys_enter_futex_prog(struct bpf_raw_tracepoint_args *ctx)
 {
+	struct pt_regs *regs;
 	u64 uaddr, op;
 	u32 cmd;
 	struct task_struct *cur;
@@ -881,12 +875,15 @@ int tp_sys_enter_futex_prog(struct tp_raw_sys_enter *ctx)
 	u64 now;
 	s32 cur_pid;
 
-	if (ctx->id != 98)
+	if ((long)ctx->args[1] != 98L)
 		return 0;
-	uaddr = ctx->args[0];
+	regs = (struct pt_regs *)ctx->args[0];
+	if (!regs)
+		return 0;
+	uaddr = BPF_CORE_READ(regs, user_regs.regs[0]);
 	if (!uaddr)
 		return 0;
-	op = ctx->args[1];
+	op = BPF_CORE_READ(regs, user_regs.regs[1]);
 
 	cmd = (u32)(op & 0x7fULL);
 	if (cmd == 0U || cmd == 6U || cmd == 9U || cmd == 11U) {

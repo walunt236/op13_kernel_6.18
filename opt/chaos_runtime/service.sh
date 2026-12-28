@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.3).
+# Unified zero-daemon SM8750 runtime tuner (chaos_runtime v2.4).
 
 MODDIR=${0%/*}
 STATE_DIR="/data/adb/chaos_runtime"
@@ -96,21 +96,42 @@ apply_mm() {
   w /sys/kernel/mm/memcomp/rust_lz4_enable 1
   w /sys/kernel/mm/memcomp/entropy_skip_enable 1
   w /sys/module/memcomp/parameters/max_stored_pct 50
+  # Mute markov_prefault via 0-cost static_branch_disable (live telemetry: 3 hits / 41k major faults).
+  if [ -e /proc/markov_prefault ]; then
+    printf 'enable 0\n' > /proc/markov_prefault 2>>"$LOG" || FAILS=$((FAILS + 1))
+  fi
 }
 
 apply_gpu() {
+  local dbfs
   w /sys/class/kgsl/kgsl-3d0/min_pwrlevel 13
   w /sys/class/kgsl/kgsl-3d0/default_pwrlevel 13
   w /sys/class/devfreq/kgsl-busmon/min_freq 160000000
   w /sys/class/kgsl/kgsl-3d0/idle_timer 64
+  # Disable msm_drm sde_evtlog_log (0.62% of all kernel CPU cycles on every 120Hz frame).
+  dbfs=$(sed -n 's/^[^ ]* \([^ ]*\) debugfs .*/\1/p' /proc/mounts | head -n 1)
+  [ -n "$dbfs" ] && [ -e "$dbfs/dri/0/debug/enable" ] && w "$dbfs/dri/0/debug/enable" 0
 }
 
 apply_sched() {
+  local olk_p="/sys/module/oplus_locking_strategy/parameters/locking_enable"
+  local olk_cur olk_want
   [ -e /proc/sys/kernel/sched_schedstats ] && w /proc/sys/kernel/sched_schedstats 0
   w /proc/oplus_lpm/oplus_irq_hook_on 0
   w /proc/oplus_lpm/oplus_alarmtimer_hook_on 0
   w /proc/oplus_freqreq_monitor/fqm_enable 0
   w /proc/oplus_freqreq_monitor/fqm_dump_enable 0
+  # Clear redundant LK_FUTEX_ENABLE (4) | LK_MONITOR_ENABLE (64) (handled by chaos raw_tp/sys_enter).
+  if [ -r "$olk_p" ]; then
+    olk_cur=$(cat "$olk_p" 2>/dev/null)
+    case "$olk_cur" in
+      ''|*[!0-9]*) ;;
+      *)
+        olk_want=$((olk_cur & ~68))
+        [ "$olk_want" != "$olk_cur" ] && w "$olk_p" "$olk_want"
+        ;;
+    esac
+  fi
   for dev in /sys/block/sd[a-f]/queue/rq_affinity; do
     [ -e "$dev" ] && w "$dev" 2
   done
@@ -215,11 +236,14 @@ apply_runtime() {
 }
 
 snapshot() {
+  local dbfs sde_en
+  dbfs=$(sed -n 's/^[^ ]* \([^ ]*\) debugfs .*/\1/p' /proc/mounts | head -n 1)
+  sde_en=$([ -n "$dbfs" ] && cat "$dbfs/dri/0/debug/enable" 2>/dev/null || echo "-")
   {
-    echo "=== v2.3 $(date '+%F %T') mode=$MODE fails=$FAILS ==="
+    echo "=== v2.4 $(date '+%F %T') mode=$MODE fails=$FAILS ==="
     echo "  thp=$(cat $THP/enabled 2>/dev/null) 16k=$(cat $THP/hugepages-16kB/enabled 2>/dev/null) 64k=$(cat $THP/hugepages-64kB/enabled 2>/dev/null) 2m=$(cat $THP/hugepages-2048kB/enabled 2>/dev/null)"
-    echo "  mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) minfree=$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null) wm=$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null) dirty=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)/$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null) memcomp_dedup=$(cat /sys/kernel/mm/memcomp/dedup_enable 2>/dev/null)"
-    echo "  gpu min_mhz=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null) clk=$(cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null) idle=$(cat /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null) busmon_min=$(cat /sys/class/devfreq/kgsl-busmon/min_freq 2>/dev/null)"
+    echo "  mglru=$(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null) minfree=$(cat /proc/sys/vm/min_free_kbytes 2>/dev/null) wm=$(cat /proc/sys/vm/watermark_scale_factor 2>/dev/null) dirty=$(cat /proc/sys/vm/dirty_ratio 2>/dev/null)/$(cat /proc/sys/vm/dirty_background_ratio 2>/dev/null) memcomp_dedup=$(cat /sys/kernel/mm/memcomp/dedup_enable 2>/dev/null) markov=$(awk '/^enabled/{print $2}' /proc/markov_prefault 2>/dev/null)"
+    echo "  gpu min_mhz=$(cat /sys/class/kgsl/kgsl-3d0/min_clock_mhz 2>/dev/null) clk=$(cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>/dev/null) idle=$(cat /sys/class/kgsl/kgsl-3d0/idle_timer 2>/dev/null) busmon_min=$(cat /sys/class/devfreq/kgsl-busmon/min_freq 2>/dev/null) sde_evtlog=$sde_en olk=$(cat /sys/module/oplus_locking_strategy/parameters/locking_enable 2>/dev/null)"
     echo "  qdisc=$(cat /proc/sys/net/core/default_qdisc 2>/dev/null) rps0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_cpus 2>/dev/null) rfc0=$(cat /sys/class/net/wlan0/queues/rx-0/rps_flow_cnt 2>/dev/null) io_sched=$(cat /sys/block/sda/queue/scheduler 2>/dev/null | grep -oE '\[[^]]+\]') rq_aff=$(cat /sys/block/sd*/queue/rq_affinity 2>/dev/null | sort -u | tr '\n' ',') iostats=$(cat /sys/block/sd*/queue/iostats 2>/dev/null | sort -u | tr '\n' ',') lpm=$(cat /proc/oplus_lpm/oplus_irq_hook_on 2>/dev/null)/$(cat /proc/oplus_lpm/oplus_alarmtimer_hook_on 2>/dev/null)"
     echo "  uclamp top.ls=$(cat /dev/cpuctl/top-app/cpu.uclamp.latency_sensitive 2>/dev/null) disp.ls=$(cat /dev/cpuctl/display/cpu.uclamp.latency_sensitive 2>/dev/null) touch.ls=$(cat /dev/cpuctl/touch/cpu.uclamp.latency_sensitive 2>/dev/null) cam.ls=$(cat /dev/cpuctl/camera-daemon/cpu.uclamp.latency_sensitive 2>/dev/null) lbg=$(cat /dev/cpuctl/l-background/cpu.uclamp.max 2>/dev/null) log=$(cat /dev/cpuctl/log/cpu.uclamp.max 2>/dev/null) dex=$(cat /dev/cpuctl/dex2oat/cpu.uclamp.max 2>/dev/null)"
     echo "  rt isa=$(getprop dalvik.vm.isa.arm64.features) re=$(getprop debug.renderengine.backend) traced=$(getprop persist.traced.enable) ostats=$(getprop init.svc.ostats_tpd) bt_hci=$(getprop persist.sys.oplus.bt.cache_hcilog_mode)/$(getprop persist.bluetooth.btsnooplogmode) gms=$(getprop persist.sys.oplus.gservicesRestricted)/$(getprop persist.sys.oplus.dns_proxyd)"
