@@ -250,6 +250,9 @@ class TestM19SynthV2(unittest.TestCase):
             "avc_synth_maybe_sample(ssid, tsid, tclass);",
             "!memcmp(&cs_dvfs_snap.cls[i], tbl, sizeof(*tbl))",
             "OPTIMIZER_HIDE_VAR(ap);",
+            "chaos_synth_update_limits(cg_policy);",
+            "READ_ONCE(cg_policy->synth_limits)",
+            "policy->cpuinfo.min_freq",
         ):
             self.assertIn(expected, txt)
         # Verify empirically disproven mk_pred hook is retired from 0051
@@ -257,6 +260,8 @@ class TestM19SynthV2(unittest.TestCase):
         self.assertNotIn("CHAOS_SYNTH_SLOT_MARKOV", txt)
         # Verify unbiased AVC sampling on BOTH JIT hit and miss paths
         self.assertEqual(txt.count("avc_synth_maybe_sample(ssid, tsid, tclass);"), 2)
+        # Verify chaos_limits() updates packed synth_limits instead of triggering JIT recompile
+        self.assertEqual(txt.count("chaos_synth_publish_policy(cg_policy);"), 2)
 
     def test_dvfs_opp_bst_exhaustive_0_to_1024(self):
         # Mirror SM8750 C0 (16 OPPs) + C1 (16 OPPs) compressed step tables

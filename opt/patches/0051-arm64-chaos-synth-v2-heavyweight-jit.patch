@@ -2185,10 +2185,48 @@ index 7774596d0..07865b133 100644
  #include <linux/energy_model.h>
  #include <linux/sched/cpufreq.h>
  
-@@ -145,6 +146,68 @@ static bool chaos_can_skip_early(struct chaos_policy *cg_policy, u64 time,
+@@ -54,6 +55,7 @@ struct chaos_policy {
+ 	struct task_struct	*thread;
+ 	bool			work_in_progress;
+ 
+ 	bool			limits_changed;
+ 	bool			need_freq_update;
++	u64			synth_limits;
+ };
+@@ -145,6 +147,99 @@ static bool chaos_can_skip_early(struct chaos_policy *cg_policy, u64 time,
  	return delta_ns < min_delay_ns;
  }
  
++static unsigned int chaos_resolve_within(struct cpufreq_policy *policy,
++					 unsigned int freq,
++					 unsigned int min, unsigned int max)
++{
++	int idx;
++
++	if (unlikely(min > max))
++		min = max;
++	freq = clamp_val(freq, min, max);
++	if (!policy->freq_table)
++		return freq;
++	idx = cpufreq_frequency_table_target(policy, freq, min, max,
++					     CPUFREQ_RELATION_LE);
++	return unlikely(idx < 0) ? freq : policy->freq_table[idx].frequency;
++}
++
++static void chaos_synth_update_limits(struct chaos_policy *cg_policy)
++{
++	struct cpufreq_policy *policy = cg_policy->policy;
++	unsigned int min = READ_ONCE(policy->min);
++	unsigned int max = READ_ONCE(policy->max);
++	u32 smin, smax;
++
++	if (unlikely(min > max))
++		min = max;
++	smin = chaos_resolve_within(policy, min, min, max);
++	smax = chaos_resolve_within(policy, max, min, max);
++	WRITE_ONCE(cg_policy->synth_limits, ((u64)smax << 32) | smin);
++}
++
 +static unsigned int chaos_eval_resolved_freq_c(struct cpufreq_policy *policy,
 +					       unsigned int skip_ineff,
 +					       unsigned long util,
@@ -2215,7 +2253,8 @@ index 7774596d0..07865b133 100644
 +	}
 +	if (!freq)
 +		freq = map_util_freq(util, get_capacity_ref_freq(policy), max_cap);
-+	return cpufreq_driver_resolve_freq(policy, freq);
++	return chaos_resolve_within(policy, freq, policy->cpuinfo.min_freq,
++				    policy->cpuinfo.max_freq);
 +}
 +
 +static void chaos_synth_publish_policy(struct chaos_policy *cg_policy)
@@ -2254,7 +2293,7 @@ index 7774596d0..07865b133 100644
  static unsigned int chaos_get_next_freq(struct chaos_policy *cg_policy,
  					unsigned long util, unsigned long max_cap,
  					unsigned int *raw_freq_out)
-@@ -152,6 +215,29 @@ static unsigned int chaos_get_next_freq(struct chaos_policy *cg_policy,
+@@ -152,6 +247,41 @@ static unsigned int chaos_get_next_freq(struct chaos_policy *cg_policy,
  	struct cpufreq_policy *policy = cg_policy->policy;
  	unsigned int freq = 0;
  
@@ -2270,9 +2309,21 @@ index 7774596d0..07865b133 100644
 +
 +			rcu_read_unlock();
 +			if (likely(sf)) {
-+				chaos_synth_record_hit(CHAOS_SYNTH_SLOT_DVFS);
-+				*raw_freq_out = sf;
-+				return sf;
++				u64 lim = READ_ONCE(cg_policy->synth_limits);
++				u32 smin = (u32)lim;
++				u32 smax = (u32)(lim >> 32);
++
++				if (likely(smax)) {
++					if (unlikely(smin > smax))
++						smin = smax;
++					if (unlikely(sf < smin))
++						sf = smin;
++					else if (unlikely(sf > smax))
++						sf = smax;
++					chaos_synth_record_hit(CHAOS_SYNTH_SLOT_DVFS);
++					*raw_freq_out = sf;
++					return sf;
++				}
 +			}
 +		} else {
 +			rcu_read_unlock();
@@ -2284,7 +2335,7 @@ index 7774596d0..07865b133 100644
  	if (READ_ONCE(cg_policy->tunables->skip_ineff_opp)) {
  		struct em_perf_domain *pd = em_cpu_get(policy->cpu);
  
-@@ -445,12 +531,15 @@ static ssize_t chaos_skip_ineff_opp_store(struct gov_attr_set *attr_set,
+@@ -445,12 +575,15 @@ static ssize_t chaos_skip_ineff_opp_store(struct gov_attr_set *attr_set,
  					  const char *buf, size_t count)
  {
  	struct chaos_tunables *tunables = to_chaos_tunables(attr_set);
@@ -2300,15 +2351,16 @@ index 7774596d0..07865b133 100644
  	return count;
  }
  
-@@ -733,6 +822,7 @@ static int chaos_start(struct cpufreq_policy *policy)
+@@ -733,6 +866,8 @@ static int chaos_start(struct cpufreq_policy *policy)
  		cpufreq_add_update_util_hook(cpu, &cg_cpu->update_util, uu);
  	}
  
++	chaos_synth_update_limits(cg_policy);
 +	chaos_synth_publish_policy(cg_policy);
  	return 0;
  }
  
-@@ -741,6 +831,7 @@ static void chaos_stop(struct cpufreq_policy *policy)
+@@ -741,6 +876,7 @@ static void chaos_stop(struct cpufreq_policy *policy)
  	struct chaos_policy *cg_policy = policy->governor_data;
  	unsigned int cpu;
  
@@ -2316,11 +2368,13 @@ index 7774596d0..07865b133 100644
  	for_each_cpu(cpu, policy->cpus)
  		cpufreq_remove_update_util_hook(cpu);
  
-@@ -772,6 +863,7 @@ static void chaos_limits(struct cpufreq_policy *policy)
+@@ -770,8 +906,9 @@ static void chaos_limits(struct cpufreq_policy *policy)
+ 	 * This pairs with the memory barrier in chaos_should_commit().
+ 	 */
++	chaos_synth_update_limits(cg_policy);
  	smp_wmb();
  
  	WRITE_ONCE(cg_policy->limits_changed, true);
-+	chaos_synth_publish_policy(cg_policy);
  }
  
  static struct cpufreq_governor chaos_gov = {
