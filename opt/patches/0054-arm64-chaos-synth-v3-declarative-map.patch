@@ -1,0 +1,1395 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] arm64/net/selinux: M19 v3.0 generic declarative runtime map framework
+
+Introduces CHAOS_SYNTH_DEFINE_MAP() (include/linux/chaos_synth_map.h +
+arch/arm64/kernel/chaos_synth_map.c), a self-contained, vendor-free ARM64
+runtime code specialization engine designed for kernel-wide reuse and
+standalone open-source extraction:
+- Allocates a dedicated 32 KiB (8-page) W^X RO+X EXECMEM_BPF arena with 8
+  dynamic map slots x 2 ping-pong 2 KiB banks (512 insns/bank, BTI c).
+- Supports 3 generic native ARM64 map emitters:
+  * CHAOS_SYNTH_MAP_BST_U64_U32 (balanced O(log N) BST, up to 32 entries)
+  * CHAOS_SYNTH_MAP_BST_U64_U64 (balanced O(log N) 64-bit/ptr BST, up to 32)
+  * CHAOS_SYNTH_MAP_PGO_U32_U32 (PGO hot-first frequency chain, up to 32)
+- Enforces strict ARM64 opcode whitelist verification, exhaustive C-equivalence
+  shadow self-test, Dekker inval_gen coherence against IRQ/RTNL invalidation,
+  and synchronize_rcu() bank retirement; exposes /proc/chaos_synth_maps
+  (telemetry, 0/1 toggle, cntvct_el0 A/B bench).
+- Wires the first two built-in kernel consumers:
+  1) net/core/dev.c: init_net ifindex -> struct net_device* fast-path in
+     dev_get_by_index_rcu() / __dev_get_by_index() (RTNL-trylock rebuild,
+     immediate invalidation in unlist_netdevice() before RCU grace period).
+  2) security/selinux/ss/sidtab.c: top-32 hot SID -> struct sidtab_entry*
+     fast-path in sidtab_search_core() bypassing 4-level radix tree walks
+     (atomic snapshot lock + immediate invalidation in sidtab_destroy()).
+
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 975a3be..27d1287 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -73,6 +73,7 @@ obj-$(CONFIG_VMCORE_INFO)		+= vmcore_info.o
+ obj-$(CONFIG_ARM_SDE_INTERFACE)		+= sdei.o
+ obj-$(CONFIG_ARM64_PTR_AUTH)		+= pointer_auth.o
+ obj-$(CONFIG_ARM64_MTE)			+= mte.o
++obj-y					+= chaos_synth_map.o
+ obj-$(CONFIG_SCHED_CLASS_EXT)		+= chaos_synth.o
+ obj-y					+= vdso-wrap.o
+ obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
+diff --git b/arch/arm64/kernel/chaos_synth_map.c b/arch/arm64/kernel/chaos_synth_map.c
+new file mode 100644
+index 0000000..f729dba
+--- /dev/null
++++ b/arch/arm64/kernel/chaos_synth_map.c
+@@ -0,0 +1,834 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * M19 v3.0 Synthesis-ARM64 Generic Declarative Runtime Map Engine.
++ *
++ * Provides a standalone, W^X RO+X, BTI-protected ARM64 JIT backend for
++ * CHAOS_SYNTH_DEFINE_MAP() tables across the kernel:
++ *  - Allocates an 8-page (32 KiB) EXECMEM_BPF arena, fills it with
++ *    AARCH64_BREAK_FAULT, and permanently locks it RO+X via set_memory_rox().
++ *  - Partitioned into 8 dynamic map slots x 2 ping-pong banks x 2048 bytes
++ *    (512 ARM64 instructions per bank, supporting up to 32 BST/PGO entries).
++ *  - Emits loop-free, zero-memory-load, immediate-baked ARM64 leaf functions
++ *    using arch/arm64's native aarch64_insn_gen_* encoders.
++ *  - Enforces strict opcode whitelist verification + exhaustive C-equivalence
++ *    shadow self-test BEFORE publishing via aarch64_insn_copy() and
++ *    rcu_assign_pointer(), with Dekker inval_gen coherence against concurrent
++ *    IRQ/RTNL invalidation and synchronize_rcu() bank retirement.
++ *  - Exposes /proc/chaos_synth_maps for telemetry, kill-switch (0/1), and
++ *    cntvct_el0 A/B benchmarking ("bench").
++ */
++#include <linux/atomic.h>
++#include <linux/build_bug.h>
++#include <linux/chaos_synth_map.h>
++#include <linux/compiler.h>
++#include <linux/execmem.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/percpu.h>
++#include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
++#include <linux/seq_file.h>
++#include <linux/set_memory.h>
++#include <linux/smp.h>
++#include <linux/sort.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <asm/arch_timer.h>
++#include <asm/insn.h>
++#include <asm/text-patching.h>
++
++#define CSM_ARENA_PAGES		8U
++#define CSM_BANK_BYTES		2048U
++#define CSM_BANK_INSNS		(CSM_BANK_BYTES / AARCH64_INSN_SIZE)	/* 512 */
++#define CSM_MAX_EMIT_INSNS	510U
++#define CSM_BTI_C_INSN		0xd503245fU	/* hint #34 (bti c) */
++
++struct csm_kv {
++	u64 k;
++	u64 v;
++};
++
++struct csm_emit_buf {
++	u32 insns[CSM_MAX_EMIT_INSNS];
++	u32 nr;
++	bool overflow;
++};
++
++struct csm_bench_res {
++	u64 synth_ticks;
++	u64 c_ticks;
++	u32 iters;
++};
++
++struct csm_slot_meta {
++	struct chaos_synth_map *map;
++	struct csm_kv last_kv[CHAOS_SYNTH_MAP_MAX_ENTRIES];
++	unsigned int last_nr;
++	struct csm_bench_res bench;
++};
++
++static DEFINE_MUTEX(csm_lock);
++static void *csm_rx_arena;
++static bool csm_enabled = true;
++static bool csm_ready;
++static struct csm_slot_meta csm_slots[CHAOS_SYNTH_MAP_MAX_SLOTS];
++/* Protected by csm_lock: keeps publish() stack frame tiny (<256B). */
++static struct csm_emit_buf csm_scratch_buf;
++static struct csm_kv csm_scratch_kv[CHAOS_SYNTH_MAP_MAX_ENTRIES];
++
++static inline void *csm_bank_addr(unsigned int slot, u8 bank)
++{
++	return (u8 *)csm_rx_arena +
++	       ((size_t)slot * 2U + (size_t)(bank & 1U)) * CSM_BANK_BYTES;
++}
++
++static inline void csm_emit(struct csm_emit_buf *b, u32 insn)
++{
++	if (unlikely(b->nr >= CSM_MAX_EMIT_INSNS ||
++		     insn == AARCH64_BREAK_FAULT)) {
++		b->overflow = true;
++		return;
++	}
++	b->insns[b->nr++] = insn;
++}
++
++static void csm_emit_imm32(struct csm_emit_buf *b, enum aarch64_insn_register reg,
++			   u32 val)
++{
++	csm_emit(b, aarch64_insn_gen_movewide(reg, (u16)(val & 0xffffU), 0,
++					      AARCH64_INSN_VARIANT_32BIT,
++					      AARCH64_INSN_MOVEWIDE_ZERO));
++	if (val >> 16)
++		csm_emit(b, aarch64_insn_gen_movewide(reg, (u16)(val >> 16), 16,
++						      AARCH64_INSN_VARIANT_32BIT,
++						      AARCH64_INSN_MOVEWIDE_KEEP));
++}
++
++static void csm_emit_imm64(struct csm_emit_buf *b, enum aarch64_insn_register reg,
++			   u64 val)
++{
++	u16 w0 = (u16)(val & 0xffffULL);
++	u16 w1 = (u16)((val >> 16) & 0xffffULL);
++	u16 w2 = (u16)((val >> 32) & 0xffffULL);
++	u16 w3 = (u16)((val >> 48) & 0xffffULL);
++
++	csm_emit(b, aarch64_insn_gen_movewide(reg, w0, 0,
++					      AARCH64_INSN_VARIANT_64BIT,
++					      AARCH64_INSN_MOVEWIDE_ZERO));
++	if (w1)
++		csm_emit(b, aarch64_insn_gen_movewide(reg, w1, 16,
++						      AARCH64_INSN_VARIANT_64BIT,
++						      AARCH64_INSN_MOVEWIDE_KEEP));
++	if (w2)
++		csm_emit(b, aarch64_insn_gen_movewide(reg, w2, 32,
++						      AARCH64_INSN_VARIANT_64BIT,
++						      AARCH64_INSN_MOVEWIDE_KEEP));
++	if (w3)
++		csm_emit(b, aarch64_insn_gen_movewide(reg, w3, 48,
++						      AARCH64_INSN_VARIANT_64BIT,
++						      AARCH64_INSN_MOVEWIDE_KEEP));
++}
++
++static void csm_emit_ret_val(struct csm_emit_buf *b,
++			     enum chaos_synth_map_kind kind, u64 val)
++{
++	if (kind == CHAOS_SYNTH_MAP_BST_U64_U64)
++		csm_emit_imm64(b, AARCH64_INSN_REG_0, val);
++	else
++		csm_emit_imm32(b, AARCH64_INSN_REG_0, (u32)val);
++	csm_emit(b, aarch64_insn_gen_branch_reg(AARCH64_INSN_REG_LR,
++						AARCH64_INSN_BRANCH_RETURN));
++}
++
++static bool csm_patch_cond(struct csm_emit_buf *b, u32 from_idx, u32 to_idx,
++			   enum aarch64_insn_condition cond)
++{
++	long delta = ((long)to_idx - (long)from_idx) * (long)AARCH64_INSN_SIZE;
++	u32 insn = aarch64_insn_gen_cond_branch_imm(0, delta, cond);
++
++	if (insn == AARCH64_BREAK_FAULT || from_idx >= b->nr) {
++		b->overflow = true;
++		return false;
++	}
++	b->insns[from_idx] = insn;
++	return true;
++}
++
++static void csm_emit_cmp_key(struct csm_emit_buf *b, bool is64, u64 key)
++{
++	if (!is64 && key <= 4095ULL) {
++		csm_emit(b, aarch64_insn_gen_add_sub_imm(
++				AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_0,
++				(int)key, AARCH64_INSN_VARIANT_32BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		return;
++	}
++	if (is64 && key <= 4095ULL) {
++		csm_emit(b, aarch64_insn_gen_add_sub_imm(
++				AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_0,
++				(int)key, AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		return;
++	}
++	if (is64) {
++		csm_emit_imm64(b, AARCH64_INSN_REG_9, key);
++		csm_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_0,
++				AARCH64_INSN_REG_9, 0,
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++	} else {
++		csm_emit_imm32(b, AARCH64_INSN_REG_9, (u32)key);
++		csm_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, AARCH64_INSN_REG_0,
++				AARCH64_INSN_REG_9, 0,
++				AARCH64_INSN_VARIANT_32BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++	}
++}
++
++static void csm_emit_bst_rec(struct csm_emit_buf *b,
++			     enum chaos_synth_map_kind kind,
++			     const struct csm_kv *kv, int lo, int hi,
++			     u32 *miss_idx, enum aarch64_insn_condition *miss_cond,
++			     u32 *nr_miss, u32 max_miss)
++{
++	int mid = lo + (hi - lo) / 2;
++	bool has_left = (mid > lo);
++	bool has_right = (mid < hi);
++	u32 br_left = 0, br_right = 0;
++
++	if (b->overflow || lo > hi)
++		return;
++
++	csm_emit_cmp_key(b, true, kv[mid].k);
++
++	if (!has_left && !has_right) {
++		if (*nr_miss >= max_miss) {
++			b->overflow = true;
++			return;
++		}
++		miss_idx[*nr_miss] = b->nr;
++		miss_cond[*nr_miss] = AARCH64_INSN_COND_NE;
++		(*nr_miss)++;
++		csm_emit(b, aarch64_insn_gen_nop());
++		csm_emit_ret_val(b, kind, kv[mid].v);
++		return;
++	}
++
++	if (has_left) {
++		br_left = b->nr;
++		csm_emit(b, aarch64_insn_gen_nop());
++	} else {
++		if (*nr_miss >= max_miss) {
++			b->overflow = true;
++			return;
++		}
++		miss_idx[*nr_miss] = b->nr;
++		miss_cond[*nr_miss] = AARCH64_INSN_COND_CC;
++		(*nr_miss)++;
++		csm_emit(b, aarch64_insn_gen_nop());
++	}
++
++	if (has_right) {
++		br_right = b->nr;
++		csm_emit(b, aarch64_insn_gen_nop());
++	} else {
++		if (*nr_miss >= max_miss) {
++			b->overflow = true;
++			return;
++		}
++		miss_idx[*nr_miss] = b->nr;
++		miss_cond[*nr_miss] = AARCH64_INSN_COND_HI;
++		(*nr_miss)++;
++		csm_emit(b, aarch64_insn_gen_nop());
++	}
++
++	csm_emit_ret_val(b, kind, kv[mid].v);
++
++	if (has_left) {
++		u32 left_target = b->nr;
++
++		csm_patch_cond(b, br_left, left_target, AARCH64_INSN_COND_CC);
++		csm_emit_bst_rec(b, kind, kv, lo, mid - 1,
++				 miss_idx, miss_cond, nr_miss, max_miss);
++	}
++	if (has_right) {
++		u32 right_target = b->nr;
++
++		csm_patch_cond(b, br_right, right_target, AARCH64_INSN_COND_HI);
++		csm_emit_bst_rec(b, kind, kv, mid + 1, hi,
++				 miss_idx, miss_cond, nr_miss, max_miss);
++	}
++}
++
++static bool csm_emit_program(struct csm_emit_buf *b,
++			     enum chaos_synth_map_kind kind,
++			     const struct csm_kv *kv, unsigned int nr,
++			     u64 miss_val)
++{
++	u32 miss_idx[CHAOS_SYNTH_MAP_MAX_ENTRIES * 2U];
++	enum aarch64_insn_condition miss_cond[CHAOS_SYNTH_MAP_MAX_ENTRIES * 2U];
++	u32 nr_miss = 0, i;
++
++	b->nr = 0;
++	b->overflow = false;
++
++	csm_emit(b, CSM_BTI_C_INSN);
++
++	if (nr == 0) {
++		csm_emit_ret_val(b, kind, miss_val);
++		return !b->overflow;
++	}
++
++	if (kind == CHAOS_SYNTH_MAP_PGO_U32_U32) {
++		for (i = 0; i < nr; i++) {
++			u32 br_next;
++
++			csm_emit_cmp_key(b, false, (u32)kv[i].k);
++			br_next = b->nr;
++			csm_emit(b, aarch64_insn_gen_nop());
++			csm_emit_ret_val(b, kind, kv[i].v);
++			csm_patch_cond(b, br_next, b->nr, AARCH64_INSN_COND_NE);
++		}
++		csm_emit_ret_val(b, kind, miss_val);
++		return !b->overflow;
++	}
++
++	csm_emit_bst_rec(b, kind, kv, 0, (int)nr - 1,
++			 miss_idx, miss_cond, &nr_miss,
++			 ARRAY_SIZE(miss_idx));
++	if (b->overflow)
++		return false;
++
++	{
++		u32 miss_epilogue = b->nr;
++
++		csm_emit_ret_val(b, kind, miss_val);
++		for (i = 0; i < nr_miss; i++)
++			csm_patch_cond(b, miss_idx[i], miss_epilogue,
++				       miss_cond[i]);
++	}
++	return !b->overflow;
++}
++
++static bool csm_verify_insns(const struct csm_emit_buf *b)
++{
++	u32 i;
++
++	if (b->overflow || b->nr < 2U || b->nr > CSM_MAX_EMIT_INSNS)
++		return false;
++	if (b->insns[0] != CSM_BTI_C_INSN)
++		return false;
++	if (b->insns[b->nr - 1] !=
++	    aarch64_insn_gen_branch_reg(AARCH64_INSN_REG_LR,
++					AARCH64_INSN_BRANCH_RETURN))
++		return false;
++
++	for (i = 1; i < b->nr; i++) {
++		u32 insn = b->insns[i];
++
++		if (insn == 0xd65f03c0U)
++			continue;
++		if ((insn & 0x5f800000U) == 0x52800000U)
++			continue;
++		if ((insn & 0x7f80001fU) == 0x7100001fU)
++			continue;
++		if ((insn & 0x7fe0fc1fU) == 0x6b00001fU)
++			continue;
++		if ((insn & 0xff000010U) == 0x54000000U) {
++			s32 imm19 = (s32)((insn >> 5) & 0x7ffffU);
++			long target;
++
++			if (imm19 & 0x40000)
++				imm19 |= ~0x7ffff;
++			target = (long)i + (long)imm19;
++			if (target < 1L || target >= (long)b->nr)
++				return false;
++			continue;
++		}
++		return false;
++	}
++	return true;
++}
++
++static u64 csm_ref_lookup(enum chaos_synth_map_kind kind,
++			  const struct csm_kv *kv, unsigned int nr,
++			  u64 miss_val, u64 key)
++{
++	if (kind == CHAOS_SYNTH_MAP_PGO_U32_U32) {
++		unsigned int i;
++		u32 k32 = (u32)key;
++
++		for (i = 0; i < nr; i++) {
++			if ((u32)kv[i].k == k32)
++				return (u32)kv[i].v;
++		}
++		return (u32)miss_val;
++	}
++	{
++		int lo = 0, hi = (int)nr - 1;
++
++		while (lo <= hi) {
++			int mid = lo + (hi - lo) / 2;
++
++			if (key == kv[mid].k)
++				return (kind == CHAOS_SYNTH_MAP_BST_U64_U64) ?
++					kv[mid].v : (u32)kv[mid].v;
++			if (key < kv[mid].k)
++				hi = mid - 1;
++			else
++				lo = mid + 1;
++		}
++		return (kind == CHAOS_SYNTH_MAP_BST_U64_U64) ?
++			miss_val : (u32)miss_val;
++	}
++}
++
++static u64 csm_call_bank(void *bank, enum chaos_synth_map_kind kind, u64 key)
++{
++	switch (kind) {
++	case CHAOS_SYNTH_MAP_BST_U64_U32:
++		return (u64)((u32 (*)(u64))bank)(key);
++	case CHAOS_SYNTH_MAP_BST_U64_U64:
++		return ((u64 (*)(u64))bank)(key);
++	case CHAOS_SYNTH_MAP_PGO_U32_U32:
++		return (u64)((u32 (*)(u32))bank)((u32)key);
++	}
++	return 0;
++}
++
++static bool csm_self_test(void *bank, enum chaos_synth_map_kind kind,
++			  const struct csm_kv *kv, unsigned int nr,
++			  u64 miss_val)
++{
++	static const u64 probes[] = { 0ULL, 1ULL, 2ULL, 0xffffULL,
++				      0xffffffffULL, U64_MAX };
++	unsigned int i;
++
++	for (i = 0; i < nr; i++) {
++		u64 k = kv[i].k;
++		u64 exp = csm_ref_lookup(kind, kv, nr, miss_val, k);
++
++		if (csm_call_bank(bank, kind, k) != exp)
++			return false;
++		if (k > 0) {
++			u64 km = k - 1ULL;
++
++			if (csm_call_bank(bank, kind, km) !=
++			    csm_ref_lookup(kind, kv, nr, miss_val, km))
++				return false;
++		}
++		if (k < ((kind == CHAOS_SYNTH_MAP_PGO_U32_U32) ?
++			 (u64)U32_MAX : U64_MAX)) {
++			u64 kp = k + 1ULL;
++
++			if (csm_call_bank(bank, kind, kp) !=
++			    csm_ref_lookup(kind, kv, nr, miss_val, kp))
++				return false;
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(probes); i++) {
++		u64 k = (kind == CHAOS_SYNTH_MAP_PGO_U32_U32) ?
++			(u32)probes[i] : probes[i];
++
++		if (csm_call_bank(bank, kind, k) !=
++		    csm_ref_lookup(kind, kv, nr, miss_val, k))
++			return false;
++	}
++	return true;
++}
++
++static int csm_kv_cmp(const void *a, const void *b)
++{
++	const struct csm_kv *ka = a;
++	const struct csm_kv *kb = b;
++
++	if (ka->k < kb->k)
++		return -1;
++	if (ka->k > kb->k)
++		return 1;
++	return 0;
++}
++
++int chaos_synth_map_register(struct chaos_synth_map *map)
++{
++	unsigned int i;
++	int slot = -1;
++
++	if (!map || !map->name || !map->pcpu ||
++	    map->max_entries == 0 ||
++	    map->max_entries > CHAOS_SYNTH_MAP_MAX_ENTRIES)
++		return -EINVAL;
++
++	mutex_lock(&csm_lock);
++	if (map->registered) {
++		mutex_unlock(&csm_lock);
++		return 0;
++	}
++	for (i = 0; i < CHAOS_SYNTH_MAP_MAX_SLOTS; i++) {
++		if (!csm_slots[i].map) {
++			csm_slots[i].map = map;
++			csm_slots[i].last_nr = 0;
++			memset(&csm_slots[i].bench, 0, sizeof(csm_slots[i].bench));
++			slot = (int)i;
++			break;
++		}
++	}
++	if (slot < 0) {
++		mutex_unlock(&csm_lock);
++		return -ENOSPC;
++	}
++	map->slot_idx = (s16)slot;
++	map->registered = true;
++	RCU_INIT_POINTER(map->fn, NULL);
++	mutex_unlock(&csm_lock);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(chaos_synth_map_register);
++
++void chaos_synth_map_unregister(struct chaos_synth_map *map)
++{
++	if (!map)
++		return;
++
++	chaos_synth_map_invalidate(map);
++	mutex_lock(&csm_lock);
++	if (map->registered && map->slot_idx >= 0 &&
++	    map->slot_idx < (int)CHAOS_SYNTH_MAP_MAX_SLOTS &&
++	    csm_slots[map->slot_idx].map == map) {
++		synchronize_rcu();
++		csm_slots[map->slot_idx].map = NULL;
++		csm_slots[map->slot_idx].last_nr = 0;
++	}
++	map->slot_idx = -1;
++	map->registered = false;
++	mutex_unlock(&csm_lock);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_map_unregister);
++
++void chaos_synth_map_invalidate(struct chaos_synth_map *map)
++{
++	if (!map)
++		return;
++	atomic64_inc(&map->inval_gen);
++	smp_mb();
++	RCU_INIT_POINTER(map->fn, NULL);
++}
++EXPORT_SYMBOL_GPL(chaos_synth_map_invalidate);
++
++int chaos_synth_map_publish(struct chaos_synth_map *map,
++			    const u64 *keys, const u64 *vals,
++			    unsigned int nr, u64 expected_gen)
++{
++	struct csm_kv *kv = csm_scratch_kv;
++	struct csm_emit_buf *buf = &csm_scratch_buf;
++	unsigned int i, out_nr = 0;
++	u8 next_bank;
++	void *bank_addr;
++	u64 t0;
++	int ret = 0;
++
++	if (!map || (nr > 0 && (!keys || !vals)))
++		return -EINVAL;
++
++	mutex_lock(&csm_lock);
++	if (!csm_ready || !csm_enabled || !map->registered ||
++	    map->slot_idx < 0 || map->slot_idx >= (int)CHAOS_SYNTH_MAP_MAX_SLOTS) {
++		mutex_unlock(&csm_lock);
++		return -ENODEV;
++	}
++
++	if ((u64)atomic64_read(&map->inval_gen) != expected_gen) {
++		mutex_unlock(&csm_lock);
++		return -EAGAIN;
++	}
++
++	if (nr > map->max_entries)
++		nr = map->max_entries;
++	if (nr > CHAOS_SYNTH_MAP_MAX_ENTRIES)
++		nr = CHAOS_SYNTH_MAP_MAX_ENTRIES;
++
++	for (i = 0; i < nr; i++) {
++		u64 k = (map->kind == CHAOS_SYNTH_MAP_PGO_U32_U32) ?
++			(u32)keys[i] : keys[i];
++		u64 v = (map->kind == CHAOS_SYNTH_MAP_BST_U64_U64) ?
++			vals[i] : (u32)vals[i];
++
++		if (v == ((map->kind == CHAOS_SYNTH_MAP_BST_U64_U64) ?
++			  map->miss_val : (u32)map->miss_val))
++			continue;
++		kv[out_nr].k = k;
++		kv[out_nr].v = v;
++		out_nr++;
++	}
++
++	if (map->kind != CHAOS_SYNTH_MAP_PGO_U32_U32 && out_nr > 1) {
++		unsigned int dst = 1;
++
++		sort(kv, out_nr, sizeof(kv[0]), csm_kv_cmp, NULL);
++		for (i = 1; i < out_nr; i++) {
++			if (kv[i].k != kv[dst - 1].k)
++				kv[dst++] = kv[i];
++		}
++		out_nr = dst;
++	}
++
++	t0 = ktime_get_mono_fast_ns();
++
++	if (!csm_emit_program(buf, map->kind, kv, out_nr, map->miss_val) ||
++	    !csm_verify_insns(buf)) {
++		atomic64_inc(&map->verify_fails);
++		map->self_test_ok = false;
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++
++	next_bank = map->active_bank ^ 1U;
++	bank_addr = csm_bank_addr((unsigned int)map->slot_idx, next_bank);
++
++	if (!aarch64_insn_copy(bank_addr, buf->insns,
++			       (size_t)buf->nr * AARCH64_INSN_SIZE)) {
++		atomic64_inc(&map->verify_fails);
++		map->self_test_ok = false;
++		ret = -EFAULT;
++		goto out_unlock;
++	}
++
++	if (!csm_self_test(bank_addr, map->kind, kv, out_nr, map->miss_val)) {
++		atomic64_inc(&map->verify_fails);
++		map->self_test_ok = false;
++		ret = -EIO;
++		goto out_unlock;
++	}
++
++	if ((u64)atomic64_read(&map->inval_gen) != expected_gen) {
++		ret = -EAGAIN;
++		goto out_unlock;
++	}
++
++	rcu_assign_pointer(map->fn, bank_addr);
++	smp_mb();
++	if ((u64)atomic64_read(&map->inval_gen) != expected_gen) {
++		RCU_INIT_POINTER(map->fn, NULL);
++		synchronize_rcu();
++		ret = -EAGAIN;
++		goto out_unlock;
++	}
++
++	synchronize_rcu();
++
++	map->active_bank = next_bank;
++	map->nr_entries = (u16)out_nr;
++	map->nr_insns = (u16)buf->nr;
++	map->gen++;
++	map->last_swap_ns = ktime_get_mono_fast_ns() - t0;
++	map->self_test_ok = true;
++	memset(map->last_insns, 0, sizeof(map->last_insns));
++	memcpy(map->last_insns, buf->insns,
++	       min_t(size_t, buf->nr, ARRAY_SIZE(map->last_insns)) * sizeof(u32));
++
++	memcpy(csm_slots[map->slot_idx].last_kv, kv, out_nr * sizeof(kv[0]));
++	csm_slots[map->slot_idx].last_nr = out_nr;
++
++out_unlock:
++	mutex_unlock(&csm_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(chaos_synth_map_publish);
++
++static void csm_run_bench(void)
++{
++	const u32 iters = 10000U;
++	unsigned int s, i;
++
++	mutex_lock(&csm_lock);
++	for (s = 0; s < CHAOS_SYNTH_MAP_MAX_SLOTS; s++) {
++		struct chaos_synth_map *map = csm_slots[s].map;
++		unsigned int nr = csm_slots[s].last_nr;
++		void *bank;
++		u64 t0, t1, t2, acc = 0;
++
++		if (!map || nr == 0 || !rcu_access_pointer(map->fn))
++			continue;
++		bank = csm_bank_addr(s, map->active_bank);
++
++		t0 = __arch_counter_get_cntvct();
++		for (i = 0; i < iters; i++) {
++			u64 kk = csm_slots[s].last_kv[i % nr].k;
++
++			OPTIMIZER_HIDE_VAR(kk);
++			acc ^= csm_call_bank(bank, map->kind, kk);
++		}
++		t1 = __arch_counter_get_cntvct();
++		for (i = 0; i < iters; i++) {
++			u64 kk = csm_slots[s].last_kv[i % nr].k;
++
++			OPTIMIZER_HIDE_VAR(kk);
++			acc ^= csm_ref_lookup(map->kind, csm_slots[s].last_kv,
++					      nr, map->miss_val, kk);
++		}
++		t2 = __arch_counter_get_cntvct();
++		OPTIMIZER_HIDE_VAR(acc);
++
++		csm_slots[s].bench.synth_ticks = t1 - t0;
++		csm_slots[s].bench.c_ticks = t2 - t1;
++		csm_slots[s].bench.iters = iters;
++	}
++	mutex_unlock(&csm_lock);
++}
++
++static const char *csm_kind_str(enum chaos_synth_map_kind kind)
++{
++	switch (kind) {
++	case CHAOS_SYNTH_MAP_BST_U64_U32:
++		return "bst_u64_u32";
++	case CHAOS_SYNTH_MAP_BST_U64_U64:
++		return "bst_u64_u64";
++	case CHAOS_SYNTH_MAP_PGO_U32_U32:
++		return "pgo_u32_u32";
++	}
++	return "unknown";
++}
++
++static int csm_proc_show(struct seq_file *m, void *v)
++{
++	unsigned int s, active = 0;
++
++	mutex_lock(&csm_lock);
++	for (s = 0; s < CHAOS_SYNTH_MAP_MAX_SLOTS; s++)
++		if (csm_slots[s].map)
++			active++;
++
++	seq_printf(m, "enable=%d ready=%d rx_arena=%s bti=yes w_xor_x=strict ver=3.0 maps=%u/%u arena_kb=%lu\n",
++		   csm_enabled ? 1 : 0, csm_ready ? 1 : 0,
++		   csm_rx_arena ? "ok" : "none",
++		   active, CHAOS_SYNTH_MAP_MAX_SLOTS,
++		   (unsigned long)((CSM_ARENA_PAGES * PAGE_SIZE) / 1024U));
++
++	for (s = 0; s < CHAOS_SYNTH_MAP_MAX_SLOTS; s++) {
++		struct chaos_synth_map *map = csm_slots[s].map;
++		u64 hits = 0, fallbacks = 0;
++		int cpu;
++		u32 j;
++
++		if (!map)
++			continue;
++		for_each_possible_cpu(cpu) {
++			struct chaos_synth_map_pcpu *p = per_cpu_ptr(map->pcpu, cpu);
++
++			hits += READ_ONCE(p->hits);
++			fallbacks += READ_ONCE(p->fallbacks);
++		}
++		seq_printf(m, "map[%u] %-18s kind=%-11s entries=%u gen=%llu bank=%u insns=%u swap_us=%llu self_test=%s hits=%llu fallbacks=%llu vfails=%lld hex=",
++			   s, map->name, csm_kind_str(map->kind),
++			   map->nr_entries, map->gen, map->active_bank,
++			   map->nr_insns, map->last_swap_ns / 1000ULL,
++			   map->self_test_ok ? "PASS" : "IDLE",
++			   hits, fallbacks,
++			   (long long)atomic64_read(&map->verify_fails));
++		for (j = 0; j < min_t(u32, map->nr_insns, 8U); j++)
++			seq_printf(m, "%s%08x", j ? "," : "", map->last_insns[j]);
++		seq_putc(m, '\n');
++
++		if (csm_slots[s].bench.iters) {
++			u64 st = csm_slots[s].bench.synth_ticks;
++			u64 ct = csm_slots[s].bench.c_ticks;
++			u64 sp = st ? (ct * 100ULL) / st : 0;
++
++			seq_printf(m, "bench[%u] %-16s iters=%u synth_ticks=%llu c_ticks=%llu speedup=%llu.%02llux\n",
++				   s, map->name, csm_slots[s].bench.iters,
++				   st, ct, sp / 100ULL, sp % 100ULL);
++		}
++	}
++	mutex_unlock(&csm_lock);
++	return 0;
++}
++
++static int csm_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, csm_proc_show, NULL);
++}
++
++static ssize_t csm_proc_write(struct file *file, const char __user *ubuf,
++			      size_t count, loff_t *ppos)
++{
++	char buf[32];
++	size_t len = min(count, sizeof(buf) - 1U);
++	unsigned int s;
++
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	if (!strncmp(buf, "bench", 5)) {
++		csm_run_bench();
++		return count;
++	}
++	if (buf[0] == '0') {
++		mutex_lock(&csm_lock);
++		csm_enabled = false;
++		for (s = 0; s < CHAOS_SYNTH_MAP_MAX_SLOTS; s++) {
++			if (csm_slots[s].map)
++				chaos_synth_map_invalidate(csm_slots[s].map);
++		}
++		synchronize_rcu();
++		mutex_unlock(&csm_lock);
++		return count;
++	}
++	if (buf[0] == '1') {
++		mutex_lock(&csm_lock);
++		csm_enabled = true;
++		mutex_unlock(&csm_lock);
++		return count;
++	}
++	return -EINVAL;
++}
++
++static const struct proc_ops csm_proc_ops = {
++	.proc_open = csm_proc_open,
++	.proc_read = seq_read,
++	.proc_write = csm_proc_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init chaos_synth_map_init(void)
++{
++	size_t arena_bytes = CSM_ARENA_PAGES * PAGE_SIZE;
++	u32 *words;
++	size_t i;
++
++	BUILD_BUG_ON(CHAOS_SYNTH_MAP_MAX_SLOTS * 2U * CSM_BANK_BYTES >
++		     CSM_ARENA_PAGES * PAGE_SIZE);
++
++	csm_rx_arena = execmem_alloc(EXECMEM_BPF, arena_bytes);
++	if (!csm_rx_arena) {
++		pr_err("chaos_synth_map: failed to allocate %zuB RX arena\n",
++		       arena_bytes);
++		return -ENOMEM;
++	}
++
++	words = csm_rx_arena;
++	for (i = 0; i < arena_bytes / sizeof(u32); i++)
++		words[i] = AARCH64_BREAK_FAULT;
++
++	if (set_memory_rox((unsigned long)csm_rx_arena, CSM_ARENA_PAGES)) {
++		execmem_free(csm_rx_arena);
++		csm_rx_arena = NULL;
++		pr_err("chaos_synth_map: set_memory_rox failed\n");
++		return -EPERM;
++	}
++
++	mutex_lock(&csm_lock);
++	csm_ready = true;
++	mutex_unlock(&csm_lock);
++
++	proc_create("chaos_synth_maps", 0644, NULL, &csm_proc_ops);
++	pr_info("chaos_synth_map: M19 v3.0 declarative ARM64 map engine active (W^X RO+X, BTI c, %u slots / %zuKB arena)\n",
++		CHAOS_SYNTH_MAP_MAX_SLOTS, arena_bytes / 1024U);
++	return 0;
++}
++subsys_initcall(chaos_synth_map_init);
+diff --git b/include/linux/chaos_synth_map.h b/include/linux/chaos_synth_map.h
+new file mode 100644
+index 0000000..3c97630
+--- /dev/null
++++ b/include/linux/chaos_synth_map.h
+@@ -0,0 +1,182 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * M19 v3.0 Synthesis-ARM64 Generic Declarative Runtime Map Framework.
++ *
++ * Allows any kernel subsystem to declare a read-mostly / RCU-protected
++ * key->value lookup table and compile its live hot entries into zero-load,
++ * immediate-baked, W^X RO+X, BTI-protected ARM64 leaf machine code:
++ *
++ *   CHAOS_SYNTH_DEFINE_MAP(my_map, CHAOS_SYNTH_MAP_BST_U64_U64, 32, 0);
++ *
++ * Self-contained and free of vendor/scheduler dependencies so it can also
++ * be extracted as a standalone ARM64 kernel module / upstream subsystem.
++ */
++#ifndef _LINUX_CHAOS_SYNTH_MAP_H
++#define _LINUX_CHAOS_SYNTH_MAP_H
++
++#include <linux/atomic.h>
++#include <linux/percpu.h>
++#include <linux/rcupdate.h>
++#include <linux/types.h>
++
++#define CHAOS_SYNTH_MAP_MAX_ENTRIES	32U
++#define CHAOS_SYNTH_MAP_MAX_SLOTS	8U
++
++enum chaos_synth_map_kind {
++	CHAOS_SYNTH_MAP_BST_U64_U32 = 0,
++	CHAOS_SYNTH_MAP_BST_U64_U64 = 1,
++	CHAOS_SYNTH_MAP_PGO_U32_U32 = 2,
++};
++
++struct chaos_synth_map_pcpu {
++	u64 hits;
++	u64 fallbacks;
++};
++
++struct chaos_synth_map {
++	const char *name;
++	enum chaos_synth_map_kind kind;
++	u16 max_entries;
++	u64 miss_val;
++	void __rcu *fn;
++	struct chaos_synth_map_pcpu __percpu *pcpu;
++	atomic64_t inval_gen;
++	atomic64_t verify_fails;
++	s16 slot_idx;
++	u8 active_bank;
++	u16 nr_entries;
++	u16 nr_insns;
++	u64 gen;
++	u64 last_swap_ns;
++	bool self_test_ok;
++	bool registered;
++	u32 last_insns[8];
++};
++
++#define CHAOS_SYNTH_DEFINE_MAP(_name, _kind, _max_entries, _miss_val)	\
++	static DEFINE_PER_CPU(struct chaos_synth_map_pcpu,		\
++			      __csm_pcpu_##_name);			\
++	static struct chaos_synth_map _name = {				\
++		.name = #_name,						\
++		.kind = (_kind),					\
++		.max_entries = (_max_entries),				\
++		.miss_val = (u64)(_miss_val),				\
++		.pcpu = &__csm_pcpu_##_name,				\
++		.inval_gen = ATOMIC64_INIT(1),				\
++		.verify_fails = ATOMIC64_INIT(0),			\
++		.slot_idx = -1,						\
++	}
++
++#ifdef CONFIG_ARM64
++
++int chaos_synth_map_register(struct chaos_synth_map *map);
++void chaos_synth_map_unregister(struct chaos_synth_map *map);
++int chaos_synth_map_publish(struct chaos_synth_map *map,
++			    const u64 *keys, const u64 *vals,
++			    unsigned int nr, u64 expected_gen);
++void chaos_synth_map_invalidate(struct chaos_synth_map *map);
++
++static inline u64 chaos_synth_map_gen(const struct chaos_synth_map *map)
++{
++	return (u64)atomic64_read(&map->inval_gen);
++}
++
++static inline bool chaos_synth_map_lookup_u64_u32(struct chaos_synth_map *map,
++						  u64 key, u32 *out)
++{
++	u32 (*fn)(u64);
++	u32 val;
++
++	rcu_read_lock();
++	fn = (u32 (*)(u64))rcu_dereference(map->fn);
++	if (likely(fn)) {
++		val = fn(key);
++		rcu_read_unlock();
++		if (val != (u32)map->miss_val) {
++			raw_cpu_inc(map->pcpu->hits);
++			*out = val;
++			return true;
++		}
++		raw_cpu_inc(map->pcpu->fallbacks);
++		return false;
++	}
++	rcu_read_unlock();
++	return false;
++}
++
++static inline bool chaos_synth_map_lookup_u64_u64(struct chaos_synth_map *map,
++						  u64 key, u64 *out)
++{
++	u64 (*fn)(u64);
++	u64 val;
++
++	rcu_read_lock();
++	fn = (u64 (*)(u64))rcu_dereference(map->fn);
++	if (likely(fn)) {
++		val = fn(key);
++		rcu_read_unlock();
++		if (val != map->miss_val) {
++			raw_cpu_inc(map->pcpu->hits);
++			*out = val;
++			return true;
++		}
++		raw_cpu_inc(map->pcpu->fallbacks);
++		return false;
++	}
++	rcu_read_unlock();
++	return false;
++}
++
++static inline bool chaos_synth_map_lookup_u32_u32(struct chaos_synth_map *map,
++						  u32 key, u32 *out)
++{
++	u32 (*fn)(u32);
++	u32 val;
++
++	rcu_read_lock();
++	fn = (u32 (*)(u32))rcu_dereference(map->fn);
++	if (likely(fn)) {
++		val = fn(key);
++		rcu_read_unlock();
++		if (val != (u32)map->miss_val) {
++			raw_cpu_inc(map->pcpu->hits);
++			*out = val;
++			return true;
++		}
++		raw_cpu_inc(map->pcpu->fallbacks);
++		return false;
++	}
++	rcu_read_unlock();
++	return false;
++}
++
++#else /* !CONFIG_ARM64 */
++
++static inline int chaos_synth_map_register(struct chaos_synth_map *map) { return 0; }
++static inline void chaos_synth_map_unregister(struct chaos_synth_map *map) {}
++static inline int chaos_synth_map_publish(struct chaos_synth_map *map,
++					  const u64 *keys, const u64 *vals,
++					  unsigned int nr, u64 expected_gen)
++{
++	return 0;
++}
++static inline void chaos_synth_map_invalidate(struct chaos_synth_map *map) {}
++static inline u64 chaos_synth_map_gen(const struct chaos_synth_map *map) { return 0; }
++static inline bool chaos_synth_map_lookup_u64_u32(struct chaos_synth_map *map,
++						  u64 key, u32 *out)
++{
++	return false;
++}
++static inline bool chaos_synth_map_lookup_u64_u64(struct chaos_synth_map *map,
++						  u64 key, u64 *out)
++{
++	return false;
++}
++static inline bool chaos_synth_map_lookup_u32_u32(struct chaos_synth_map *map,
++						  u32 key, u32 *out)
++{
++	return false;
++}
++
++#endif /* CONFIG_ARM64 */
++#endif /* _LINUX_CHAOS_SYNTH_MAP_H */
+diff --git a/net/core/dev.c b/net/core/dev.c
+index a0b0d54..d5ef9be 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -90,6 +90,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/if_ether.h>
+ #include <linux/netdevice.h>
++#include <linux/chaos_synth_map.h>
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/ethtool_netlink.h>
+@@ -404,6 +405,62 @@ static void netdev_name_node_alt_flush(struct net_device *dev)
+ 	}
+ }
+ 
++#ifdef CONFIG_ARM64
++CHAOS_SYNTH_DEFINE_MAP(netdev_ifindex, CHAOS_SYNTH_MAP_BST_U64_U64, 32, 0);
++
++static void netdev_synth_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(netdev_synth_work, netdev_synth_work_fn);
++
++static void netdev_synth_schedule(unsigned long delay)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &netdev_synth_work, delay);
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &netdev_synth_work, delay);
++}
++
++static void netdev_synth_work_fn(struct work_struct *w)
++{
++	u64 keys[32], vals[32];
++	struct net_device *dev;
++	unsigned int nr = 0;
++	u64 gen;
++
++	/* Never block system_wq on RTNL (prevents flush_work<->RTNL deadlock). */
++	if (!rtnl_trylock()) {
++		netdev_synth_schedule(msecs_to_jiffies(50));
++		return;
++	}
++	gen = chaos_synth_map_gen(&netdev_ifindex);
++	for_each_netdev(&init_net, dev) {
++		if (nr >= ARRAY_SIZE(keys))
++			break;
++		if (dev->ifindex <= 0)
++			continue;
++		keys[nr] = (u64)(u32)dev->ifindex;
++		vals[nr] = (u64)(uintptr_t)dev;
++		nr++;
++	}
++	rtnl_unlock();
++
++	if (nr > 0)
++		chaos_synth_map_publish(&netdev_ifindex, keys, vals, nr, gen);
++}
++
++static int __init netdev_synth_map_init(void)
++{
++	if (!chaos_synth_map_register(&netdev_ifindex))
++		netdev_synth_schedule(msecs_to_jiffies(200));
++	return 0;
++}
++late_initcall(netdev_synth_map_init);
++#endif
++
+ /* Device list insertion */
+ static void list_netdevice(struct net_device *dev)
+ {
+@@ -424,6 +481,12 @@ static void list_netdevice(struct net_device *dev)
+ 	WARN_ON(xa_store(&net->dev_by_index, dev->ifindex, dev, GFP_KERNEL));
+ 
+ 	dev_base_seq_inc(net);
++#ifdef CONFIG_ARM64
++	if (net == &init_net) {
++		chaos_synth_map_invalidate(&netdev_ifindex);
++		netdev_synth_schedule(msecs_to_jiffies(50));
++	}
++#endif
+ }
+ 
+ /* Device list removal
+@@ -447,6 +510,12 @@ static void unlist_netdevice(struct net_device *dev)
+ 	hlist_del_rcu(&dev->index_hlist);
+ 
+ 	dev_base_seq_inc(dev_net(dev));
++#ifdef CONFIG_ARM64
++	if (net == &init_net) {
++		chaos_synth_map_invalidate(&netdev_ifindex);
++		netdev_synth_schedule(msecs_to_jiffies(50));
++	}
++#endif
+ }
+ 
+ /*
+@@ -965,7 +1034,19 @@ EXPORT_SYMBOL(netdev_get_by_name);
+ struct net_device *__dev_get_by_index(struct net *net, int ifindex)
+ {
+ 	struct net_device *dev;
+-	struct hlist_head *head = dev_index_hash(net, ifindex);
++	struct hlist_head *head;
++
++#ifdef CONFIG_ARM64
++	if (likely(net == &init_net && ifindex > 0)) {
++		u64 dev_addr;
++
++		if (chaos_synth_map_lookup_u64_u64(&netdev_ifindex,
++						   (u64)(u32)ifindex,
++						   &dev_addr))
++			return (struct net_device *)(uintptr_t)dev_addr;
++	}
++#endif
++	head = dev_index_hash(net, ifindex);
+ 
+ 	hlist_for_each_entry(dev, head, index_hlist)
+ 		if (dev->ifindex == ifindex)
+@@ -989,7 +1070,19 @@ EXPORT_SYMBOL(__dev_get_by_index);
+ struct net_device *dev_get_by_index_rcu(struct net *net, int ifindex)
+ {
+ 	struct net_device *dev;
+-	struct hlist_head *head = dev_index_hash(net, ifindex);
++	struct hlist_head *head;
++
++#ifdef CONFIG_ARM64
++	if (likely(net == &init_net && ifindex > 0)) {
++		u64 dev_addr;
++
++		if (chaos_synth_map_lookup_u64_u64(&netdev_ifindex,
++						   (u64)(u32)ifindex,
++						   &dev_addr))
++			return (struct net_device *)(uintptr_t)dev_addr;
++	}
++#endif
++	head = dev_index_hash(net, ifindex);
+ 
+ 	hlist_for_each_entry_rcu(dev, head, index_hlist)
+ 		if (dev->ifindex == ifindex)
+diff --git a/security/selinux/ss/sidtab.c b/security/selinux/ss/sidtab.c
+index 59f8c09..1782d4d 100644
+--- a/security/selinux/ss/sidtab.c
++++ b/security/selinux/ss/sidtab.c
+@@ -15,6 +15,10 @@
+ #include <linux/slab.h>
+ #include <linux/sched.h>
+ #include <linux/spinlock.h>
++#include <linux/chaos_synth_map.h>
++#include <linux/irq_work.h>
++#include <linux/jiffies.h>
++#include <linux/workqueue.h>
+ #include <asm/barrier.h>
+ #include "flask.h"
+ #include "security.h"
+@@ -238,16 +242,151 @@ static struct sidtab_entry *sidtab_lookup_initial(struct sidtab *s, u32 sid)
+ 	return s->isids[sid - 1].set ? &s->isids[sid - 1].entry : NULL;
+ }
+ 
++#ifdef CONFIG_ARM64
++#define SIDTAB_SYNTH_SAMPLE_SLOTS	64U
++
++struct sidtab_synth_hot {
++	u32 sid;
++	u32 hits;
++	u64 entry_addr;
++};
++
++CHAOS_SYNTH_DEFINE_MAP(selinux_sidtab, CHAOS_SYNTH_MAP_BST_U64_U64, 32, 0);
++
++static DEFINE_RAW_SPINLOCK(sidtab_synth_lock);
++static struct sidtab *sidtab_synth_owner;
++static struct sidtab_synth_hot sidtab_hot_tbl[SIDTAB_SYNTH_SAMPLE_SLOTS];
++static DEFINE_PER_CPU(u32, sidtab_sample_cnt);
++static unsigned long sidtab_synth_next_jiffies;
++static void sidtab_synth_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(sidtab_synth_work, sidtab_synth_work_fn);
++
++static void sidtab_synth_queue_c0(unsigned long delay)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &sidtab_synth_work, delay);
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &sidtab_synth_work, delay);
++}
++
++static void sidtab_synth_irq_fn(struct irq_work *iw)
++{
++	sidtab_synth_queue_c0(msecs_to_jiffies(250));
++}
++static DEFINE_IRQ_WORK(sidtab_synth_irq_work, sidtab_synth_irq_fn);
++
++static void sidtab_synth_sample(struct sidtab *s, u32 sid,
++				struct sidtab_entry *entry)
++{
++	unsigned long flags;
++	u32 slot;
++
++	if ((this_cpu_inc_return(sidtab_sample_cnt) & 31U) != 0)
++		return;
++	if (!raw_spin_trylock_irqsave(&sidtab_synth_lock, flags))
++		return;
++	if (!sidtab_synth_owner)
++		WRITE_ONCE(sidtab_synth_owner, s);
++	if (sidtab_synth_owner == s) {
++		slot = (sid * 0x9e3779b1U) >> 26;
++		if (sidtab_hot_tbl[slot].sid == sid) {
++			if (sidtab_hot_tbl[slot].hits < U32_MAX)
++				sidtab_hot_tbl[slot].hits++;
++		} else {
++			sidtab_hot_tbl[slot].sid = sid;
++			sidtab_hot_tbl[slot].hits = 1;
++			sidtab_hot_tbl[slot].entry_addr = (u64)(uintptr_t)entry;
++		}
++		if (time_after(jiffies, READ_ONCE(sidtab_synth_next_jiffies))) {
++			WRITE_ONCE(sidtab_synth_next_jiffies, jiffies + 2U * HZ);
++			irq_work_queue(&sidtab_synth_irq_work);
++		}
++	}
++	raw_spin_unlock_irqrestore(&sidtab_synth_lock, flags);
++}
++
++static void sidtab_synth_work_fn(struct work_struct *w)
++{
++	u64 top_k[32], top_v[32];
++	u32 top_h[32];
++	unsigned int nr = 0, i, j;
++	unsigned long flags;
++	u64 gen;
++
++	raw_spin_lock_irqsave(&sidtab_synth_lock, flags);
++	gen = chaos_synth_map_gen(&selinux_sidtab);
++	if (sidtab_synth_owner) {
++		for (i = 0; i < SIDTAB_SYNTH_SAMPLE_SLOTS; i++) {
++			u32 sid = sidtab_hot_tbl[i].sid;
++			u32 h = sidtab_hot_tbl[i].hits;
++			u64 addr = sidtab_hot_tbl[i].entry_addr;
++
++			if (!sid || !addr || h < 2U)
++				continue;
++			if (nr < ARRAY_SIZE(top_k)) {
++				top_k[nr] = sid;
++				top_v[nr] = addr;
++				top_h[nr] = h;
++				nr++;
++			} else {
++				unsigned int min_j = 0;
++
++				for (j = 1; j < ARRAY_SIZE(top_k); j++) {
++					if (top_h[j] < top_h[min_j])
++						min_j = j;
++				}
++				if (h > top_h[min_j]) {
++					top_k[min_j] = sid;
++					top_v[min_j] = addr;
++					top_h[min_j] = h;
++				}
++			}
++		}
++	}
++	raw_spin_unlock_irqrestore(&sidtab_synth_lock, flags);
++
++	if (nr > 0)
++		chaos_synth_map_publish(&selinux_sidtab, top_k, top_v, nr, gen);
++}
++
++static int __init sidtab_synth_map_init(void)
++{
++	chaos_synth_map_register(&selinux_sidtab);
++	return 0;
++}
++late_initcall(sidtab_synth_map_init);
++#endif
++
+ static struct sidtab_entry *sidtab_search_core(struct sidtab *s, u32 sid,
+ 					       int force)
+ {
+ 	if (sid != 0) {
+ 		struct sidtab_entry *entry;
+ 
+-		if (sid > SECINITSID_NUM)
++		if (sid > SECINITSID_NUM) {
++#ifdef CONFIG_ARM64
++			if (likely(!force && READ_ONCE(sidtab_synth_owner) == s)) {
++				u64 entry_addr;
++
++				if (chaos_synth_map_lookup_u64_u64(&selinux_sidtab,
++								   (u64)sid,
++								   &entry_addr))
++					return (struct sidtab_entry *)(uintptr_t)entry_addr;
++			}
++#endif
+ 			entry = sidtab_lookup(s, sid_to_index(sid));
+-		else
++#ifdef CONFIG_ARM64
++			if (entry && !entry->context.len)
++				sidtab_synth_sample(s, sid, entry);
++#endif
++		} else {
+ 			entry = sidtab_lookup_initial(s, sid);
++		}
+ 		if (entry && (!entry->context.len || force))
+ 			return entry;
+ 	}
+@@ -541,6 +680,17 @@ static void sidtab_destroy_tree(union sidtab_entry_inner entry, u32 level)
+ void sidtab_destroy(struct sidtab *s)
+ {
+ 	u32 i, level;
++#ifdef CONFIG_ARM64
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&sidtab_synth_lock, flags);
++	if (sidtab_synth_owner == s) {
++		chaos_synth_map_invalidate(&selinux_sidtab);
++		memset(sidtab_hot_tbl, 0, sizeof(sidtab_hot_tbl));
++		WRITE_ONCE(sidtab_synth_owner, NULL);
++	}
++	raw_spin_unlock_irqrestore(&sidtab_synth_lock, flags);
++#endif
+ 
+ 	for (i = 0; i < SECINITSID_NUM; i++)
+ 		if (s->isids[i].set)

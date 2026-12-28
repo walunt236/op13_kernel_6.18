@@ -1,0 +1,516 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] arm64/fs/futex/net: M25-A kernel-wide runtime_const immediate expansion
+
+Extends Linux 6.18 ARM64 runtime_const (previously limited to fs/dcache.c)
+with two new immediate-patching primitives and expands coverage 9x (2 -> 18
+runtime-patched boot-once symbols) across 5 built-in hot lookup subsystems:
+- Adds runtime_const_u32() (2-insn movz/movk w) and
+  runtime_const_shift_right_64() (1-insn 64-bit lsr x) with asm-generic
+  fallbacks, plus SMP kick_all_cpus_sync() broadcast in runtime_const_fixup()
+  when called post-smp_init() (core_initcall / subsys_initcall).
+- Converts fs/inode.c (inode_hashtable, i_hash_shift, i_hash_mask across all
+  11 lookup/insert sites + hash()), fs/namespace.c (mount_hashtable,
+  m_hash_shift, m_hash_mask, mountpoint_hashtable, mp_hash_shift,
+  mp_hash_mask), kernel/futex/core.c (futex_queues_node0, futex_hashmask_rc
+  under !CONFIG_NUMA), kernel/time/posix-timers.c (timer_buckets_rc,
+  timer_hashmask_rc), and net/ipv4/route.c (ip_idents, ip_tstamps,
+  ip_idents_mask) to zero-memory-load patched immediates.
+- Strictly built-in vmlinux-only static symbols; zero module ABI impact.
+
+diff --git a/arch/arm64/include/asm/runtime-const.h b/arch/arm64/include/asm/runtime-const.h
+index 31a6f94..0a7cf3f 100644
+--- a/arch/arm64/include/asm/runtime-const.h
++++ b/arch/arm64/include/asm/runtime-const.h
+@@ -2,6 +2,7 @@
+ #ifndef _ASM_RUNTIME_CONST_H
+ #define _ASM_RUNTIME_CONST_H
+ 
++#include <linux/smp.h>
+ #include <asm/cacheflush.h>
+ #include <asm/text-patching.h>
+ 
+@@ -32,6 +33,28 @@
+ 		:"r" (0u+(val)));				\
+ 	__ret; })
+ 
++#define runtime_const_shift_right_64(val, sym) ({		\
++	unsigned long __ret;					\
++	asm_inline("1:\t"					\
++		"lsr %0,%1,#12\n\t"				\
++		".pushsection runtime_shift64_" #sym ",\"a\"\n\t"	\
++		".long 1b - .\n\t"				\
++		".popsection"					\
++		:"=r" (__ret)					\
++		:"r" ((unsigned long)(val)));			\
++	__ret; })
++
++#define runtime_const_u32(sym) ({				\
++	u32 __ret;						\
++	asm_inline("1:\t"					\
++		"movz %w0, #0xcdef\n\t"			\
++		"movk %w0, #0x89ab, lsl #16\n\t"		\
++		".pushsection runtime_u32_" #sym ",\"a\"\n\t"	\
++		".long 1b - .\n\t"				\
++		".popsection"					\
++		:"=r" (__ret));					\
++	__ret; })
++
+ #define runtime_const_init(type, sym) do {		\
+ 	extern s32 __start_runtime_##type##_##sym[];	\
+ 	extern s32 __stop_runtime_##type##_##sym[];	\
+@@ -60,6 +83,13 @@ static inline void __runtime_fixup_ptr(void *where, unsigned long val)
+ }
+ 
+ /* Immediate value is 6 bits starting at bit #16 */
++static inline void __runtime_fixup_u32(void *where, unsigned long val)
++{
++	__le32 *p = where;
++	__runtime_fixup_16(p, val);
++	__runtime_fixup_16(p + 1, val >> 16);
++}
++
+ static inline void __runtime_fixup_shift(void *where, unsigned long val)
+ {
+ 	__le32 *p = where;
+@@ -69,13 +99,26 @@ static inline void __runtime_fixup_shift(void *where, unsigned long val)
+ 	aarch64_insn_patch_text_nosync(p, insn);
+ }
+ 
++static inline void __runtime_fixup_shift64(void *where, unsigned long val)
++{
++	__runtime_fixup_shift(where, val);
++}
++
+ static inline void runtime_const_fixup(void (*fn)(void *, unsigned long),
+ 	unsigned long val, s32 *start, s32 *end)
+ {
++	if (start == end)
++		return;
+ 	while (start < end) {
+ 		fn(*start + (void *)start, val);
+ 		start++;
+ 	}
++	/*
++	 * Early start_kernel() callers run UP on CPU0; core/subsys initcalls
++	 * run after smp_init(), so broadcast ISB across all online CPUs.
++	 */
++	if (num_online_cpus() > 1)
++		kick_all_cpus_sync();
+ }
+ 
+ #endif
+diff --git a/fs/inode.c b/fs/inode.c
+index 90e72de..77c1e19 100644
+--- a/fs/inode.c
++++ b/fs/inode.c
+@@ -23,6 +23,7 @@
+ #include <linux/rw_hint.h>
+ #include <linux/seq_file.h>
+ #include <linux/debugfs.h>
++#include <asm/runtime-const.h>
+ #include <trace/events/writeback.h>
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/timestamp.h>
+@@ -64,9 +65,9 @@
+  *   inode_hash_lock
+  */
+ 
+-static unsigned int i_hash_mask __ro_after_init;
+-static unsigned int i_hash_shift __ro_after_init;
+-static struct hlist_head *inode_hashtable __ro_after_init;
++static unsigned int i_hash_mask __ro_after_init __used;
++static unsigned int i_hash_shift __ro_after_init __used;
++static struct hlist_head *inode_hashtable __ro_after_init __used;
+ static __cacheline_aligned_in_smp DEFINE_SPINLOCK(inode_hash_lock);
+ 
+ /*
+@@ -651,8 +652,8 @@ static unsigned long hash(struct super_block *sb, unsigned long hashval)
+ 
+ 	tmp = (hashval * (unsigned long)sb) ^ (GOLDEN_RATIO_PRIME + hashval) /
+ 			L1_CACHE_BYTES;
+-	tmp = tmp ^ ((tmp ^ GOLDEN_RATIO_PRIME) >> i_hash_shift);
+-	return tmp & i_hash_mask;
++	tmp = tmp ^ runtime_const_shift_right_64(tmp ^ GOLDEN_RATIO_PRIME, i_hash_shift);
++	return tmp & runtime_const_u32(i_hash_mask);
+ }
+ 
+ /**
+@@ -665,7 +666,7 @@ static unsigned long hash(struct super_block *sb, unsigned long hashval)
+  */
+ void __insert_inode_hash(struct inode *inode, unsigned long hashval)
+ {
+-	struct hlist_head *b = inode_hashtable + hash(inode->i_sb, hashval);
++	struct hlist_head *b = runtime_const_ptr(inode_hashtable) + hash(inode->i_sb, hashval);
+ 
+ 	spin_lock(&inode_hash_lock);
+ 	spin_lock(&inode->i_lock);
+@@ -1310,7 +1311,7 @@ struct inode *inode_insert5(struct inode *inode, unsigned long hashval,
+ 			    int (*test)(struct inode *, void *),
+ 			    int (*set)(struct inode *, void *), void *data)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(inode->i_sb, hashval);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(inode->i_sb, hashval);
+ 	struct inode *old;
+ 
+ 	might_sleep();
+@@ -1415,7 +1416,7 @@ struct inode *iget5_locked_rcu(struct super_block *sb, unsigned long hashval,
+ 		int (*test)(struct inode *, void *),
+ 		int (*set)(struct inode *, void *), void *data)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(sb, hashval);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, hashval);
+ 	struct inode *inode, *new;
+ 
+ 	might_sleep();
+@@ -1458,7 +1459,7 @@ EXPORT_SYMBOL_GPL(iget5_locked_rcu);
+  */
+ struct inode *iget_locked(struct super_block *sb, unsigned long ino)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(sb, ino);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, ino);
+ 	struct inode *inode;
+ 
+ 	might_sleep();
+@@ -1527,7 +1528,7 @@ EXPORT_SYMBOL(iget_locked);
+  */
+ static int test_inode_iunique(struct super_block *sb, unsigned long ino)
+ {
+-	struct hlist_head *b = inode_hashtable + hash(sb, ino);
++	struct hlist_head *b = runtime_const_ptr(inode_hashtable) + hash(sb, ino);
+ 	struct inode *inode;
+ 
+ 	hlist_for_each_entry_rcu(inode, b, i_hash) {
+@@ -1614,7 +1615,7 @@ EXPORT_SYMBOL(igrab);
+ struct inode *ilookup5_nowait(struct super_block *sb, unsigned long hashval,
+ 		int (*test)(struct inode *, void *), void *data)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(sb, hashval);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, hashval);
+ 	struct inode *inode;
+ 
+ 	spin_lock(&inode_hash_lock);
+@@ -1672,7 +1673,7 @@ EXPORT_SYMBOL_NS(ilookup5, "ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_an
+  */
+ struct inode *ilookup(struct super_block *sb, unsigned long ino)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(sb, ino);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, ino);
+ 	struct inode *inode;
+ 
+ 	might_sleep();
+@@ -1722,7 +1723,7 @@ struct inode *find_inode_nowait(struct super_block *sb,
+ 					     void *),
+ 				void *data)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(sb, hashval);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, hashval);
+ 	struct inode *inode, *ret_inode = NULL;
+ 	int mval;
+ 
+@@ -1767,7 +1768,7 @@ EXPORT_SYMBOL(find_inode_nowait);
+ struct inode *find_inode_rcu(struct super_block *sb, unsigned long hashval,
+ 			     int (*test)(struct inode *, void *), void *data)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(sb, hashval);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, hashval);
+ 	struct inode *inode;
+ 
+ 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+@@ -1805,7 +1806,7 @@ EXPORT_SYMBOL(find_inode_rcu);
+ struct inode *find_inode_by_ino_rcu(struct super_block *sb,
+ 				    unsigned long ino)
+ {
+-	struct hlist_head *head = inode_hashtable + hash(sb, ino);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, ino);
+ 	struct inode *inode;
+ 
+ 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
+@@ -1825,7 +1826,7 @@ int insert_inode_locked(struct inode *inode)
+ {
+ 	struct super_block *sb = inode->i_sb;
+ 	ino_t ino = inode->i_ino;
+-	struct hlist_head *head = inode_hashtable + hash(sb, ino);
++	struct hlist_head *head = runtime_const_ptr(inode_hashtable) + hash(sb, ino);
+ 
+ 	might_sleep();
+ 
+@@ -2562,6 +2563,9 @@ void __init inode_init_early(void)
+ 					&i_hash_mask,
+ 					0,
+ 					0);
++	runtime_const_init(ptr, inode_hashtable);
++	runtime_const_init(shift64, i_hash_shift);
++	runtime_const_init(u32, i_hash_mask);
+ }
+ 
+ void __init inode_init(void)
+@@ -2588,6 +2592,9 @@ void __init inode_init(void)
+ 					&i_hash_mask,
+ 					0,
+ 					0);
++	runtime_const_init(ptr, inode_hashtable);
++	runtime_const_init(shift64, i_hash_shift);
++	runtime_const_init(u32, i_hash_mask);
+ }
+ 
+ void init_special_inode(struct inode *inode, umode_t mode, dev_t rdev)
+diff --git a/fs/namespace.c b/fs/namespace.c
+index 1f9c4f8..9082d39 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -34,6 +34,7 @@
+ #include <linux/mnt_idmapping.h>
+ #include <linux/pidfs.h>
+ #include <linux/nstree.h>
++#include <asm/runtime-const.h>
+ 
+ #include "pnode.h"
+ #include "internal.h"
+@@ -42,10 +43,10 @@
+ /* Maximum number of mounts in a mount namespace */
+ static unsigned int sysctl_mount_max __read_mostly = 100000;
+ 
+-static unsigned int m_hash_mask __ro_after_init;
+-static unsigned int m_hash_shift __ro_after_init;
+-static unsigned int mp_hash_mask __ro_after_init;
+-static unsigned int mp_hash_shift __ro_after_init;
++static unsigned int m_hash_mask __ro_after_init __used;
++static unsigned int m_hash_shift __ro_after_init __used;
++static unsigned int mp_hash_mask __ro_after_init __used;
++static unsigned int mp_hash_shift __ro_after_init __used;
+ 
+ static __initdata unsigned long mhash_entries;
+ static int __init set_mhash_entries(char *str)
+@@ -84,8 +85,8 @@ static DEFINE_IDA(mnt_group_ida);
+ #define MNT_UNIQUE_ID_OFFSET (1ULL << 31)
+ static u64 mnt_id_ctr = MNT_UNIQUE_ID_OFFSET;
+ 
+-static struct hlist_head *mount_hashtable __ro_after_init;
+-static struct hlist_head *mountpoint_hashtable __ro_after_init;
++static struct hlist_head *mount_hashtable __ro_after_init __used;
++static struct hlist_head *mountpoint_hashtable __ro_after_init __used;
+ static struct kmem_cache *mnt_cache __ro_after_init;
+ static DECLARE_RWSEM(namespace_sem);
+ static HLIST_HEAD(unmounted);	/* protected by namespace_sem */
+@@ -205,15 +206,15 @@ static inline struct hlist_head *m_hash(struct vfsmount *mnt, struct dentry *den
+ {
+ 	unsigned long tmp = ((unsigned long)mnt / L1_CACHE_BYTES);
+ 	tmp += ((unsigned long)dentry / L1_CACHE_BYTES);
+-	tmp = tmp + (tmp >> m_hash_shift);
+-	return &mount_hashtable[tmp & m_hash_mask];
++	tmp = tmp + runtime_const_shift_right_64(tmp, m_hash_shift);
++	return runtime_const_ptr(mount_hashtable) + (tmp & runtime_const_u32(m_hash_mask));
+ }
+ 
+ static inline struct hlist_head *mp_hash(struct dentry *dentry)
+ {
+ 	unsigned long tmp = ((unsigned long)dentry / L1_CACHE_BYTES);
+-	tmp = tmp + (tmp >> mp_hash_shift);
+-	return &mountpoint_hashtable[tmp & mp_hash_mask];
++	tmp = tmp + runtime_const_shift_right_64(tmp, mp_hash_shift);
++	return runtime_const_ptr(mountpoint_hashtable) + (tmp & runtime_const_u32(mp_hash_mask));
+ }
+ 
+ static int mnt_alloc_id(struct mount *mnt)
+@@ -6174,6 +6175,13 @@ void __init mnt_init(void)
+ 	if (!mount_hashtable || !mountpoint_hashtable)
+ 		panic("Failed to allocate mount hash table\n");
+ 
++	runtime_const_init(ptr, mount_hashtable);
++	runtime_const_init(shift64, m_hash_shift);
++	runtime_const_init(u32, m_hash_mask);
++	runtime_const_init(ptr, mountpoint_hashtable);
++	runtime_const_init(shift64, mp_hash_shift);
++	runtime_const_init(u32, mp_hash_mask);
++
+ 	kernfs_init();
+ 
+ 	err = sysfs_init();
+diff --git a/include/asm-generic/runtime-const.h b/include/asm-generic/runtime-const.h
+index 6704994..3fd88f1 100644
+--- a/include/asm-generic/runtime-const.h
++++ b/include/asm-generic/runtime-const.h
+@@ -10,6 +10,8 @@
+  */
+ #define runtime_const_ptr(sym) (sym)
+ #define runtime_const_shift_right_32(val, sym) ((u32)(val)>>(sym))
++#define runtime_const_shift_right_64(val, sym) ((unsigned long)(val)>>(sym))
++#define runtime_const_u32(sym) ((u32)(sym))
+ #define runtime_const_init(type,sym) do { } while (0)
+ 
+ #endif
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index cf0189a..29071eb 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -957,7 +957,23 @@
+ 
+ #define RUNTIME_CONST_VARIABLES						\
+ 		RUNTIME_CONST(shift, d_hash_shift)			\
+-		RUNTIME_CONST(ptr, dentry_hashtable)
++		RUNTIME_CONST(ptr, dentry_hashtable)			\
++		RUNTIME_CONST(ptr, inode_hashtable)			\
++		RUNTIME_CONST(shift64, i_hash_shift)			\
++		RUNTIME_CONST(u32, i_hash_mask)				\
++		RUNTIME_CONST(ptr, mount_hashtable)			\
++		RUNTIME_CONST(shift64, m_hash_shift)			\
++		RUNTIME_CONST(u32, m_hash_mask)				\
++		RUNTIME_CONST(ptr, mountpoint_hashtable)		\
++		RUNTIME_CONST(shift64, mp_hash_shift)			\
++		RUNTIME_CONST(u32, mp_hash_mask)			\
++		RUNTIME_CONST(ptr, futex_queues_node0)			\
++		RUNTIME_CONST(u32, futex_hashmask_rc)			\
++		RUNTIME_CONST(ptr, timer_buckets_rc)			\
++		RUNTIME_CONST(u32, timer_hashmask_rc)			\
++		RUNTIME_CONST(ptr, ip_idents)				\
++		RUNTIME_CONST(ptr, ip_tstamps)				\
++		RUNTIME_CONST(u32, ip_idents_mask)
+ 
+ /* Alignment must be consistent with (kunit_suite *) in include/kunit/test.h */
+ #define KUNIT_TABLE()							\
+diff --git a/kernel/futex/core.c b/kernel/futex/core.c
+index 84c50ae..c53f56d 100644
+--- a/kernel/futex/core.c
++++ b/kernel/futex/core.c
+@@ -43,6 +43,7 @@
+ #include <linux/slab.h>
+ #include <linux/prctl.h>
+ #include <linux/mempolicy.h>
++#include <asm/runtime-const.h>
+ #include <linux/mmap_lock.h>
+ #include <linux/wait_bit.h>
+ 
+@@ -65,6 +66,9 @@ static struct {
+ #define futex_hashshift	(__futex_data.hashshift)
+ #define futex_queues	(__futex_data.queues)
+ 
++static struct futex_hash_bucket *futex_queues_node0 __ro_after_init __used;
++static unsigned int futex_hashmask_rc __ro_after_init __used;
++
+ struct futex_private_hash {
+ 	int		state;
+ 	unsigned int	hash_mask;
+@@ -394,6 +398,10 @@ __futex_hash(union futex_key *key, struct futex_private_hash *fph, struct futex_
+ 		      offsetof(typeof(*key), both.offset) / sizeof(u32),
+ 		      key->both.offset);
+ 
++#ifndef CONFIG_NUMA
++	return runtime_const_ptr(futex_queues_node0) +
++	       (hash & runtime_const_u32(futex_hashmask_rc));
++#else
+ 	if (node == FUTEX_NO_NODE) {
+ 		/*
+ 		 * In case of !FLAGS_NUMA, use some unused hash bits to pick a
+@@ -412,6 +420,7 @@ __futex_hash(union futex_key *key, struct futex_private_hash *fph, struct futex_
+ 	}
+ 
+ 	return &futex_queues[node][hash & futex_hashmask];
++#endif
+ }
+ 
+ /**
+@@ -2046,6 +2055,12 @@ static int __init futex_init(void)
+ 	}
+ 
+ 	futex_hashmask = hashsize - 1;
++#ifndef CONFIG_NUMA
++	futex_queues_node0 = futex_queues[0];
++	futex_hashmask_rc = futex_hashmask;
++	runtime_const_init(ptr, futex_queues_node0);
++	runtime_const_init(u32, futex_hashmask_rc);
++#endif
+ 	pr_info("futex hash table entries: %lu (%lu bytes on %d NUMA nodes, total %lu KiB, %s).\n",
+ 		hashsize, size, num_possible_nodes(), size * num_possible_nodes() / 1024,
+ 		order > MAX_PAGE_ORDER ? "vmalloc" : "linear");
+diff --git a/kernel/time/posix-timers.c b/kernel/time/posix-timers.c
+index 03bf012..efdbb5d 100644
+--- a/kernel/time/posix-timers.c
++++ b/kernel/time/posix-timers.c
+@@ -28,6 +28,7 @@
+ #include <linux/uaccess.h>
+ 
+ #include "timekeeping.h"
++#include <asm/runtime-const.h>
+ #include "posix-timers.h"
+ 
+ /*
+@@ -54,6 +55,9 @@ static struct {
+ #define timer_hashmask		(__timer_data.mask)
+ #define posix_timers_cache	(__timer_data.cache)
+ 
++static struct timer_hash_bucket *timer_buckets_rc __ro_after_init __used;
++static unsigned int timer_hashmask_rc __ro_after_init __used;
++
+ static const struct k_clock * const posix_clocks[];
+ static const struct k_clock *clockid_to_kclock(const clockid_t id);
+ static const struct k_clock clock_realtime, clock_monotonic;
+@@ -90,7 +94,9 @@ DEFINE_CLASS_IS_COND_GUARD(lock_timer);
+ 
+ static struct timer_hash_bucket *hash_bucket(struct signal_struct *sig, unsigned int nr)
+ {
+-	return &timer_buckets[jhash2((u32 *)&sig, sizeof(sig) / sizeof(u32), nr) & timer_hashmask];
++	return runtime_const_ptr(timer_buckets_rc) +
++	       (jhash2((u32 *)&sig, sizeof(sig) / sizeof(u32), nr) &
++		runtime_const_u32(timer_hashmask_rc));
+ }
+ 
+ static struct k_itimer *posix_timer_by_id(timer_t id)
+@@ -1582,6 +1588,10 @@ static int __init posixtimer_init(void)
+ 		spin_lock_init(&timer_buckets[i].lock);
+ 		INIT_HLIST_HEAD(&timer_buckets[i].head);
+ 	}
++	timer_buckets_rc = timer_buckets;
++	timer_hashmask_rc = timer_hashmask;
++	runtime_const_init(ptr, timer_buckets_rc);
++	runtime_const_init(u32, timer_hashmask_rc);
+ 	return 0;
+ }
+ core_initcall(posixtimer_init);
+diff --git a/net/ipv4/route.c b/net/ipv4/route.c
+index e279732..3e28782 100644
+--- a/net/ipv4/route.c
++++ b/net/ipv4/route.c
+@@ -84,6 +84,7 @@
+ #include <linux/jhash.h>
+ #include <net/dst.h>
+ #include <net/dst_metadata.h>
++#include <asm/runtime-const.h>
+ #include <net/flow.h>
+ #include <net/inet_dscp.h>
+ #include <net/net_namespace.h>
+@@ -459,9 +460,9 @@ static void ipv4_confirm_neigh(const struct dst_entry *dst, const void *daddr)
+ /* Hash tables of size 2048..262144 depending on RAM size.
+  * Each bucket uses 8 bytes.
+  */
+-static u32 ip_idents_mask __read_mostly;
+-static atomic_t *ip_idents __read_mostly;
+-static u32 *ip_tstamps __read_mostly;
++static u32 ip_idents_mask __ro_after_init __used;
++static atomic_t *ip_idents __ro_after_init __used;
++static u32 *ip_tstamps __ro_after_init __used;
+ 
+ /* In order to protect privacy, we add a perturbation to identifiers
+  * if one generator is seldom used. This makes hard for an attacker
+@@ -474,9 +475,9 @@ static u32 ip_idents_reserve(u32 hash, int segs)
+ 	u32 *p_tstamp;
+ 	u32 delta = 0;
+ 
+-	bucket = hash & ip_idents_mask;
+-	p_tstamp = ip_tstamps + bucket;
+-	p_id = ip_idents + bucket;
++	bucket = hash & runtime_const_u32(ip_idents_mask);
++	p_tstamp = runtime_const_ptr(ip_tstamps) + bucket;
++	p_id = runtime_const_ptr(ip_idents) + bucket;
+ 	old = READ_ONCE(*p_tstamp);
+ 
+ 	if (old != now && cmpxchg(p_tstamp, old, now) == old)
+@@ -3785,6 +3786,9 @@ int __init ip_rt_init(void)
+ 	get_random_bytes(ip_idents, (ip_idents_mask + 1) * sizeof(*ip_idents));
+ 
+ 	ip_tstamps = idents_hash + (ip_idents_mask + 1) * sizeof(*ip_idents);
++	runtime_const_init(ptr, ip_idents);
++	runtime_const_init(ptr, ip_tstamps);
++	runtime_const_init(u32, ip_idents_mask);
+ 
+ 	for_each_possible_cpu(cpu) {
+ 		struct uncached_list *ul = &per_cpu(rt_uncached_list, cpu);
