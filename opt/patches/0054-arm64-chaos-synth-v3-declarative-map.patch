@@ -976,11 +976,11 @@ index 0000000..3c97630
 +		val = fn(key);
 +		rcu_read_unlock();
 +		if (val != (u32)map->miss_val) {
-+			raw_cpu_inc(map->pcpu->hits);
++			this_cpu_inc(map->pcpu->hits);
 +			*out = val;
 +			return true;
 +		}
-+		raw_cpu_inc(map->pcpu->fallbacks);
++		this_cpu_inc(map->pcpu->fallbacks);
 +		return false;
 +	}
 +	rcu_read_unlock();
@@ -999,11 +999,11 @@ index 0000000..3c97630
 +		val = fn(key);
 +		rcu_read_unlock();
 +		if (val != map->miss_val) {
-+			raw_cpu_inc(map->pcpu->hits);
++			this_cpu_inc(map->pcpu->hits);
 +			*out = val;
 +			return true;
 +		}
-+		raw_cpu_inc(map->pcpu->fallbacks);
++		this_cpu_inc(map->pcpu->fallbacks);
 +		return false;
 +	}
 +	rcu_read_unlock();
@@ -1022,11 +1022,11 @@ index 0000000..3c97630
 +		val = fn(key);
 +		rcu_read_unlock();
 +		if (val != (u32)map->miss_val) {
-+			raw_cpu_inc(map->pcpu->hits);
++			this_cpu_inc(map->pcpu->hits);
 +			*out = val;
 +			return true;
 +		}
-+		raw_cpu_inc(map->pcpu->fallbacks);
++		this_cpu_inc(map->pcpu->fallbacks);
 +		return false;
 +	}
 +	rcu_read_unlock();
