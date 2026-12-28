@@ -97,9 +97,9 @@ def emit_tst_mask16(buf: list[int], rn: int, mask: int, scratch: int) -> None:
     buf.append(enc_ands_reg(ZR, rn, scratch, False))
 
 
-def exec_arm64_leaf(code: list[int], x0=0, x1=0, x2=0) -> int:
+def exec_arm64_leaf(code: list[int], x0=0, x1=0, x2=0, max_insns: int = 254) -> int:
     """Bit-exact ARM64 leaf-function interpreter validating BTI c, RET, and every emitted opcode."""
-    assert len(code) <= 254, f"slot overflow: {len(code)} insns"
+    assert len(code) <= max_insns, f"slot overflow: {len(code)} insns (max {max_insns})"
     assert code[0] == BTI_C, "missing BTI c entry"
     assert code[-1] == RET_LR, "missing RET terminator"
     assert BRK_FAULT not in code, "invalid BRK_FAULT opcode present"
@@ -237,9 +237,13 @@ class TestM19SynthV2(unittest.TestCase):
             "diff --git a/mm/cache_ext.c b/mm/cache_ext.c",
             "diff --git a/mm/markov_prefault.c b/mm/markov_prefault.c",
             "diff --git a/kernel/chaos_causal.c b/kernel/chaos_causal.c",
+            "diff --git a/security/selinux/avc.c b/security/selinux/avc.c",
             "CHAOS_SYNTH_SLOT_DVFS",
             "CHAOS_SYNTH_SLOT_CE_EVICT",
             "CHAOS_SYNTH_SLOT_MARKOV",
+            "CHAOS_SYNTH_SLOT_AVC",
+            "CHAOS_SYNTH_MAX_AVC_ENTRIES",
+            "CS_ARENA_PAGES",
             "DEFINE_PER_CPU(struct cs_pcpu_stats, cs_pcpu_stats)",
         ):
             self.assertIn(expected, txt)
@@ -425,6 +429,66 @@ class TestM19SynthV2(unittest.TestCase):
             self.assertEqual(exec_arm64_leaf(buf, k ^ 1), 0xFFFFFFFF)
         self.assertEqual(exec_arm64_leaf(buf, 0), 0xFFFFFFFF)
         self.assertEqual(exec_arm64_leaf(buf, 0xFFFFFFFFFFFFFFFF), 0xFFFFFFFF)
+
+    def test_selinux_avc_32_entry_48bit_bst(self):
+        # 32-entry 48-bit key ((u64)ssid << 32) | ((u64)tsid << 16) | tclass -> allowed (u32, 0=miss)
+        entries = []
+        for i in range(32):
+            ssid = 100 + i * 17
+            tsid = 500 + ((i * 31) & 0x7FF)
+            tclass = 1 + (i % 64)
+            key48 = (ssid << 32) | (tsid << 16) | tclass
+            allowed = (0x00010001 | ((i + 1) << 4)) & 0xFFFFFFFF
+            entries.append((key48, allowed))
+        entries.sort(key=lambda x: x[0])
+
+        buf = [BTI_C]
+        miss_patches = []
+
+        def emit_avc(lo: int, hi: int) -> None:
+            mid = (lo + hi) >> 1
+            if lo == hi:
+                emit_mov_u64(buf, 9, entries[lo][0])
+                buf.append(enc_subs_reg(ZR, 0, 9, True))
+                miss_patches.append(len(buf)); buf.append(NOP)
+                emit_mov_u32(buf, 0, entries[lo][1])
+                buf.append(RET_LR)
+                return
+            emit_mov_u64(buf, 9, entries[mid][0])
+            buf.append(enc_subs_reg(ZR, 0, 9, True))
+            hi_br = len(buf); buf.append(NOP)
+            if mid == lo:
+                miss_patches.append(len(buf)); buf.append(NOP)
+                emit_mov_u32(buf, 0, entries[mid][1])
+                buf.append(RET_LR)
+            else:
+                eq_br = len(buf); buf.append(NOP)
+                emit_avc(lo, mid - 1)
+                hit_lbl = len(buf)
+                emit_mov_u32(buf, 0, entries[mid][1])
+                buf.append(RET_LR)
+                buf[eq_br] = enc_bcond(eq_br, hit_lbl, COND_EQ)
+            right_lbl = len(buf)
+            emit_avc(mid + 1, hi)
+            buf[hi_br] = enc_bcond(hi_br, right_lbl, COND_HI)
+
+        emit_avc(0, len(entries) - 1)
+        miss_lbl = len(buf)
+        emit_mov_u32(buf, 0, 0)
+        buf.append(RET_LR)
+        for m in miss_patches:
+            buf[m] = enc_bcond(m, miss_lbl, COND_NE)
+
+        # Fits comfortably inside the 2048-byte (512-insn) slot[6] bank with margin
+        self.assertLessEqual(len(buf), 340)
+        for k, allowed in entries:
+            self.assertEqual(exec_arm64_leaf(buf, k, max_insns=510), allowed)
+            # Neighboring keys (different tclass / tsid / ssid) must return 0 (miss -> slow path)
+            self.assertEqual(exec_arm64_leaf(buf, k ^ 1, max_insns=510), 0)
+            self.assertEqual(exec_arm64_leaf(buf, k ^ (1 << 16), max_insns=510), 0)
+            self.assertEqual(exec_arm64_leaf(buf, k ^ (1 << 32), max_insns=510), 0)
+        self.assertEqual(exec_arm64_leaf(buf, 0, max_insns=510), 0)
+        self.assertEqual(exec_arm64_leaf(buf, 0x0000FFFFFFFFFFFF, max_insns=510), 0)
 
 
 if __name__ == "__main__":
