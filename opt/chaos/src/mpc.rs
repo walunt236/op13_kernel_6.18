@@ -438,6 +438,11 @@ impl MpcController {
             headroom_pct[CHAOS_MCLASS_COMPUTE] =
                 headroom_pct[CHAOS_MCLASS_COMPUTE].saturating_sub(hr_trim).max(112);
         }
+        if regime == REGIME_IDLE && !tel.touch_active && self.dual_lat < 0.05 && cpu_frame_boost == 0.0 {
+            headroom_pct[CHAOS_MCLASS_BALANCED] = headroom_pct[CHAOS_MCLASS_BALANCED].min(104);
+            headroom_pct[CHAOS_MCLASS_COMPUTE] = headroom_pct[CHAOS_MCLASS_COMPUTE].min(106);
+            headroom_pct[CHAOS_MCLASS_GPU] = headroom_pct[CHAOS_MCLASS_GPU].min(104);
+        }
         if tel.touch_active && self.dual_therm < 0.55 {
             headroom_pct[CHAOS_MCLASS_BALANCED] = headroom_pct[CHAOS_MCLASS_BALANCED].max(116);
             headroom_pct[CHAOS_MCLASS_GPU] = headroom_pct[CHAOS_MCLASS_GPU].max(116);
@@ -917,15 +922,16 @@ impl MpcController {
             headroom[m_idx] = hr;
 
             // Solve C0 perf ceiling for low-elasticity tasks (or thermal derating):
-            // Marginal cost of raising C0 above 2.75GHz (perf=649, cost=2417) -> 3.53GHz (cost=3702)
-            // is +53% energy/work; capping MEMWALL near 665 preserves ~95-96% DRAM throughput while
-            // slicing off the entire 2.92..3.53GHz voltage cliff.
+            // Live SM8750 32MB memory-chase OPP sweep: 2.40GHz (perf=567) peaks at 30.9 Mops/W
+            // (2143mW), while 2.92GHz (perf=690) jumps +1010mW (3153mW, 23.9 Mops/W). Cap MEMWALL
+            // at 575 (~2.40GHz) when cool and <= 650 (2.75GHz, perf=649) under latency pressure,
+            // never stepping onto the 2.92..3.53GHz +1.0-1.5W memory-bound cliff.
             // Keep CHAOS_MCLASS_GPU uncapped when cool so BPF touch/game frame boosts never get
             // masked by !(c0_cap | c1_cap), engaging smooth derating only under thermal pressure.
             c0_cap[m_idx] = match m_idx {
                 CHAOS_MCLASS_MEMWALL => {
-                    let cap = 665.0 + 40.0 * self.dual_lat - 40.0 * self.dual_therm;
-                    cap.round().clamp(540.0, 740.0) as u16
+                    let cap = 575.0 + 65.0 * self.dual_lat - 40.0 * self.dual_therm;
+                    cap.round().clamp(520.0, 650.0) as u16
                 }
                 CHAOS_MCLASS_GPU => {
                     if self.dual_therm >= 0.35 {
@@ -1974,5 +1980,39 @@ mod tests {
         );
         assert!(jank.c0_t0_floor >= 260, "120Hz CPU jank must lift T0 floor >= 260: got {}", jank.c0_t0_floor);
         assert!(jank.c1_min_perf >= 150, "120Hz severe CPU jank must pre-warm C1 min: got {}", jank.c1_min_perf);
+    }
+
+    #[test]
+    fn test_sm8750_opp_calibrated_memwall_cap_and_idle_headroom() {
+        let mut em = EnergyModel::load_or_default();
+        em.reset_rls();
+        let mut mpc = MpcController::new(em);
+
+        // Cool baseline: MEMWALL cap must stay below 2.92GHz (perf=690) cliff (<= 650, base ~575).
+        let lut = mpc.step(&base_tel());
+        assert!(
+            (540..=600).contains(&lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL]),
+            "cool MEMWALL cap should target 2.40GHz sweet spot (~575): got {}",
+            lut.c0_perf_cap[CHAOS_MCLASS_MEMWALL]
+        );
+
+        // Screen-off / idle: headroom converges smoothly down to <= 105 without touching active UI/touch.
+        let mut idle = base_tel();
+        idle.screen_on = false;
+        idle.c0_busy_cores = 0.2;
+        idle.c1_busy_cores = 0.0;
+        idle.gpu_busy_pct = 0;
+        idle.d_t0 = 0;
+        let mut ilut = lut;
+        for _ in 0..16 {
+            idle.now_ns += 100_000_000;
+            ilut = mpc.step(&idle);
+        }
+        assert_eq!(ilut.regime_id, REGIME_IDLE);
+        assert!(
+            ilut.headroom_pct[CHAOS_MCLASS_BALANCED] <= 105,
+            "idle BALANCED headroom should converge <= 105: got {}",
+            ilut.headroom_pct[CHAOS_MCLASS_BALANCED]
+        );
     }
 }

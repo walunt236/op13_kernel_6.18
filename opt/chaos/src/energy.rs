@@ -81,8 +81,8 @@ pub fn bus_rail_power_mw(ddr_idx: usize, llcc_idx: usize, traffic: f64) -> f64 {
     let di = ddr_idx.min(SM8750_DDR_OPPS_MHZ.len() - 1);
     let li = llcc_idx.min(SM8750_LLCC_OPPS_MHZ.len() - 1);
     let t = traffic.clamp(0.0, 1.0);
-    let ddr_dyn = (SM8750_DDR_OPPS_MHZ[di] as f64 / 4761.0).powf(1.35) * 380.0 * t;
-    let llcc_dyn = (SM8750_LLCC_OPPS_MHZ[li] as f64 / 1211.0).powf(1.25) * 110.0 * t;
+    let ddr_dyn = (SM8750_DDR_OPPS_MHZ[di] as f64 / 4761.0).powf(1.35) * 760.0 * t;
+    let llcc_dyn = (SM8750_LLCC_OPPS_MHZ[li] as f64 / 1211.0).powf(1.25) * 140.0 * t;
     SM8750_DDR_STATIC_2S_MW[di] + SM8750_LLCC_STATIC_2S_MW[li] + ddr_dyn + llcc_dyn
 }
 
@@ -98,14 +98,14 @@ pub fn oled_display_power_mw(screen_on: bool, brightness_norm: f64) -> f64 {
 }
 
 /// Default physical parameter prior: [theta_c0, theta_c1, theta_gpu, theta_leak, theta_base_mw].
-/// Calibrated against live OnePlus 13 2S battery telemetry (with OLED + bus rails stripped):
-/// C0 @ 3.53 GHz (309.5 kEAS) ~ 1.3W/core => theta_c0 ~ 4.2 mW/kEAS;
-/// C1 @ 4.09 GHz (538.5 kEAS) ~ 2.05W/core => theta_c1 ~ 3.8 mW/kEAS;
+/// Calibrated against live OnePlus 13 2S battery OPP sweeps (OLED + bus rails stripped):
+/// C0 @ 3.53 GHz (309.5 kEAS) ~ 0.97W/core => theta_c0 ~ 3.4 mW/kEAS;
+/// C1 @ 4.09 GHz (538.5 kEAS) ~ 1.88W/core => theta_c1 ~ 3.3 mW/kEAS;
 /// Adreno 830 + GX subsystem @ 1100 MHz 100% ~ 7.2-9.5W => theta_gpu ~ 7200 mW;
-/// Non-OLED static board/radio/PMIC idle baseline ~ 450 mW.
-pub const THETA_PRIOR: [f64; RLS_DIM] = [4.2, 3.8, 7200.0, 120.0, 450.0];
-const THETA_MIN: [f64; RLS_DIM] = [2.6, 2.4, 1500.0, 30.0, 120.0];
-const THETA_MAX: [f64; RLS_DIM] = [8.0, 7.5, 12_000.0, 500.0, 1800.0];
+/// Non-OLED static board/radio/PMIC idle baseline ~ 260 mW.
+pub const THETA_PRIOR: [f64; RLS_DIM] = [3.4, 3.3, 7200.0, 110.0, 260.0];
+const THETA_MIN: [f64; RLS_DIM] = [2.2, 2.2, 1500.0, 30.0, 100.0];
+const THETA_MAX: [f64; RLS_DIM] = [6.0, 6.0, 12_000.0, 500.0, 1500.0];
 const C1_C0_RATIO_MIN: f64 = 0.78;
 const C1_C0_RATIO_MAX: f64 = 1.15;
 const RLS_LAMBDA: f64 = 0.992;
@@ -429,7 +429,7 @@ impl EnergyModel {
             let _ = fs::create_dir_all(parent);
         }
         let mut s = format!(
-            "v4 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
+            "v5 updates={} ema_err={:.3}\ntheta={:.6},{:.6},{:.6},{:.6},{:.6}\n",
             self.rls_updates,
             self.ema_err_mw,
             self.theta[0], self.theta[1], self.theta[2], self.theta[3], self.theta[4]
@@ -454,12 +454,12 @@ impl EnergyModel {
         let mut cov = self.cov;
         let mut updates = 0u64;
         let mut ema_err = 0.0f64;
-        let mut got_v4 = false;
+        let mut got_v5 = false;
         let mut got_theta = false;
 
         for line in txt.lines() {
-            if let Some(rest) = line.strip_prefix("v4 ") {
-                got_v4 = true;
+            if let Some(rest) = line.strip_prefix("v5 ") {
+                got_v5 = true;
                 for tok in rest.split_whitespace() {
                     if let Some(v) = tok.strip_prefix("updates=") {
                         updates = v.parse().unwrap_or(0);
@@ -490,7 +490,7 @@ impl EnergyModel {
                 }
             }
         }
-        if got_v4 && got_theta {
+        if got_v5 && got_theta {
             project_silicon_coupling(&mut theta);
             for i in 0..RLS_DIM {
                 cov[i][i] = cov[i][i].clamp(1e-3, RLS_INIT_VAR[i]);
