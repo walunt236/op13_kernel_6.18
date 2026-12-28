@@ -1,0 +1,227 @@
+From: op13-m24 <kernel@op13>
+Subject: [PATCH] arm64: M24 static_call trampolines, local preempt ldr, and direct LRCPC ldapr
+
+Eliminates three major kernel-wide ARM64 hot-path instruction taxes:
+1. Implements CONFIG_HAVE_STATIC_CALL (CMODX-legal, Full-LTO-safe 32B
+   direct-branch trampolines) flattening LSM, tracepoint, vendor-hook,
+   and BPF dispatcher indirect calls into direct `bl -> b target`.
+2. Bypasses CONFIG_LTO READ_ONCE()->ldapr acquire barriers on strictly
+   CPU-local current_thread_info()->preempt_count in asm/preempt.h.
+3. Emits FEAT_LRCPC `ldapr` directly in asm/rwonce.h on SM8750 Oryon-1,
+   removing ~135,000 .altinstructions entries (~1.6 MiB).
+---
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -253,6 +253,7 @@
+ 	select HAVE_FUNCTION_ARG_ACCESS_API
+ 	select MMU_GATHER_RCU_TABLE_FREE
+ 	select HAVE_RSEQ
++	select HAVE_STATIC_CALL if !CFI_CLANG
+ 	select HAVE_RUST if RUSTC_SUPPORTS_ARM64
+ 	select HAVE_STACKPROTECTOR
+ 	select HAVE_SYSCALL_TRACEPOINTS
+diff --git a/arch/arm64/include/asm/preempt.h b/arch/arm64/include/asm/preempt.h
+--- a/arch/arm64/include/asm/preempt.h
++++ b/arch/arm64/include/asm/preempt.h
+@@ -7,9 +7,18 @@
+ #define PREEMPT_NEED_RESCHED	BIT(32)
+ #define PREEMPT_ENABLED	(PREEMPT_NEED_RESCHED)
+ 
++/*
++ * current_thread_info()->preempt_count is strictly CPU/task-local (never
++ * written remotely and never heads a cross-CPU RCU address dependency).
++ * Bypass ARM64 CONFIG_LTO READ_ONCE()->ldapr acquire barrier so every
++ * preempt_disable/enable, spin_lock/unlock, and rcu_read_lock/unlock
++ * emits a plain single-cycle volatile ldr.
++ */
++#define __preempt_read_once(x)	(*(const volatile typeof(x) *)&(x))
++
+ static inline int preempt_count(void)
+ {
+-	return READ_ONCE(current_thread_info()->preempt.count);
++	return __preempt_read_once(current_thread_info()->preempt.count);
+ }
+ 
+ static inline void preempt_count_set(u64 pc)
+@@ -43,14 +52,14 @@
+ 
+ static inline void __preempt_count_add(int val)
+ {
+-	u32 pc = READ_ONCE(current_thread_info()->preempt.count);
++	u32 pc = __preempt_read_once(current_thread_info()->preempt.count);
+ 	pc += val;
+ 	WRITE_ONCE(current_thread_info()->preempt.count, pc);
+ }
+ 
+ static inline void __preempt_count_sub(int val)
+ {
+-	u32 pc = READ_ONCE(current_thread_info()->preempt.count);
++	u32 pc = __preempt_read_once(current_thread_info()->preempt.count);
+ 	pc -= val;
+ 	WRITE_ONCE(current_thread_info()->preempt.count, pc);
+ }
+@@ -58,7 +67,7 @@
+ static inline bool __preempt_count_dec_and_test(void)
+ {
+ 	struct thread_info *ti = current_thread_info();
+-	u64 pc = READ_ONCE(ti->preempt_count);
++	u64 pc = __preempt_read_once(ti->preempt_count);
+ 
+ 	/* Update only the count field, leaving need_resched unchanged */
+ 	WRITE_ONCE(ti->preempt.count, --pc);
+@@ -70,12 +79,12 @@
+ 	 * interrupt occurring between the non-atomic READ_ONCE/WRITE_ONCE
+ 	 * pair.
+ 	 */
+-	return !pc || !READ_ONCE(ti->preempt_count);
++	return !pc || !__preempt_read_once(ti->preempt_count);
+ }
+ 
+ static inline bool should_resched(int preempt_offset)
+ {
+-	u64 pc = READ_ONCE(current_thread_info()->preempt_count);
++	u64 pc = __preempt_read_once(current_thread_info()->preempt_count);
+ 	return pc == preempt_offset;
+ }
+ 
+diff --git a/arch/arm64/include/asm/rwonce.h b/arch/arm64/include/asm/rwonce.h
+--- a/arch/arm64/include/asm/rwonce.h
++++ b/arch/arm64/include/asm/rwonce.h
+@@ -12,12 +12,10 @@
+ 
+ #ifndef BUILD_VDSO
+ 
++/* M24: SM8750 Oryon-1 always implements FEAT_LRCPC; emit ldapr directly (drops ~135K .altinstructions). */
+ #define __LOAD_RCPC(sfx, regs...)					\
+-	ALTERNATIVE(							\
+-		"ldar"	#sfx "\t" #regs,				\
+-		".arch_extension rcpc\n"				\
+-		"ldapr"	#sfx "\t" #regs,				\
+-	ARM64_HAS_LDAPR)
++	".arch_extension rcpc\n\t"					\
++	"ldapr" #sfx "\t" #regs
+ 
+ /*
+  * When building with LTO, there is an increased risk of the compiler
+diff --git a/arch/arm64/include/asm/static_call.h b/arch/arm64/include/asm/static_call.h
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/include/asm/static_call.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * ARM64 HAVE_STATIC_CALL out-of-line trampoline (M24).
++ *
++ * Design invariants:
++ *  - Only offset +0 is ever patched at runtime, and ONLY from B <imm26> to
++ *    another B <imm26> (100% ARM64 CMODX legal per ARM ARM B2.2.5; no
++ *    stop_machine() required).
++ *  - Initial DEFINE_STATIC_CALL trampoline branches to the 3: fallback reading
++ *    STATIC_CALL_KEY(name).func (a C global), so module-level asm NEVER
++ *    references static/always_inline target symbol names (100% Full-LTO safe).
++ *  - Within +/-128 MiB (all built-in vmlinux LSM/tracepoint/vendor hooks),
++ *    arch_static_call_transform() patches offset +0 directly to `b target`
++ *    (zero memory load, zero indirect branch, zero BTB indirect pollution).
++ *  - Fallback 3: guards NULL with `cbz x16, 1b` so concurrent far->NULL
++ *    updates cannot branch to 0. Uses AAPCS64 intra-call scratch IP0 (x16).
++ */
++#ifndef _ASM_ARM64_STATIC_CALL_H
++#define _ASM_ARM64_STATIC_CALL_H
++
++#define __ARM64_SCT(name, init_br)					\
++	asm(".pushsection .text, \"ax\"				\n"	\
++	    ".align 5						\n"	\
++	    ".globl " STATIC_CALL_TRAMP_STR(name) "		\n"	\
++	    STATIC_CALL_TRAMP_STR(name) ":			\n"	\
++	    "	" init_br "					\n"	\
++	    "1:	ret						\n"	\
++	    "2:	mov	w0, #0					\n"	\
++	    "	ret						\n"	\
++	    "3:	adrp	x16, " STATIC_CALL_KEY_STR(name) "	\n"	\
++	    "	ldr	x16, [x16, :lo12:" STATIC_CALL_KEY_STR(name) "]\n" \
++	    "	cbz	x16, 1b					\n"	\
++	    "	br	x16					\n"	\
++	    ".type " STATIC_CALL_TRAMP_STR(name) ", @function	\n"	\
++	    ".size " STATIC_CALL_TRAMP_STR(name) ", . - " STATIC_CALL_TRAMP_STR(name) "\n" \
++	    ".popsection					\n")
++
++#define ARM64_SCT_RET		4UL
++#define ARM64_SCT_RET0		8UL
++#define ARM64_SCT_LONG		16UL
++
++#define ARCH_DEFINE_STATIC_CALL_TRAMP(name, func)	__ARM64_SCT(name, "b 3f")
++#define ARCH_DEFINE_STATIC_CALL_NULL_TRAMP(name)	__ARM64_SCT(name, "b 1f")
++#define ARCH_DEFINE_STATIC_CALL_RET0_TRAMP(name)	__ARM64_SCT(name, "b 2f")
++
++#endif /* _ASM_ARM64_STATIC_CALL_H */
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -39,6 +39,8 @@
+ 			   syscall.o proton-pack.o idle.o patching.o pi/	\
+ 			   rsi.o jump_label.o
+ 
++obj-$(CONFIG_HAVE_STATIC_CALL)		+= static_call.o
++
+ obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
+ 					   sys_compat.o
+ obj-$(CONFIG_COMPAT)			+= sigreturn32.o
+diff --git a/arch/arm64/kernel/static_call.c b/arch/arm64/kernel/static_call.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/kernel/static_call.c
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ARM64 HAVE_STATIC_CALL runtime trampoline patcher (M24).
++ */
++#include <linux/build_bug.h>
++#include <linux/kernel.h>
++#include <linux/smp.h>
++#include <linux/static_call.h>
++#include <asm/insn.h>
++#include <asm/text-patching.h>
++
++void arch_static_call_transform(void *site, void *tramp, void *func, bool tail)
++{
++	unsigned long pc = (unsigned long)tramp;
++	unsigned long target;
++	u32 insn;
++	int err;
++
++	BUILD_BUG_ON(offsetof(struct static_call_key, func) != 0);
++
++	if (!tramp)
++		return;
++
++	if (!func) {
++		target = pc + ARM64_SCT_RET;
++		insn = aarch64_insn_gen_branch_imm(pc, target,
++						   AARCH64_INSN_BRANCH_NOLINK);
++	} else if (func == __static_call_return0) {
++		target = pc + ARM64_SCT_RET0;
++		insn = aarch64_insn_gen_branch_imm(pc, target,
++						   AARCH64_INSN_BRANCH_NOLINK);
++	} else {
++		insn = aarch64_insn_gen_branch_imm(pc, (unsigned long)func,
++						   AARCH64_INSN_BRANCH_NOLINK);
++		if (insn == AARCH64_BREAK_FAULT) {
++			/* Out of +/-128 MiB direct range: route via key->func */
++			target = pc + ARM64_SCT_LONG;
++			insn = aarch64_insn_gen_branch_imm(pc, target,
++							   AARCH64_INSN_BRANCH_NOLINK);
++		}
++	}
++
++	BUG_ON(insn == AARCH64_BREAK_FAULT);
++
++	err = aarch64_insn_patch_text_nosync(tramp, insn);
++	if (err)
++		panic("%s: patching failed %pS at %pS (%d)\n",
++		      __func__, func, tramp, err);
++
++	if (num_online_cpus() > 1)
++		kick_all_cpus_sync();
++}
++EXPORT_SYMBOL_GPL(arch_static_call_transform);

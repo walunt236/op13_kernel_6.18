@@ -1825,7 +1825,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  
  static noinline bool cs_ref_t0_c(const struct task_struct *p)
  {
-@@ -817,54 +2076,205 @@
+@@ -817,54 +2076,221 @@
  {
  	const u32 iters = 100000U;
  	struct task_struct *p = current;
@@ -1954,12 +1954,20 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +
 +				isb();
 +				t0 = __arch_counter_get_cntvct();
-+				for (i = 0; i < iters; i++)
-+					acc += fn(k0);
++				for (i = 0; i < iters; i++) {
++					u64 kk = k0;
++
++					OPTIMIZER_HIDE_VAR(kk);
++					acc += fn(kk);
++				}
 +				isb();
 +				t1 = __arch_counter_get_cntvct();
-+				for (i = 0; i < iters; i++)
-+					acc += cs_ref_mk_c(&msnap, k0);
++				for (i = 0; i < iters; i++) {
++					u64 kk = k0;
++
++					OPTIMIZER_HIDE_VAR(kk);
++					acc += cs_ref_mk_c(&msnap, kk);
++				}
 +				isb();
 +				t2 = __arch_counter_get_cntvct();
 +				cs_bench[CHAOS_SYNTH_SLOT_MARKOV].synth_ticks = t1 - t0;
@@ -1987,12 +1995,20 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
 +
 +				isb();
 +				t0 = __arch_counter_get_cntvct();
-+				for (i = 0; i < iters; i++)
-+					acc += fn(k0);
++				for (i = 0; i < iters; i++) {
++					u64 kk = k0;
++
++					OPTIMIZER_HIDE_VAR(kk);
++					acc += fn(kk);
++				}
 +				isb();
 +				t1 = __arch_counter_get_cntvct();
-+				for (i = 0; i < iters; i++)
-+					acc += cs_ref_avc_c(&asnap, k0);
++				for (i = 0; i < iters; i++) {
++					u64 kk = k0;
++
++					OPTIMIZER_HIDE_VAR(kk);
++					acc += cs_ref_avc_c(&asnap, kk);
++				}
 +				isb();
 +				t2 = __arch_counter_get_cntvct();
 +				cs_bench[CHAOS_SYNTH_SLOT_AVC].synth_ticks = t1 - t0;
@@ -2054,7 +2070,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  			   (long long)atomic64_read(&st->verify_fails));
  		if (st->nr_insns > 0) {
  			u32 show = min_t(u32, st->nr_insns, 8U);
-@@ -878,11 +2288,14 @@
+@@ -878,11 +2304,14 @@
  	}
  	mutex_unlock(&cs_lock);
  
@@ -2074,7 +2090,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	}
  	return 0;
  }
-@@ -895,7 +2308,7 @@
+@@ -895,7 +2324,7 @@
  static ssize_t cs_proc_write(struct file *file, const char __user *ubuf,
  			     size_t count, loff_t *ppos)
  {
@@ -2083,7 +2099,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  
  	if (!count || count >= sizeof(buf))
  		return -EINVAL;
-@@ -904,16 +2317,50 @@
+@@ -904,16 +2333,50 @@
  	buf[count] = '\0';
  
  	if (!strncmp(buf, "0", 1)) {
@@ -2134,7 +2150,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	} else {
  		return -EINVAL;
  	}
-@@ -932,13 +2379,17 @@
+@@ -932,13 +2395,17 @@
  {
  	int err;
  
@@ -2155,7 +2171,7 @@ diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
  	if (err) {
  		pr_warn("chaos_synth: set_memory_rox failed (%d); disabling\n", err);
  		execmem_free(cs_rx_page);
-@@ -951,8 +2402,33 @@
+@@ -951,8 +2418,33 @@
  	cs_resynth_t0_locked();
  	mutex_unlock(&cs_lock);
  
