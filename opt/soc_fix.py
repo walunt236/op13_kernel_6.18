@@ -590,14 +590,24 @@ for _edit in (
      "op13 M22: remap UFS MCQ ESI queues off nohz_full Prime cores"),
     # M27: WALT-free ARMv8.4+ CPU MPAM (L2_0/L2_1 + SLC PARTID switching)
     # Decouple cpu_mpam.c from sched-walt via task->android_vendor_data1[0],
-    # add per-CPU PARTID cache (invalidated on idle wakeup), preserve MPAM1_EL1.MPAMEN,
-    # and guard find_task_by_vpid with rcu_read_lock().
+    # add per-CPU PARTID cache (invalidated on idle wakeup AND CPU_PM_EXIT),
+    # preserve/restore MPAM1_EL1.MPAMEN, and guard find_task_by_vpid with rcu_read_lock().
     ("drivers/soc/qcom/mpam/cpu_mpam.c",
      "#include <linux/sched/walt.h>\n",
-     "#include <linux/percpu.h>\n#include <linux/sched/signal.h>\n"
+     "#include <linux/cpu_pm.h>\n#include <linux/percpu.h>\n#include <linux/sched/signal.h>\n"
+     "#include <asm/cpufeature.h>\n"
      "/* op13 M27: WALT-free cpu_mpam via task->android_vendor_data1[0] (opt/soc_fix.py) */\n"
      "static DEFINE_PER_CPU(u8, cpu_mpam_last_partid) = 0xff;\n"
      "static u64 cpu_mpam1_en_bit;\n\n"
+     "static int cpu_mpam_pm_notify(struct notifier_block *nb, unsigned long cmd, void *v)\n"
+     "{\n"
+     "\tif (cmd == CPU_PM_EXIT || cmd == CPU_CLUSTER_PM_EXIT)\n"
+     "\t\t__this_cpu_write(cpu_mpam_last_partid, 0xff);\n"
+     "\treturn NOTIFY_OK;\n"
+     "}\n\n"
+     "static struct notifier_block cpu_mpam_pm_nb = {\n"
+     "\t.notifier_call = cpu_mpam_pm_notify,\n"
+     "};\n\n"
      "static inline u8 chaos_mpam_get_partid(const struct task_struct *p)\n"
      "{\n"
      "\treturn (u8)(READ_ONCE(p->android_vendor_data1[0]) & 0xffULL);\n"
@@ -740,6 +750,16 @@ for _edit in (
      "}\n",
      "__this_cpu_read(cpu_mpam_last_partid)"),
     ("drivers/soc/qcom/mpam/cpu_mpam.c",
+     "\tregister_trace_android_vh_mpam_set(cpu_mpam_switch_task, NULL);\n",
+     "\tcpu_pm_register_notifier(&cpu_mpam_pm_nb);\n"
+     "\tregister_trace_android_vh_mpam_set(cpu_mpam_switch_task, NULL);\n",
+     "cpu_pm_register_notifier(&cpu_mpam_pm_nb);"),
+    ("drivers/soc/qcom/mpam/cpu_mpam.c",
+     "\tunregister_trace_android_vh_mpam_set(cpu_mpam_switch_task, NULL);\n",
+     "\tunregister_trace_android_vh_mpam_set(cpu_mpam_switch_task, NULL);\n"
+     "\tcpu_pm_unregister_notifier(&cpu_mpam_pm_nb);\n",
+     "cpu_pm_unregister_notifier(&cpu_mpam_pm_nb);"),
+    ("drivers/soc/qcom/mpam/cpu_mpam.c",
      "\tif (!is_mpam_available()) {\n"
      "\t\tdev_err(&pdev->dev, \"MPAM feature is not available\\n\");\n"
      "\t\treturn -ENODEV;\n"
@@ -748,7 +768,9 @@ for _edit in (
      "\t\tdev_err(&pdev->dev, \"MPAM feature is not available\\n\");\n"
      "\t\treturn -ENODEV;\n"
      "\t}\n"
-     "\tcpu_mpam1_en_bit = read_sysreg_s(SYS_MPAM1_EL1) & BIT_ULL(63);\n",
+     "\tcpu_mpam1_en_bit = read_sysreg_s(SYS_MPAM1_EL1) & BIT_ULL(63);\n"
+     "\tif (!cpu_mpam1_en_bit && cpus_have_final_cap(ARM64_MPAM))\n"
+     "\t\tcpu_mpam1_en_bit = BIT_ULL(63);\n",
      "cpu_mpam1_en_bit = read_sysreg_s"),
 ):
     edit_file(*_edit)

@@ -3,18 +3,21 @@
 //! Layer 1 (always live on SM8750 via `/config/platform_mpam/`):
 //!   - Dynamic SLC (8MB LLCC) gear partitioning for `slc/gpu` and `slc/nsp`
 //!     (`0 = SLC_GEAR_HIGH`, `1 = SLC_GEAR_LOW`, `2 = SLC_GEAR_BYPASS`),
-//!     yielding LLCC capacity to CPU during pure CPU memory-bound / screen-off windows
-//!     and restoring `SLC_GEAR_HIGH` immediately on touch / GPU / game activity.
+//!     yielding LLCC capacity to CPU strictly during screen-off or sustained pure-CPU
+//!     `MEMWALL`/`COMPUTE` windows, while keeping `SLC_GEAR_HIGH` during screen-on
+//!     `IDLE`/`UI`/`GAME` to avoid SCMI churn and latency spikes.
 //!   - Dynamic Memory NoC bandwidth arbitration priority (`noc_bw/{cpu_cluster0,cpu_cluster1,gpu,nsp}`,
-//!     `1 = low .. 4 = veryhigh`) aligned with `chaos` MPC regime and M12 frame bottleneck.
+//!     `1 = low .. 4 = veryhigh`) engaged only during real multi-master contention
+//!     (`GAME`, `MEMWALL`, `COMPUTE`), staying calm (`1/1/1/1`) in normal UI/idle.
 //!
 //! Layer 2 (auto-activates when WALT-free `cpu_mpam.ko` exposes `/config/qcom_mpam/`):
-//!   - Creates `/config/qcom_mpam/bg_bully` (`cmax=35, cpbm=0xf, prio=0, slc_partid=2`)
-//!     so background streaming tasks (`background`/`l-background`/`dex2oat`/`log`)
-//!     are hardware-capped in L2_0/L2_1 and routed to `slc/apps/partid2` (`SLC_GEAR_BYPASS`),
-//!     preventing cache pollution of foreground apps & games.
+//!   - Probes `/config/qcom_mpam/default/schemata` to adapt to actual hardware MSCs & `cpbm` width,
+//!     creates `/config/qcom_mpam/bg_bully` (`slc_partid=2 -> SLC_GEAR_BYPASS` + capped L2 ways),
+//!     verifies configfs readback, and retries discovery periodically if `cpu_mpam.ko` probes late.
+//!   - Tags non-exempt background streaming tasks (`background`/`l-background`/`dex2oat`/`log`)
+//!     with PID-reuse protection and zero dead-PID writes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,8 +43,12 @@ const NOC_MED: u8 = 2;
 const NOC_HIGH: u8 = 3;
 const NOC_VHIGH: u8 = 4;
 
-const DWELL_NS: u64 = 1_500_000_000;
+/// Sentinel forcing hardware reconciliation on first step when initial configfs read failed.
+const GEAR_UNKNOWN: u8 = 0xff;
+
+const DWELL_NS: u64 = 3_000_000_000;
 const BG_SCAN_INTERVAL_NS: u64 = 2_000_000_000;
+const CPU_MPAM_RETRY_NS: u64 = 10_000_000_000;
 const STATUS_INTERVAL_NS: u64 = 2_000_000_000;
 
 const BG_CGROUPS: &[&str] = &[
@@ -122,6 +129,11 @@ impl MpamPolicy {
 }
 
 /// Pure deterministic policy solver mapping MPC regime + telemetry to hardware MPAM gears.
+///
+/// Design invariant: normal screen-on `IDLE` / `UI` / `MIXED` / `THERMAL` stay at calm stock
+/// gears (`slc_gpu=HIGH, noc=1/1/1/1`) so everyday reading & scrolling incur ZERO SCMI IPC churn.
+/// Hardware arbitration only engages on screen-off or genuine multi-master contention
+/// (`GAME`, `MEMWALL`, `COMPUTE`).
 pub fn compute_mpam_policy(
     regime: u16,
     screen_on: bool,
@@ -141,31 +153,23 @@ pub fn compute_mpam_policy(
         };
     }
 
-    let slc_gpu = if regime == REGIME_GAME
-        || gpu_busy_pct >= 12
-        || touch_active
-        || (frame_active && bottleneck == Bottleneck::Gpu)
+    let slc_gpu = if (regime == REGIME_MEMWALL || regime == REGIME_COMPUTE)
+        && gpu_busy_pct < 5
+        && !touch_active
+        && !(frame_active && bottleneck == Bottleneck::Gpu)
     {
-        SLC_GEAR_HIGH
-    } else if (regime == REGIME_MEMWALL || regime == REGIME_COMPUTE) && gpu_busy_pct < 5 {
         SLC_GEAR_BYPASS
-    } else if regime == REGIME_IDLE && gpu_busy_pct < 5 {
-        SLC_GEAR_LOW
     } else {
         SLC_GEAR_HIGH
     };
 
-    let slc_nsp = if matches!(
-        regime,
-        REGIME_GAME | REGIME_MEMWALL | REGIME_COMPUTE
-    ) {
+    let slc_nsp = if matches!(regime, REGIME_GAME | REGIME_MEMWALL | REGIME_COMPUTE) {
         SLC_GEAR_LOW
     } else {
         SLC_GEAR_HIGH
     };
 
     let (noc_c0, noc_c1, noc_gpu, noc_nsp) = match regime {
-        REGIME_IDLE => (NOC_LOW, NOC_LOW, NOC_LOW, NOC_LOW),
         REGIME_GAME => {
             if bottleneck == Bottleneck::Gpu || gpu_busy_pct >= 75 {
                 (NOC_MED, NOC_HIGH, NOC_VHIGH, NOC_LOW)
@@ -177,17 +181,9 @@ pub fn compute_mpam_policy(
         }
         REGIME_MEMWALL => (NOC_HIGH, NOC_VHIGH, NOC_LOW, NOC_LOW),
         REGIME_COMPUTE => (NOC_HIGH, NOC_HIGH, NOC_LOW, NOC_LOW),
-        REGIME_THERMAL => (NOC_MED, NOC_MED, NOC_MED, NOC_LOW),
-        REGIME_UI | REGIME_MIXED => {
-            if bottleneck == Bottleneck::Mem {
-                (NOC_HIGH, NOC_VHIGH, NOC_MED, NOC_LOW)
-            } else if touch_active || frame_active {
-                (NOC_HIGH, NOC_HIGH, NOC_MED, NOC_LOW)
-            } else {
-                (NOC_MED, NOC_MED, NOC_LOW, NOC_LOW)
-            }
+        REGIME_IDLE | REGIME_UI | REGIME_MIXED | REGIME_THERMAL | _ => {
+            (NOC_LOW, NOC_LOW, NOC_LOW, NOC_LOW)
         }
-        _ => (NOC_LOW, NOC_LOW, NOC_LOW, NOC_LOW),
     };
 
     MpamPolicy {
@@ -198,6 +194,63 @@ pub fn compute_mpam_policy(
         noc_gpu,
         noc_nsp,
     }
+}
+
+/// Parse `gear=<N>` from a `platform_mpam` configfs `schemata` string.
+pub fn parse_gear_str(s: &str) -> Option<u8> {
+    for tok in s.split(|c: char| c == ',' || c.is_whitespace()) {
+        if let Some(v) = tok.strip_prefix("gear=") {
+            if let Ok(g) = v.parse::<u8>() {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
+/// Derive a safe `bg_bully` schemata string from `/config/qcom_mpam/default/schemata`.
+/// Adapts to actual MSC names, `can_monitor` (`cmax`/`prio` presence), and hardware `cpbm` width.
+pub fn build_bully_schemata_from_default(default_schemata: &str) -> String {
+    let mut parts = Vec::new();
+    for line in default_schemata.lines() {
+        let line = line.trim();
+        let Some((msc, kvs)) = line.split_once(':') else {
+            continue;
+        };
+        let has_cmax = kvs.contains("cmax=");
+        let mut cpbm_default: u32 = 0;
+        for tok in kvs.split(',') {
+            if let Some(v) = tok.strip_prefix("cpbm=") {
+                cpbm_default = u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+            }
+        }
+        // Allocate ~25% of available L2 cache portions (minimum 1 bit) to background streams.
+        let bits = cpbm_default.count_ones();
+        let bully_bits = (bits / 4).max(1).min(31);
+        let bully_cpbm = if bits > 0 { (1u32 << bully_bits) - 1 } else { 0x3 };
+        if has_cmax {
+            parts.push(format!(
+                "{msc}:cmax=35,cpbm=0x{bully_cpbm:x},prio=0,slc_partid=2"
+            ));
+        } else {
+            parts.push(format!("{msc}:cpbm=0x{bully_cpbm:x},slc_partid=2"));
+        }
+    }
+    if parts.is_empty() {
+        "slc_partid=2".to_owned()
+    } else {
+        parts.join(";")
+    }
+}
+
+fn read_gear(path: &Option<PathBuf>) -> u8 {
+    let Some(p) = path else {
+        return GEAR_UNKNOWN;
+    };
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| parse_gear_str(&s))
+        .unwrap_or(GEAR_UNKNOWN)
 }
 
 fn is_comm_exempt(name: &str) -> bool {
@@ -219,7 +272,9 @@ fn read_proc_name(pid: u32) -> Option<String> {
             }
         }
     }
-    fs::read_to_string(format!("/proc/{pid}/comm")).ok()
+    fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_owned())
 }
 
 fn read_cgroup_pids(paths: &[&str], out: &mut HashSet<u32>) {
@@ -252,13 +307,14 @@ pub struct MpamController {
     cpu_mpam_ready: bool,
     cpu_bully_tasks: PathBuf,
     cpu_default_tasks: PathBuf,
-    tagged_bg_pids: HashSet<u32>,
+    tagged_bg_pids: HashMap<u32, String>,
     fg_buf: HashSet<u32>,
     bg_buf: HashSet<u32>,
     cur: MpamPolicy,
     paused: bool,
     last_gear_ns: u64,
     last_bg_ns: u64,
+    last_cpu_probe_ns: u64,
     last_status_ns: u64,
     writes: u64,
     bg_tags: u64,
@@ -270,23 +326,42 @@ impl MpamController {
             let p = Path::new(PLATFORM_MPAM_ROOT).join(rel);
             if p.exists() { Some(p) } else { None }
         };
+        let slc_gpu_path = opt("slc/gpu/schemata");
+        let slc_nsp_path = opt("slc/nsp/schemata");
+        let noc_c0_path = opt("noc_bw/cpu_cluster0/schemata");
+        let noc_c1_path = opt("noc_bw/cpu_cluster1/schemata");
+        let noc_gpu_path = opt("noc_bw/gpu/schemata");
+        let noc_nsp_path = opt("noc_bw/nsp/schemata");
+
+        // Sync initial cache from actual hardware configfs gears so a crash/SIGKILL restart
+        // never leaves GPU stuck in SLC_GEAR_BYPASS or stale NoC gears.
+        let cur = MpamPolicy {
+            slc_gpu: read_gear(&slc_gpu_path),
+            slc_nsp: read_gear(&slc_nsp_path),
+            noc_c0: read_gear(&noc_c0_path),
+            noc_c1: read_gear(&noc_c1_path),
+            noc_gpu: read_gear(&noc_gpu_path),
+            noc_nsp: read_gear(&noc_nsp_path),
+        };
+
         let mut ctl = Self {
-            slc_gpu_path: opt("slc/gpu/schemata"),
-            slc_nsp_path: opt("slc/nsp/schemata"),
-            noc_c0_path: opt("noc_bw/cpu_cluster0/schemata"),
-            noc_c1_path: opt("noc_bw/cpu_cluster1/schemata"),
-            noc_gpu_path: opt("noc_bw/gpu/schemata"),
-            noc_nsp_path: opt("noc_bw/nsp/schemata"),
+            slc_gpu_path,
+            slc_nsp_path,
+            noc_c0_path,
+            noc_c1_path,
+            noc_gpu_path,
+            noc_nsp_path,
             cpu_mpam_ready: false,
             cpu_bully_tasks: Path::new(CPU_MPAM_ROOT).join("bg_bully/tasks"),
             cpu_default_tasks: Path::new(CPU_MPAM_ROOT).join("default/tasks"),
-            tagged_bg_pids: HashSet::new(),
+            tagged_bg_pids: HashMap::new(),
             fg_buf: HashSet::new(),
             bg_buf: HashSet::new(),
-            cur: MpamPolicy::stock(),
+            cur,
             paused: false,
             last_gear_ns: 0,
             last_bg_ns: 0,
+            last_cpu_probe_ns: 0,
             last_status_ns: 0,
             writes: 0,
             bg_tags: 0,
@@ -311,13 +386,24 @@ impl MpamController {
         if !bully_dir.is_dir() && fs::create_dir(&bully_dir).is_err() {
             return;
         }
-        let schemata = bully_dir.join("schemata");
-        // Cap background streaming tasks to 35% L2 ways and bypass SLC (partid2 = SLC_GEAR_BYPASS).
-        let _ = fs::write(
-            &schemata,
-            "L2_0:cmax=35,cpbm=0xf,prio=0,slc_partid=2;L2_1:cmax=35,cpbm=0xf,prio=0,slc_partid=2\n",
-        );
-        self.cpu_mpam_ready = self.cpu_bully_tasks.exists();
+        if !self.cpu_bully_tasks.exists() {
+            return;
+        }
+        let def_schemata = fs::read_to_string(root.join("default/schemata")).unwrap_or_default();
+        let bully_schemata = bully_dir.join("schemata");
+        let want = build_bully_schemata_from_default(&def_schemata);
+        let _ = fs::write(&bully_schemata, format!("{want}\n"));
+
+        // Readback verification: cpu_mpam_schemata_store returns `count` even if SCMI rejects a param.
+        // Fall back to `slc_partid=2` alone if full L2+SLC schemata wasn't accepted by firmware.
+        let got = fs::read_to_string(&bully_schemata).unwrap_or_default();
+        if got.contains("slc_partid=2") {
+            self.cpu_mpam_ready = true;
+            return;
+        }
+        let _ = fs::write(&bully_schemata, "slc_partid=2\n");
+        let got_fb = fs::read_to_string(&bully_schemata).unwrap_or_default();
+        self.cpu_mpam_ready = got_fb.contains("slc_partid=2");
     }
 
     fn apply_policy(&mut self, target: MpamPolicy) {
@@ -384,29 +470,28 @@ impl MpamController {
     }
 
     fn tag_pid_threads(tasks_path: &Path, pid: u32) -> bool {
+        let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            return false;
+        };
         let mut ok = false;
-        if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
-            let mut batch = String::new();
-            for ent in entries.flatten() {
-                if let Some(tid) = ent.file_name().to_str() {
-                    if tid.bytes().all(|b| b.is_ascii_digit()) {
-                        if !batch.is_empty() {
-                            batch.push(' ');
+        let mut batch = String::new();
+        for ent in entries.flatten() {
+            if let Some(tid) = ent.file_name().to_str() {
+                if tid.bytes().all(|b| b.is_ascii_digit()) {
+                    if !batch.is_empty() {
+                        batch.push(' ');
+                    }
+                    batch.push_str(tid);
+                    if batch.len() >= 256 {
+                        if fs::write(tasks_path, &batch).is_ok() {
+                            ok = true;
                         }
-                        batch.push_str(tid);
-                        if batch.len() >= 256 {
-                            if fs::write(tasks_path, &batch).is_ok() {
-                                ok = true;
-                            }
-                            batch.clear();
-                        }
+                        batch.clear();
                     }
                 }
             }
-            if !batch.is_empty() && fs::write(tasks_path, &batch).is_ok() {
-                ok = true;
-            }
-        } else if fs::write(tasks_path, format!("{pid}")).is_ok() {
+        }
+        if !batch.is_empty() && fs::write(tasks_path, &batch).is_ok() {
             ok = true;
         }
         ok
@@ -419,22 +504,26 @@ impl MpamController {
         read_cgroup_pids(FG_CGROUPS, &mut self.fg_buf);
         read_cgroup_pids(BG_CGROUPS, &mut self.bg_buf);
 
-        let mut to_restore = Vec::new();
-        for &pid in &self.tagged_bg_pids {
-            if self.fg_buf.contains(&pid)
-                || !self.bg_buf.contains(&pid)
-                || !Path::new(&format!("/proc/{pid}")).exists()
-            {
-                to_restore.push(pid);
+        let mut to_remove = Vec::new();
+        for (&pid, orig_name) in &self.tagged_bg_pids {
+            let cur_name = read_proc_name(pid);
+            let alive = cur_name.is_some();
+            let recycled_exempt = cur_name
+                .as_deref()
+                .is_some_and(|n| n != orig_name.as_str() && is_comm_exempt(n));
+            if !alive || self.fg_buf.contains(&pid) || !self.bg_buf.contains(&pid) || recycled_exempt {
+                to_remove.push((pid, alive));
             }
         }
-        for pid in to_restore {
-            let _ = Self::tag_pid_threads(&self.cpu_default_tasks, pid);
+        for (pid, alive) in to_remove {
+            if alive {
+                let _ = Self::tag_pid_threads(&self.cpu_default_tasks, pid);
+            }
             self.tagged_bg_pids.remove(&pid);
         }
 
         for &pid in &self.bg_buf {
-            if self.fg_buf.contains(&pid) || self.tagged_bg_pids.contains(&pid) {
+            if self.fg_buf.contains(&pid) || self.tagged_bg_pids.contains_key(&pid) {
                 continue;
             }
             let Some(name) = read_proc_name(pid) else {
@@ -444,7 +533,7 @@ impl MpamController {
                 continue;
             }
             if Self::tag_pid_threads(&self.cpu_bully_tasks, pid) {
-                self.tagged_bg_pids.insert(pid);
+                self.tagged_bg_pids.insert(pid, name);
                 self.bg_tags += 1;
             }
         }
@@ -453,9 +542,11 @@ impl MpamController {
     pub fn restore_all(&mut self) {
         self.apply_policy(MpamPolicy::stock());
         if self.cpu_mpam_ready {
-            let pids: Vec<u32> = self.tagged_bg_pids.drain().collect();
+            let pids: Vec<u32> = self.tagged_bg_pids.drain().map(|(pid, _)| pid).collect();
             for pid in pids {
-                let _ = Self::tag_pid_threads(&self.cpu_default_tasks, pid);
+                if Path::new(&format!("/proc/{pid}")).exists() {
+                    let _ = Self::tag_pid_threads(&self.cpu_default_tasks, pid);
+                }
             }
         }
     }
@@ -470,6 +561,11 @@ impl MpamController {
         frame_active: bool,
         bottleneck: Bottleneck,
     ) {
+        if !self.cpu_mpam_ready && now_ns.saturating_sub(self.last_cpu_probe_ns) >= CPU_MPAM_RETRY_NS
+        {
+            self.last_cpu_probe_ns = now_ns;
+            self.try_init_cpu_mpam();
+        }
         if !self.is_available() {
             return;
         }
@@ -495,9 +591,9 @@ impl MpamController {
             frame_active,
             bottleneck,
         );
-        // Immediate promotion when restoring GPU LLCC to HIGH; apply 1.5s dwell on
-        // all other SLC/NoC transitions to avoid SCMI churn on brief UI frame bursts.
-        let urgent_upgrade = target.slc_gpu < self.cur.slc_gpu;
+        // Immediate promotion when restoring GPU LLCC from BYPASS/LOW -> HIGH or initial reconcile;
+        // apply 3.0s dwell on all other SLC/NoC transitions to avoid SCMI churn.
+        let urgent_upgrade = target.slc_gpu < self.cur.slc_gpu || self.cur.slc_gpu == GEAR_UNKNOWN;
         if target != self.cur && (urgent_upgrade || now_ns.saturating_sub(self.last_gear_ns) >= DWELL_NS) {
             self.apply_policy(target);
             self.last_gear_ns = now_ns;
@@ -554,6 +650,12 @@ mod tests {
         assert_eq!(off.slc_nsp, SLC_GEAR_LOW);
         assert_eq!((off.noc_c0, off.noc_c1, off.noc_gpu), (NOC_LOW, NOC_LOW, NOC_LOW));
 
+        // Screen-on IDLE and UI MUST match identical calm stock gears (zero IDLE<->UI SCMI churn).
+        let idle_on = compute_mpam_policy(REGIME_IDLE, true, 0, false, false, Bottleneck::None);
+        let ui_touch = compute_mpam_policy(REGIME_UI, true, 18, true, true, Bottleneck::Cpu);
+        assert_eq!(idle_on, MpamPolicy::stock());
+        assert_eq!(ui_touch, MpamPolicy::stock());
+
         let game_gpu = compute_mpam_policy(REGIME_GAME, true, 82, false, true, Bottleneck::Gpu);
         assert_eq!(game_gpu.slc_gpu, SLC_GEAR_HIGH);
         assert_eq!(game_gpu.slc_nsp, SLC_GEAR_LOW);
@@ -565,11 +667,24 @@ mod tests {
         assert_eq!(memwall.noc_c1, NOC_VHIGH);
         assert_eq!(memwall.noc_c0, NOC_HIGH);
         assert_eq!(memwall.noc_gpu, NOC_LOW);
+    }
 
-        let ui_touch = compute_mpam_policy(REGIME_UI, true, 18, true, true, Bottleneck::Cpu);
-        assert_eq!(ui_touch.slc_gpu, SLC_GEAR_HIGH);
-        assert_eq!(ui_touch.slc_nsp, SLC_GEAR_HIGH);
-        assert_eq!((ui_touch.noc_c0, ui_touch.noc_c1, ui_touch.noc_gpu), (NOC_HIGH, NOC_HIGH, NOC_MED));
+    #[test]
+    fn test_mpam_parsers_and_bully_schemata() {
+        assert_eq!(parse_gear_str("gear=2\n"), Some(2));
+        assert_eq!(parse_gear_str("gear=4,limit_ratio=80\n"), Some(4));
+        assert_eq!(parse_gear_str("invalid"), None);
+
+        let s16 = build_bully_schemata_from_default(
+            "L2_0:cmax=100,cpbm=0xffff,prio=0,slc_partid=0\nL2_1:cmax=100,cpbm=0xfff,prio=0,slc_partid=0\n",
+        );
+        assert_eq!(
+            s16,
+            "L2_0:cmax=35,cpbm=0xf,prio=0,slc_partid=2;L2_1:cmax=35,cpbm=0x7,prio=0,slc_partid=2"
+        );
+
+        let legacy = build_bully_schemata_from_default("L2_0:cpbm=0xff,slc_partid=0\n");
+        assert_eq!(legacy, "L2_0:cpbm=0x3,slc_partid=2");
     }
 
     #[test]

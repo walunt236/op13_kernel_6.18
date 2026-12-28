@@ -867,6 +867,7 @@ SEC("raw_tp/sys_enter")
 int tp_sys_enter_futex_prog(struct bpf_raw_tracepoint_args *ctx)
 {
 	struct pt_regs *regs;
+	u64 fargs[2];
 	u64 uaddr, op;
 	u32 cmd;
 	struct task_struct *cur;
@@ -880,10 +881,12 @@ int tp_sys_enter_futex_prog(struct bpf_raw_tracepoint_args *ctx)
 	regs = (struct pt_regs *)ctx->args[0];
 	if (!regs)
 		return 0;
-	uaddr = BPF_CORE_READ(regs, user_regs.regs[0]);
+	if (bpf_core_read(fargs, sizeof(fargs), &regs->user_regs.regs[0]) < 0)
+		return 0;
+	uaddr = fargs[0];
 	if (!uaddr)
 		return 0;
-	op = BPF_CORE_READ(regs, user_regs.regs[1]);
+	op = fargs[1];
 
 	cmd = (u32)(op & 0x7fULL);
 	if (cmd == 0U || cmd == 6U || cmd == 9U || cmd == 11U) {

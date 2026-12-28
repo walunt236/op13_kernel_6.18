@@ -325,6 +325,12 @@ class TestSocFix(unittest.TestCase):
                 "\twts = (struct walt_task_struct *)android_task_vendor_data(next);\n"
                 "\tcpu_mpam_write_partid(wts->mpam_part_id);\n"
                 "}\n"
+                "static int cpu_mpam_configfs_init(void)\n{\n"
+                "\tregister_trace_android_vh_mpam_set(cpu_mpam_switch_task, NULL);\n"
+                "\treturn 0;\n}\n"
+                "static void cpu_mpam_configfs_remove(void)\n{\n"
+                "\tunregister_trace_android_vh_mpam_set(cpu_mpam_switch_task, NULL);\n"
+                "}\n"
                 "static int cpu_mpam_probe(struct platform_device *pdev)\n{\n"
                 "\tif (!is_mpam_available()) {\n"
                 "\t\tdev_err(&pdev->dev, \"MPAM feature is not available\\n\");\n"
@@ -340,7 +346,7 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 30 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 32 edits applied", r1.stdout)
                 self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
                 self.assertIn("WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);", (root / "drivers/soc/qcom/llcc_heuristics.c").read_text())
                 dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()
@@ -364,6 +370,8 @@ class TestSocFix(unittest.TestCase):
                 self.assertNotIn("walt_task_struct", mpam_txt)
                 self.assertNotIn("sched/walt.h", mpam_txt)
                 self.assertIn("__this_cpu_read(cpu_mpam_last_partid)", mpam_txt)
+                self.assertIn("cpu_pm_register_notifier(&cpu_mpam_pm_nb);", mpam_txt)
+                self.assertIn("cpu_pm_unregister_notifier(&cpu_mpam_pm_nb);", mpam_txt)
                 self.assertIn("cpu_mpam1_en_bit = read_sysreg_s", mpam_txt)
 
                 r2 = run_opt("soc_fix.py", root)
