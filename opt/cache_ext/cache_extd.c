@@ -150,6 +150,23 @@ static void sync_top_app_uids(int map_fd, uint32_t *prev_uids, int *prev_cnt)
 	}
 	fclose(f);
 
+	bool changed = (cur_cnt != *prev_cnt);
+	if (!changed) {
+		for (int i = 0; i < cur_cnt; i++) {
+			bool found = false;
+			for (int j = 0; j < *prev_cnt; j++) {
+				if (cur_uids[i] == prev_uids[j]) {
+					found = true;
+					break;
+				}
+			}
+			if (!found) {
+				changed = true;
+				break;
+			}
+		}
+	}
+
 	for (int i = 0; i < *prev_cnt; i++) {
 		bool keep = false;
 		for (int j = 0; j < cur_cnt; j++) {
@@ -165,6 +182,16 @@ static void sync_top_app_uids(int map_fd, uint32_t *prev_uids, int *prev_cnt)
 	uint32_t val = 1;
 	for (int j = 0; j < cur_cnt; j++)
 		bpf_map_update_elem(map_fd, &cur_uids[j], &val, BPF_ANY);
+
+	if (changed) {
+		/* M19 v2.0: push live top-app UIDs into ARM64 ce_evict JIT stub (harmless no-op on v1). */
+		char sbuf[144];
+		int pos = snprintf(sbuf, sizeof(sbuf), "ce_fg");
+		int lim = cur_cnt < 8 ? cur_cnt : 8;
+		for (int j = 0; j < lim && pos > 0 && (size_t)pos < sizeof(sbuf) - 16; j++)
+			pos += snprintf(sbuf + pos, sizeof(sbuf) - (size_t)pos, " %u", cur_uids[j]);
+		write_str_file("/proc/chaos_synth", sbuf);
+	}
 
 	memcpy(prev_uids, cur_uids, (size_t)cur_cnt * sizeof(uint32_t));
 	*prev_cnt = cur_cnt;

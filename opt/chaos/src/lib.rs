@@ -1119,8 +1119,27 @@ fn cmd_status() -> i32 {
     }
 
     if let Ok(s) = fs::read_to_string("/proc/chaos_synth") {
-        if let Some(first) = s.lines().next() {
-            println!("synth={first}");
+        let mut lines = s.lines();
+        if let Some(first) = lines.next() {
+            let mut active_slots = 0u32;
+            let mut total_hits = 0u64;
+            let mut total_vfails = 0u64;
+            for ln in lines {
+                if !ln.starts_with("slot[") {
+                    continue;
+                }
+                if ln.contains("self_test=PASS") {
+                    active_slots += 1;
+                }
+                for tok in ln.split_whitespace() {
+                    if let Some(v) = tok.strip_prefix("hits=") {
+                        total_hits = total_hits.saturating_add(v.parse().unwrap_or(0));
+                    } else if let Some(v) = tok.strip_prefix("vfails=") {
+                        total_vfails = total_vfails.saturating_add(v.parse().unwrap_or(0));
+                    }
+                }
+            }
+            println!("synth={first} active_slots={active_slots} total_hits={total_hits} vfails={total_vfails}");
         }
     }
     if let Ok(s) = fs::read_to_string("/proc/chaos_causal") {
@@ -1637,6 +1656,43 @@ fn cmd_audit() -> i32 {
     if let Ok(w_line) = read_sysfs(CHAOS_M15_STATUS_FILE) {
         let ok = w_line.contains("m15=true");
         report(if ok { "PASS" } else { "WARN" }, "m15_wakeup_gov", &w_line);
+    }
+    if let Ok(sy_txt) = fs::read_to_string("/proc/chaos_synth") {
+        let mut lines = sy_txt.lines();
+        let hdr = lines.next().unwrap_or("");
+        let ready = hdr.contains("ready=1") && hdr.contains("w_xor_x=strict");
+        let mut pass_slots = 0u32;
+        let mut total_slots = 0u32;
+        let mut total_hits = 0u64;
+        let mut total_vfails = 0u64;
+        for ln in lines {
+            if !ln.starts_with("slot[") {
+                continue;
+            }
+            total_slots += 1;
+            if ln.contains("self_test=PASS") {
+                pass_slots += 1;
+            }
+            for tok in ln.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("hits=") {
+                    total_hits = total_hits.saturating_add(v.parse().unwrap_or(0));
+                } else if let Some(v) = tok.strip_prefix("vfails=") {
+                    total_vfails = total_vfails.saturating_add(v.parse().unwrap_or(0));
+                }
+            }
+        }
+        let lvl = if !ready || total_vfails > 0 {
+            "FAIL"
+        } else if pass_slots > 0 {
+            "PASS"
+        } else {
+            "WARN"
+        };
+        report(
+            lvl,
+            "m19_synth_jit",
+            &format!("ready={ready} slots={pass_slots}/{total_slots} hits={total_hits} vfails={total_vfails}"),
+        );
     }
 
     println!("chaos audit: summary fails={fails} warns={warns}");
