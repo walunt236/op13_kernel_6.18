@@ -63,3 +63,7 @@ oplus_bsp_schedtune
 oplus_bsp_task_sched
 hung_task_enh
 cpu_mpam
+# Full LTO (--lto-O3) IPA-SRA promotes static ffs_sb_fill(sb, fc) -> (sb, fc->fs_private),
+# causing f_fs_ipc_log's kretprobe (entry_ffs_sb_fill+0x1c) to deref NULL+0x20 and kill PID 1 init.
+# Pure debug FunctionFS IPC logger with 31 static-function kretprobes and 0 dependents.
+f_fs_ipc_log
