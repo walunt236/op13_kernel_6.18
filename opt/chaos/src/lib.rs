@@ -1446,10 +1446,15 @@ fn cmd_gpu_uv(args: &[String]) -> i32 {
             if !require_shadow() {
                 return 1;
             }
-            let Some(tbl) = load_learned_table_from(CHAOS_GPU_SHADOW_CONF) else {
+            let Some(mut tbl) = load_learned_table_from(CHAOS_GPU_SHADOW_CONF) else {
                 eprintln!("chaos gpu-uv: no learned table in {CHAOS_GPU_SHADOW_CONF}");
                 return 1;
             };
+            let before = tbl.clone();
+            gpu_surf::enforce_monotonic_shadow(&mut tbl, &snap.levels);
+            if tbl != before {
+                let _ = gpu_surf::save_learned_table_to(CHAOS_GPU_SHADOW_CONF, &tbl);
+            }
             write_cmd(&format!("shadow_table {}", format_shadow_table(&tbl)))
         }
         "reset" => write_cmd("reset"),
