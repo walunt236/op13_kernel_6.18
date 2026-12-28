@@ -86,6 +86,12 @@ use vrs::{
 };
 use wakeup::{WakeupGovernor, CHAOS_M15_PAUSE_FILE, CHAOS_M15_STATUS_FILE};
 
+fn kernel_has_native_amu() -> bool {
+    fs::read_to_string("/proc/chaos_amu")
+        .map(|s| s.contains("amu_ready=1") && s.contains("enable=1"))
+        .unwrap_or(false)
+}
+
 fn setup_pmu_events(skel: *mut c_void) -> i32 {
     let pmu_type = read_u64_sysfs("/sys/bus/event_source/devices/armv8_pmuv3/type")
         .map_or(PERF_TYPE_RAW, |v| v as u32);
@@ -239,11 +245,17 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
         unsafe { chaos_ffi_link_destroy(l) };
     }
 
-    let pmu_cpus = setup_pmu_events(skel);
-    if pmu_cpus > 0 {
-        let plink = unsafe { chaos_ffi_attach_pmu(skel, true) };
-        unsafe { chaos_ffi_link_destroy(plink) };
-    }
+    let native_amu = kernel_has_native_amu();
+    let pmu_cpus = if native_amu {
+        0
+    } else {
+        let n = setup_pmu_events(skel);
+        if n > 0 {
+            let plink = unsafe { chaos_ffi_attach_pmu(skel, true) };
+            unsafe { chaos_ffi_link_destroy(plink) };
+        }
+        n
+    };
     let _ = fs::remove_file("/sys/fs/bpf/chaos/timer");
 
     unsafe {
@@ -253,9 +265,10 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
 
     let state = read_sysfs("/sys/kernel/sched_ext/state").unwrap_or_else(|_| "unknown".into());
     println!(
-        "chaos: started v11.0 (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, vsync_tp={vsync_tp}/1, touch_kp={touch_kp}/1, lock_tp={lock_tp}/3, pmu_cpus={pmu_cpus}/8, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, {})",
+        "chaos: started v11.0 (state={state}, mode={}, profile={}, pinned={CHAOS_PIN_LINK}, gov={gov}, knobs={touched_knobs}, kgsl_tp={kgsl_tp}/6, binder_tp={binder_tp}/4, vsync_tp={vsync_tp}/1, touch_kp={touch_kp}/1, lock_tp={lock_tp}/3, pmu={}, topo=c0:0x{:x}({},fmin={}) c1:0x{:x}({},fmin={}), lb_enable=untouched, {})",
         if native_gate { "native-gated" } else { "legacy-isolated" },
         profile_name(init_cfg.profile_id),
+        if native_amu { "native_amu(0-pmuv3)".to_owned() } else { format!("pmuv3({pmu_cpus}/8)") },
         topo.c0_mask, topo.c0_cap, topo.c0_fmin_perf,
         topo.c1_mask, topo.c1_cap, topo.c1_fmin_perf,
         if has_walt_bug { "panic_on_walt_bug=0" } else { "walt=absent" },
@@ -285,8 +298,9 @@ fn cmd_verify() -> i32 {
     let tlink = unsafe { chaos_ffi_attach_touch(skel, false) };
     let touch_kp = i32::from(!tlink.is_null());
     let lock_tp = unsafe { chaos_ffi_attach_lock(skel, lock_links.as_mut_ptr(), false) };
-    let pmu_cpus = setup_pmu_events(skel);
-    let plink = if pmu_cpus > 0 {
+    let native_amu = kernel_has_native_amu();
+    let pmu_cpus = if native_amu { 0 } else { setup_pmu_events(skel) };
+    let plink = if !native_amu && pmu_cpus > 0 {
         unsafe { chaos_ffi_attach_pmu(skel, false) }
     } else {
         ptr::null_mut()
@@ -325,7 +339,7 @@ fn cmd_verify() -> i32 {
         ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct, ps.avg_l2_mpki, ps.l2_bully_hits,
         gs.busy_pct, gs.submit_cnt, gs.busy_samples
     );
-    if kgsl_tp == 6 && binder_tp == 4 && frame_tp >= 4 && pmu_cpus == 8 && ps.samples > 0 { 0 } else { 1 }
+    if kgsl_tp == 6 && binder_tp == 4 && frame_tp >= 4 && (native_amu || (pmu_cpus == 8 && ps.samples > 0)) { 0 } else { 1 }
 }
 
 fn stop_internal(quiet: bool) -> i32 {
@@ -497,6 +511,7 @@ fn cmd_guard(args: &[String]) -> i32 {
                     tel.touch_active,
                     frame_active,
                     fsum.bottleneck,
+                    tel.amu_memwall_cpus,
                 );
                 gpu_surfer.step(
                     tel.now_ns,
@@ -1056,12 +1071,18 @@ fn cmd_status() -> i32 {
         } == 0
         {
             println!(
-                "pmu=on samples={} avg_ipc={:.2} avg_mem_stall={}% avg_l2_mpki={} memwall={} compute={} l2_bully={}",
+                "pmu=on mode={} samples={} avg_ipc={:.2} avg_mem_stall={}% avg_l2_mpki={} memwall={} compute={} l2_bully={}",
+                if kernel_has_native_amu() { "native_amu" } else { "pmuv3" },
                 ps.samples, ps.avg_ipc_x100 as f64 / 100.0, ps.avg_mem_pct, ps.avg_l2_mpki,
                 ps.memwall_hits, ps.compute_hits, ps.l2_bully_hits
             );
         }
         unsafe { close(pfd) };
+    }
+    if let Ok(amu_txt) = fs::read_to_string("/proc/chaos_amu") {
+        if let Some(hdr) = amu_txt.lines().next() {
+            println!("amu={hdr}");
+        }
     }
 
     let bfd = bpf_obj_get_path(CHAOS_PIN_BINDER);
@@ -1745,6 +1766,38 @@ fn cmd_audit() -> i32 {
             "m19_synth_jit",
             &format!("ready={ready} slots={pass_slots}/{total_slots} hits={total_hits} vfails={total_vfails}"),
         );
+    }
+
+    // 7. M28 ARMv8.7-A native 1ms AMU telemetry & Anti-MemWall DVFS health
+    if let Ok(amu_txt) = fs::read_to_string("/proc/chaos_amu") {
+        let mut lines = amu_txt.lines();
+        let hdr = lines.next().unwrap_or("");
+        let ready = hdr.contains("amu_ready=1");
+        let enabled = hdr.contains("enable=1");
+        let dvfs = hdr.contains("dvfs_clamp=1");
+        let mut samples = 0u64;
+        let mut clamps = 0u64;
+        for ln in lines {
+            for tok in ln.split_whitespace() {
+                if let Some(v) = tok.strip_prefix("samples=") {
+                    samples = samples.saturating_add(v.parse().unwrap_or(0));
+                } else if let Some(v) = tok.strip_prefix("clamps=") {
+                    clamps = clamps.saturating_add(v.parse().unwrap_or(0));
+                }
+            }
+        }
+        let lvl = if ready && enabled && samples > 0 {
+            "PASS"
+        } else {
+            "WARN"
+        };
+        report(
+            lvl,
+            "m28_native_amu",
+            &format!("mode=native_amu ready={ready} en={enabled} dvfs={dvfs} samples={samples} clamps={clamps}"),
+        );
+    } else {
+        report("PASS", "m28_native_amu", "mode=pmuv3_fallback (pre-0056 kernel)");
     }
 
     println!("chaos audit: summary fails={fails} warns={warns}");

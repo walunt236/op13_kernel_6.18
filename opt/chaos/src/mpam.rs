@@ -141,6 +141,7 @@ pub fn compute_mpam_policy(
     touch_active: bool,
     frame_active: bool,
     bottleneck: Bottleneck,
+    amu_memwall_cpus: u8,
 ) -> MpamPolicy {
     if !screen_on {
         return MpamPolicy {
@@ -153,17 +154,25 @@ pub fn compute_mpam_policy(
         };
     }
 
-    let slc_gpu = if (regime == REGIME_MEMWALL || regime == REGIME_COMPUTE)
+    let amu_memwall_burst = amu_memwall_cpus >= 2
         && gpu_busy_pct < 5
         && !touch_active
-        && !(frame_active && bottleneck == Bottleneck::Gpu)
+        && !(frame_active && bottleneck == Bottleneck::Gpu);
+
+    let slc_gpu = if ((regime == REGIME_MEMWALL || regime == REGIME_COMPUTE)
+        && gpu_busy_pct < 5
+        && !touch_active
+        && !(frame_active && bottleneck == Bottleneck::Gpu))
+        || amu_memwall_burst
     {
         SLC_GEAR_BYPASS
     } else {
         SLC_GEAR_HIGH
     };
 
-    let slc_nsp = if matches!(regime, REGIME_GAME | REGIME_MEMWALL | REGIME_COMPUTE) {
+    let slc_nsp = if matches!(regime, REGIME_GAME | REGIME_MEMWALL | REGIME_COMPUTE)
+        || amu_memwall_burst
+    {
         SLC_GEAR_LOW
     } else {
         SLC_GEAR_HIGH
@@ -173,7 +182,7 @@ pub fn compute_mpam_policy(
         REGIME_GAME => {
             if bottleneck == Bottleneck::Gpu || gpu_busy_pct >= 75 {
                 (NOC_MED, NOC_HIGH, NOC_VHIGH, NOC_LOW)
-            } else if bottleneck == Bottleneck::Mem {
+            } else if bottleneck == Bottleneck::Mem || amu_memwall_cpus >= 2 {
                 (NOC_HIGH, NOC_VHIGH, NOC_HIGH, NOC_LOW)
             } else {
                 (NOC_MED, NOC_HIGH, NOC_HIGH, NOC_LOW)
@@ -182,7 +191,11 @@ pub fn compute_mpam_policy(
         REGIME_MEMWALL => (NOC_HIGH, NOC_VHIGH, NOC_LOW, NOC_LOW),
         REGIME_COMPUTE => (NOC_HIGH, NOC_HIGH, NOC_LOW, NOC_LOW),
         REGIME_IDLE | REGIME_UI | REGIME_MIXED | REGIME_THERMAL | _ => {
-            (NOC_LOW, NOC_LOW, NOC_LOW, NOC_LOW)
+            if amu_memwall_burst {
+                (NOC_HIGH, NOC_VHIGH, NOC_LOW, NOC_LOW)
+            } else {
+                (NOC_LOW, NOC_LOW, NOC_LOW, NOC_LOW)
+            }
         }
     };
 
@@ -318,6 +331,7 @@ pub struct MpamController {
     last_status_ns: u64,
     writes: u64,
     bg_tags: u64,
+    last_amu_mw: u8,
 }
 
 impl MpamController {
@@ -365,6 +379,7 @@ impl MpamController {
             last_status_ns: 0,
             writes: 0,
             bg_tags: 0,
+            last_amu_mw: 0,
         };
         ctl.try_init_cpu_mpam();
         ctl.write_status(0);
@@ -560,7 +575,9 @@ impl MpamController {
         touch_active: bool,
         frame_active: bool,
         bottleneck: Bottleneck,
+        amu_memwall_cpus: u8,
     ) {
+        self.last_amu_mw = amu_memwall_cpus;
         if !self.cpu_mpam_ready && now_ns.saturating_sub(self.last_cpu_probe_ns) >= CPU_MPAM_RETRY_NS
         {
             self.last_cpu_probe_ns = now_ns;
@@ -590,6 +607,7 @@ impl MpamController {
             touch_active,
             frame_active,
             bottleneck,
+            amu_memwall_cpus,
         );
         // Immediate promotion when restoring GPU LLCC from BYPASS/LOW -> HIGH or initial reconcile;
         // apply 3.0s dwell on all other SLC/NoC transitions to avoid SCMI churn.
@@ -612,7 +630,7 @@ impl MpamController {
     fn write_status(&mut self, now_ns: u64) {
         self.last_status_ns = now_ns;
         let line = format!(
-            "m27={} paused={} plat={} cpu_mpam={} slc_gpu={} slc_nsp={} noc={}/{}/{}/{} bg_pids={} bg_tags={} writes={}",
+            "m27={} paused={} plat={} cpu_mpam={} slc_gpu={} slc_nsp={} noc={}/{}/{}/{} bg_pids={} bg_tags={} amu_mw={} writes={}",
             self.is_available(),
             self.paused,
             self.slc_gpu_path.is_some() || self.noc_c0_path.is_some(),
@@ -625,6 +643,7 @@ impl MpamController {
             self.cur.noc_nsp,
             self.tagged_bg_pids.len(),
             self.bg_tags,
+            self.last_amu_mw,
             self.writes,
         );
         let _ = write_text_file(CHAOS_M27_STATUS_FILE, &line);
@@ -645,28 +664,38 @@ mod tests {
 
     #[test]
     fn test_mpam_policy_regimes() {
-        let off = compute_mpam_policy(REGIME_IDLE, false, 0, false, false, Bottleneck::None);
+        let off = compute_mpam_policy(REGIME_IDLE, false, 0, false, false, Bottleneck::None, 0);
         assert_eq!(off.slc_gpu, SLC_GEAR_BYPASS);
         assert_eq!(off.slc_nsp, SLC_GEAR_LOW);
         assert_eq!((off.noc_c0, off.noc_c1, off.noc_gpu), (NOC_LOW, NOC_LOW, NOC_LOW));
 
         // Screen-on IDLE and UI MUST match identical calm stock gears (zero IDLE<->UI SCMI churn).
-        let idle_on = compute_mpam_policy(REGIME_IDLE, true, 0, false, false, Bottleneck::None);
-        let ui_touch = compute_mpam_policy(REGIME_UI, true, 18, true, true, Bottleneck::Cpu);
+        let idle_on = compute_mpam_policy(REGIME_IDLE, true, 0, false, false, Bottleneck::None, 0);
+        let ui_touch = compute_mpam_policy(REGIME_UI, true, 18, true, true, Bottleneck::Cpu, 0);
         assert_eq!(idle_on, MpamPolicy::stock());
         assert_eq!(ui_touch, MpamPolicy::stock());
 
-        let game_gpu = compute_mpam_policy(REGIME_GAME, true, 82, false, true, Bottleneck::Gpu);
+        let game_gpu = compute_mpam_policy(REGIME_GAME, true, 82, false, true, Bottleneck::Gpu, 0);
         assert_eq!(game_gpu.slc_gpu, SLC_GEAR_HIGH);
         assert_eq!(game_gpu.slc_nsp, SLC_GEAR_LOW);
         assert_eq!(game_gpu.noc_gpu, NOC_VHIGH);
         assert_eq!(game_gpu.noc_c1, NOC_HIGH);
 
-        let memwall = compute_mpam_policy(REGIME_MEMWALL, true, 2, false, false, Bottleneck::Mem);
+        let memwall = compute_mpam_policy(REGIME_MEMWALL, true, 2, false, false, Bottleneck::Mem, 0);
         assert_eq!(memwall.slc_gpu, SLC_GEAR_BYPASS);
         assert_eq!(memwall.noc_c1, NOC_VHIGH);
         assert_eq!(memwall.noc_c0, NOC_HIGH);
         assert_eq!(memwall.noc_gpu, NOC_LOW);
+
+        // M28 AMU hardware memory-wall burst promotes SLC/NoC even in MIXED regime,
+        // while staying calm if touch is active or GPU is busy.
+        let amu_mw = compute_mpam_policy(REGIME_MIXED, true, 1, false, false, Bottleneck::None, 2);
+        assert_eq!(amu_mw.slc_gpu, SLC_GEAR_BYPASS);
+        assert_eq!(amu_mw.slc_nsp, SLC_GEAR_LOW);
+        assert_eq!((amu_mw.noc_c0, amu_mw.noc_c1), (NOC_HIGH, NOC_VHIGH));
+
+        let amu_touch_safe = compute_mpam_policy(REGIME_MIXED, true, 1, true, false, Bottleneck::None, 3);
+        assert_eq!(amu_touch_safe, MpamPolicy::stock());
     }
 
     #[test]

@@ -171,6 +171,28 @@ pub struct TickTelemetry {
     pub touch_active: bool,
     pub d_touch_pulses: u64,
     pub frame_samples: Vec<ChaosFrameSample>,
+    pub amu_active: bool,
+    pub amu_memwall_cpus: u8,
+    pub amu_compute_cpus: u8,
+}
+
+/// Parse `memwall_cpus=0x..` and `compute_cpus=0x..` from `/proc/chaos_amu` header.
+pub fn read_chaos_amu_counts() -> Option<(u8, u8)> {
+    let txt = fs::read_to_string("/proc/chaos_amu").ok()?;
+    let hdr = txt.lines().next()?;
+    if !hdr.contains("amu_ready=1") || !hdr.contains("enable=1") {
+        return None;
+    }
+    let mut mw_mask = 0u32;
+    let mut cmp_mask = 0u32;
+    for tok in hdr.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("memwall_cpus=") {
+            mw_mask = u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+        } else if let Some(v) = tok.strip_prefix("compute_cpus=") {
+            cmp_mask = u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+        }
+    }
+    Some((mw_mask.count_ones() as u8, cmp_mask.count_ones() as u8))
 }
 
 struct ThermalPaths {
@@ -450,6 +472,7 @@ pub struct SensorHub {
     cached_therm: ThermalReading,
     cached_screen_on: bool,
     cached_brightness_norm: f64,
+    has_chaos_amu: bool,
     sample_seq: u64,
     initialized: bool,
 }
@@ -493,6 +516,7 @@ impl SensorHub {
             cached_therm: ThermalReading::default(),
             cached_screen_on: true,
             cached_brightness_norm: 0.5,
+            has_chaos_amu: Path::new("/proc/chaos_amu").exists(),
             sample_seq: 0,
             initialized: false,
         }
@@ -825,6 +849,14 @@ impl SensorHub {
             gs.last_busy_ts > 0 && now_ns.saturating_sub(gs.last_busy_ts) < 1_350_000_000;
         let (frame_samples, d_sde_underruns) = self.drain_frame_ring(valid_delta);
         let m12_enabled = !Path::new(CHAOS_M12_PAUSE_FILE).exists();
+        let (amu_active, amu_memwall_cpus, amu_compute_cpus) = if self.has_chaos_amu {
+            match read_chaos_amu_counts() {
+                Some((mw, cmp)) => (true, mw, cmp),
+                None => (false, 0, 0),
+            }
+        } else {
+            (false, 0, 0)
+        };
 
         TickTelemetry {
             now_ns,
@@ -869,6 +901,9 @@ impl SensorHub {
             touch_active,
             d_touch_pulses,
             frame_samples,
+            amu_active,
+            amu_memwall_cpus,
+            amu_compute_cpus,
         }
     }
 }

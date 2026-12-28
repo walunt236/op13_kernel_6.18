@@ -145,6 +145,8 @@ void chaos_ffi_pin_core_maps(struct chaos_bpf *skel)
 	bpf_map__pin(skel->maps.cfg, CHAOS_PIN_CFG);
 	unlink(CHAOS_PIN_GPU);
 	bpf_map__pin(skel->maps.gpu_state, CHAOS_PIN_GPU);
+	unlink(CHAOS_PIN_PMU);
+	bpf_map__pin(skel->maps.pmu_state, CHAOS_PIN_PMU);
 	unlink(CHAOS_PIN_BINDER);
 	bpf_map__pin(skel->maps.binder_state, CHAOS_PIN_BINDER);
 	unlink(CHAOS_PIN_VSYNC);
@@ -246,8 +248,6 @@ struct bpf_link *chaos_ffi_attach_pmu(struct chaos_bpf *skel, bool pin)
 			unlink(CHAOS_PIN_TP_PMU);
 			bpf_link__pin(plink, CHAOS_PIN_TP_PMU);
 		}
-		unlink(CHAOS_PIN_PMU);
-		bpf_map__pin(skel->maps.pmu_state, CHAOS_PIN_PMU);
 		unlink(CHAOS_PIN_PMU_CYC);
 		bpf_map__pin(skel->maps.pmu_cyc, CHAOS_PIN_PMU_CYC);
 		unlink(CHAOS_PIN_PMU_INST);

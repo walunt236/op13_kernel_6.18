@@ -50,6 +50,12 @@ extern void scx_bpf_chaos_gpu_ctrl(u32 min_mhz, u32 max_mhz,
 				   u32 headroom_pct, u64 vsync_period_ns,
 				   u64 vsync_last_ns) __ksym __weak;
 extern u64 scx_bpf_chaos_causal_hint(u32 tgid) __ksym __weak;
+extern u64 scx_bpf_chaos_amu_cpu(s32 cpu) __ksym __weak;
+
+#define CHAOS_AMU_F_VALID	(1U << 0)
+#define CHAOS_AMU_F_MEMWALL	(1U << 1)
+#define CHAOS_AMU_F_COMPUTE	(1U << 2)
+#define CHAOS_AMU_F_CLAMPED	(1U << 3)
 
 #define CHAOS_SOC_EN_ADIOS	(1U << 0)
 #define CHAOS_SOC_EN_KGSL	(1U << 1)
@@ -255,7 +261,7 @@ struct cpu_ctx {
 	u16 last_ipc_x100;
 	u8  last_mem_pct;
 	u8  last_tier_snap;
-	u32 snap_pad;
+	u32 amu_last_seq;
 } __attribute__((aligned(64)));
 
 /* 64B cacheline-isolated per-CPU contexts in .bss (zero map lookup). */
@@ -462,6 +468,67 @@ static __always_inline void sync_pmu_map(void)
 
 	if (m)
 		*m = g_pmu;
+}
+
+/* M28: Zero-trap 1ms ARMv8.7 AMU per-task/global sampling (replaces 4x PMUv3 perf_event reads). */
+static __always_inline void sample_native_amu_task(s32 cpu,
+						   struct cpu_ctx *cctx,
+						   struct task_ctx *tctx,
+						   u64 now)
+{
+	u64 raw, n;
+	u32 flags, seq, ipc, mpct;
+
+	if (!bpf_ksym_exists(scx_bpf_chaos_amu_cpu))
+		return;
+	raw = scx_bpf_chaos_amu_cpu(cpu);
+	flags = (u32)((raw >> 32) & 0xffU);
+	if (!(flags & CHAOS_AMU_F_VALID))
+		return;
+	seq = (u32)(raw >> 40);
+	if (seq == cctx->amu_last_seq)
+		return;
+	cctx->amu_last_seq = seq;
+
+	mpct = (u32)(raw & 0xffU);
+	ipc = (u32)((raw >> 8) & 0x3ffU);
+	if (ipc > 800U)
+		ipc = 800U;
+	if (mpct > 100U)
+		mpct = 100U;
+
+	if (tctx) {
+		if (tctx->pmu_samples == 0) {
+			tctx->ipc_ewma_x100 = (u16)ipc;
+			tctx->mem_stall_pct = (u8)mpct;
+		} else {
+			tctx->ipc_ewma_x100 = (u16)(((u32)tctx->ipc_ewma_x100 * 3U + ipc) >> 2);
+			tctx->mem_stall_pct = (u8)(((u32)tctx->mem_stall_pct * 3U + mpct) >> 2);
+		}
+		tctx->l2_bully = (mpct >= 45U && ipc <= 90U) ? 1 : 0;
+		if (tctx->pmu_samples < 255)
+			tctx->pmu_samples++;
+		tctx->pmu_ts = now;
+	}
+
+	n = ++g_pmu.samples;
+	g_pmu.last_ipc_x100 = ipc;
+	g_pmu.last_mem_pct = mpct;
+	if (n == 1) {
+		g_pmu.avg_ipc_x100 = ipc;
+		g_pmu.avg_mem_pct = mpct;
+	} else {
+		g_pmu.avg_ipc_x100 = (g_pmu.avg_ipc_x100 * 7U + ipc) >> 3;
+		g_pmu.avg_mem_pct = (g_pmu.avg_mem_pct * 7U + mpct) >> 3;
+	}
+	if (flags & CHAOS_AMU_F_MEMWALL)
+		g_pmu.memwall_hits++;
+	else if (flags & CHAOS_AMU_F_COMPUTE)
+		g_pmu.compute_hits++;
+	if (mpct >= 45U && ipc <= 90U)
+		g_pmu.l2_bully_hits++;
+	if (n <= 4 || (n & 15ULL) == 0)
+		sync_pmu_map();
 }
 
 static __always_inline bool task_is_pmu_memwall(const struct task_ctx *tctx, u64 now)
@@ -3447,6 +3514,7 @@ void BPF_STRUCT_OPS(chaos_stopping, struct task_struct *p, bool runnable)
 
 		tctx->vtime += delta;
 	}
+	sample_native_amu_task(cpu, cctx, tctx, now);
 	maybe_export_cpu_snap(cpu, cctx, tctx, now, cctx->snap_busy != 0);
 }
 
@@ -3504,6 +3572,7 @@ void BPF_STRUCT_OPS(chaos_tick, struct task_struct *p)
 
 	maybe_refresh_therm_caps(now);
 	cctx_account_busy(cctx, cpu, now, false, sustained);
+	sample_native_amu_task(cpu, cctx, tctx, now);
 
 	if (cpu_hot && sat > cctx->util_ewma) {
 		cctx->util_ewma = heavy_sat
