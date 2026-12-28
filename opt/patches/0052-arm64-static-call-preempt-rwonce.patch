@@ -108,7 +108,7 @@ diff --git a/arch/arm64/include/asm/static_call.h b/arch/arm64/include/asm/stati
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/include/asm/static_call.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,47 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * ARM64 HAVE_STATIC_CALL out-of-line trampoline (M24).
@@ -130,6 +130,7 @@ new file mode 100644
 +#define _ASM_ARM64_STATIC_CALL_H
 +
 +#define __ARM64_SCT(name, init_br)					\
++	__ADDRESSABLE(STATIC_CALL_KEY(name))				\
 +	asm(".pushsection .text, \"ax\"				\n"	\
 +	    ".align 5						\n"	\
 +	    ".globl " STATIC_CALL_TRAMP_STR(name) "		\n"	\

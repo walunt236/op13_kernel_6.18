@@ -71,6 +71,7 @@ class TestM24P1P2(unittest.TestCase):
             "__preempt_read_once",
             "ldapr",
             "arch_static_call_transform",
+            "__ADDRESSABLE(STATIC_CALL_KEY(name))",
             "BUILD_BUG_ON(offsetof(struct static_call_key, func) != 0)",
         ):
             self.assertIn(expected, txt)
