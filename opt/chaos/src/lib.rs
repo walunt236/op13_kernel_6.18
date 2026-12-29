@@ -1106,6 +1106,11 @@ fn cmd_status() -> i32 {
             println!("amu={hdr}");
         }
     }
+    if let Ok(dir_txt) = fs::read_to_string("/proc/chaos_direct") {
+        if let Some(hdr) = dir_txt.lines().next() {
+            println!("direct={hdr}");
+        }
+    }
 
     let bfd = bpf_obj_get_path(CHAOS_PIN_BINDER);
     if bfd >= 0 {
@@ -1820,6 +1825,23 @@ fn cmd_audit() -> i32 {
         );
     } else {
         report("PASS", "m28_native_amu", "mode=pmuv3_fallback (pre-0056 kernel)");
+    }
+
+    // 8. M29 Hardware Direct Passthrough & In-Place Execution health
+    if let Ok(dir_txt) = fs::read_to_string("/proc/chaos_direct") {
+        let hdr = dir_txt.lines().next().unwrap_or("");
+        let scmi_on = hdr.contains("scmi_direct=1");
+        let blk_on = hdr.contains("blk_inplace=1");
+        let ipi5_on = hdr.contains("ipi5_dedup=1");
+        let handoff_on = hdr.contains("sync_handoff=1");
+        let lvl = if scmi_on && blk_on && ipi5_on && handoff_on {
+            "PASS"
+        } else {
+            "WARN"
+        };
+        report(lvl, "m29_hw_direct", hdr);
+    } else {
+        report("PASS", "m29_hw_direct", "absent (pre-0057 kernel)");
     }
 
     println!("chaos audit: summary fails={fails} warns={warns}");
