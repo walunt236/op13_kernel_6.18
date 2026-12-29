@@ -492,8 +492,6 @@ impl MpamController {
             last_amu_mw: 0,
         };
         ctl.try_init_cpu_mpam();
-        ctl.set_slc_monitors(true);
-        ctl.poll_slc_monitors();
         ctl.write_status(0);
         ctl
     }
@@ -761,10 +759,11 @@ impl MpamController {
         if self.paused {
             self.paused = false;
             self.last_gear_ns = 0;
-            self.set_slc_monitors(true);
         }
 
-        if now_ns.saturating_sub(self.last_status_ns) >= STATUS_INTERVAL_NS {
+        // Only arm CPUCP firmware SLC monitor capture while screen is ON (zero s2idle overhead).
+        self.set_slc_monitors(screen_on);
+        if screen_on && now_ns.saturating_sub(self.last_status_ns) >= STATUS_INTERVAL_NS {
             self.poll_slc_monitors();
         }
 

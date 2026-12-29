@@ -55,7 +55,7 @@ class TestM33HwFenceLlccSlc(unittest.TestCase):
             "slc/monitors_data",
             "slc/apps/partid0/monitor_schemata",
             "slc/gpu/monitor_schemata",
-            "set_slc_monitors(true)",
+            "set_slc_monitors(screen_on)",
             "set_slc_monitors(false)",
             "slc_thrash_shield",
             "slc_kb={}/{} miss_kps={}",
