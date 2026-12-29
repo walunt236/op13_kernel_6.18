@@ -1219,6 +1219,14 @@ fn cmd_status() -> i32 {
             println!("synth={first} active_slots={active_slots} total_hits={total_hits} vfails={total_vfails}");
         }
     }
+    if let Ok(sb_txt) = fs::read_to_string("/proc/chaos_superblock") {
+        let sum = parse_superblock_summary(&sb_txt);
+        println!(
+            "superblock={} active_slots={}/{} traces={} hits={} deopts={} fallbacks={} vfails={}",
+            sum.header, sum.pass_slots, sum.total_slots, sum.total_traces,
+            sum.total_hits, sum.total_deopts, sum.total_fallbacks, sum.total_vfails
+        );
+    }
     if let Ok(s) = fs::read_to_string("/proc/chaos_causal") {
         if let Some(first) = s.lines().next() {
             println!("causal={first}");
@@ -1873,8 +1881,153 @@ fn cmd_audit() -> i32 {
         report("PASS", "m30_gpu_hwsched", "absent (pre-M30 kgsl module)");
     }
 
+    // 10. M34 Chaos Superblock Trace-JIT v4.0 health
+    if let Ok(sb_txt) = fs::read_to_string("/proc/chaos_superblock") {
+        let sum = parse_superblock_summary(&sb_txt);
+        let lvl = if !sum.ready || !sum.wx_strict || !sum.bti || sum.total_vfails > 0 {
+            "FAIL"
+        } else if sum.enabled && sum.total_slots > 0 {
+            "PASS"
+        } else {
+            "WARN"
+        };
+        report(
+            lvl,
+            "m34_superblock_jit",
+            &format!(
+                "ready={} en={} wx={} bti={} slots={}/{} traces={} hits={} deopts={} vfails={}",
+                sum.ready, sum.enabled, sum.wx_strict, sum.bti,
+                sum.pass_slots, sum.total_slots, sum.total_traces,
+                sum.total_hits, sum.total_deopts, sum.total_vfails
+            ),
+        );
+    } else {
+        report("PASS", "m34_superblock_jit", "absent (pre-0060 kernel)");
+    }
+
     println!("chaos audit: summary fails={fails} warns={warns}");
     if fails == 0 { 0 } else { 1 }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SuperblockSummary {
+    header: String,
+    enabled: bool,
+    ready: bool,
+    wx_strict: bool,
+    bti: bool,
+    pass_slots: u32,
+    total_slots: u32,
+    total_traces: u32,
+    total_hits: u64,
+    total_deopts: u64,
+    total_fallbacks: u64,
+    total_vfails: u64,
+}
+
+fn parse_superblock_summary(txt: &str) -> SuperblockSummary {
+    let mut lines = txt.lines();
+    let hdr = lines.next().unwrap_or("").trim().to_string();
+    let mut sum = SuperblockSummary {
+        enabled: hdr.contains("enable=1"),
+        ready: hdr.contains("ready=1"),
+        wx_strict: hdr.contains("w_xor_x=strict"),
+        bti: hdr.contains("bti=yes"),
+        header: hdr,
+        ..Default::default()
+    };
+    for ln in lines {
+        if !ln.starts_with("sb[") {
+            continue;
+        }
+        sum.total_slots += 1;
+        if ln.contains("self_test=PASS") {
+            sum.pass_slots += 1;
+        }
+        for tok in ln.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("traces=") {
+                sum.total_traces = sum.total_traces.saturating_add(v.parse().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("hits=") {
+                sum.total_hits = sum.total_hits.saturating_add(v.parse().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("deopts=") {
+                sum.total_deopts = sum.total_deopts.saturating_add(v.parse().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("fallbacks=") {
+                sum.total_fallbacks = sum.total_fallbacks.saturating_add(v.parse().unwrap_or(0));
+            } else if let Some(v) = tok.strip_prefix("vfails=") {
+                sum.total_vfails = sum.total_vfails.saturating_add(v.parse().unwrap_or(0));
+            }
+        }
+    }
+    sum
+}
+
+fn cmd_superblock(args: &[String]) -> i32 {
+    const SB_PROC: &str = "/proc/chaos_superblock";
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => match fs::read_to_string(SB_PROC) {
+            Ok(txt) => {
+                print!("{txt}");
+                0
+            }
+            Err(e) => {
+                eprintln!("chaos superblock: {SB_PROC} unavailable ({e})");
+                1
+            }
+        },
+        "on" => match fs::write(SB_PROC, "1\n") {
+            Ok(_) => {
+                println!("chaos superblock: enabled");
+                0
+            }
+            Err(e) => {
+                eprintln!("chaos superblock: enable failed ({e})");
+                1
+            }
+        },
+        "off" => match fs::write(SB_PROC, "0\n") {
+            Ok(_) => {
+                println!("chaos superblock: disabled");
+                0
+            }
+            Err(e) => {
+                eprintln!("chaos superblock: disable failed ({e})");
+                1
+            }
+        },
+        "bench" | "rebalance" | "reset_stats" => match fs::write(SB_PROC, format!("{sub}\n")) {
+            Ok(_) => {
+                if let Ok(txt) = fs::read_to_string(SB_PROC) {
+                    print!("{txt}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("chaos superblock: {sub} failed ({e})");
+                1
+            }
+        },
+        "disable" | "enable" => {
+            let Some(name) = args.get(1) else {
+                eprintln!("usage: chaos superblock {sub} <name>");
+                return 1;
+            };
+            match fs::write(SB_PROC, format!("{sub} {name}\n")) {
+                Ok(_) => {
+                    println!("chaos superblock: {sub} {name} ok");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("chaos superblock: {sub} {name} failed ({e})");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("usage: chaos superblock <status|on|off|bench|rebalance|reset_stats|disable <name>|enable <name>>");
+            1
+        }
+    }
 }
 
 fn usage() {
@@ -1895,6 +2048,7 @@ fn usage() {
          \x20 chaos vrs <status|auto|1x1|2x1|2x2|off|app <pkg>|clear>\n\
          \x20 chaos wakeup <status|on|off>\n\
          \x20 chaos mpam <status|on|off>\n\
+         \x20 chaos superblock <status|on|off|bench|rebalance|reset_stats|disable <name>|enable <name>>\n\
          \x20 chaos gpu-uv <status|shadow <1..6>|strict <1..6>|surf <0|1>|step <0..8>|apply-learned|reset|learn-reset>\n\
          \x20 chaos bench abba [--secs N]"
     );
@@ -1948,6 +2102,7 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         "vrs" => cmd_vrs(&args[2..]),
         "wakeup" => cmd_wakeup(&args[2..]),
         "mpam" => cmd_mpam(&args[2..]),
+        "superblock" => cmd_superblock(&args[2..]),
         "gpu-uv" => cmd_gpu_uv(&args[2..]),
         "bench" => {
             if args.get(2).map(|s| s.as_str()) == Some("abba") {
@@ -1991,5 +2146,24 @@ mod tests {
         assert!(topo::cpulist_contains("0-5", 3));
         assert!(!topo::cpulist_contains("0-5", 6));
         assert!(topo::cpulist_contains("6,7", 7));
+    }
+
+    #[test]
+    fn test_parse_superblock_summary() {
+        let sample = "\
+enable=1 ready=1 rx_arena=ok bti=yes w_xor_x=strict ver=4.0 slots=3/8 arena_kb=64
+sb[0] vma_range_sb       dispatch=rcu_bloom   state=on traces=12 ir_ops=156 insns=340 gen=5 bank=1 swap_us=182 self_test=PASS hits=84210 deopts=310 fallbacks=12 hit_pct=99.6% vfails=0 hex=d503245f
+sb[1] dcache_rcu_sb      dispatch=rcu_bloom   state=on traces=16 ir_ops=210 insns=488 gen=8 bank=0 swap_us=215 self_test=PASS hits=120500 deopts=420 fallbacks=5 hit_pct=99.6% vfails=0 hex=d503245f
+sb[2] selinux_inode_sb   dispatch=static_call state=on traces=10 ir_ops=66 insns=164 gen=2 bank=1 swap_us=94 self_test=PASS hits=55300 deopts=90 fallbacks=0 hit_pct=99.8% vfails=0 hex=d503245f
+";
+        let sum = parse_superblock_summary(sample);
+        assert!(sum.enabled && sum.ready && sum.wx_strict && sum.bti);
+        assert_eq!(sum.total_slots, 3);
+        assert_eq!(sum.pass_slots, 3);
+        assert_eq!(sum.total_traces, 38);
+        assert_eq!(sum.total_hits, 260010);
+        assert_eq!(sum.total_deopts, 820);
+        assert_eq!(sum.total_fallbacks, 17);
+        assert_eq!(sum.total_vfails, 0);
     }
 }

@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Unit & architectural invariant tests for M34 Chaos Superblock Trace-JIT v4.0."""
+import pathlib
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+P0060 = ROOT / "opt" / "patches" / "0060-arm64-chaos-superblock-trace-jit-v4.patch"
+PGO_SH = ROOT / "opt" / "pgo_collect.sh"
+CHAOS_LIB = ROOT / "opt" / "chaos" / "src" / "lib.rs"
+P3_DIR = ROOT / "opt" / "p3_autospec"
+
+sys.path.insert(0, str(P3_DIR))
+import allowlist  # noqa: E402
+
+
+class TestM34SuperblockPatch(unittest.TestCase):
+    def setUp(self):
+        self.raw = P0060.read_bytes()
+        self.text = self.raw.decode("utf-8")
+
+    def test_pure_lf_all_m34_files(self):
+        for p in (P0060, PGO_SH, CHAOS_LIB, P3_DIR / "allowlist.py"):
+            self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in {p}")
+
+    def test_three_layer_verification_and_wx_bti(self):
+        # Layer 1: Static Chaos-SIR verifier
+        for sym in (
+            "csir_verify_program",
+            "CSIR_TYPE_PTR",
+            "CSIR_TYPE_OUT_PTR",
+            "prologue_tmp_mask",
+            "CSIR_OP_LOAD_ACQ_U32",
+            "CSIR_OP_GUARD_RANGE_U64",
+            "CSIR_OP_STORE_OUT_U32",
+            "if (*seen_store)",
+        ):
+            self.assertIn(sym, self.text)
+
+        # Layer 2: ARM64 machine-code whitelist verifier
+        for sym in (
+            "csb_verify_arm64_insns",
+            "CSB_BTI_C_INSN",
+            "aarch64_insn_is_load_acq",
+            "aarch64_insn_is_str_imm",
+            "prog->arg_types[rn] != CSIR_TYPE_OUT_PTR",
+            "if (imm19 <= 0 || dst >= (s64)b->nr)",
+        ):
+            self.assertIn(sym, self.text)
+
+        # Layer 3: Live RCU-protected shadow self-test strictly after Bloom publish
+        self.assertIn("csb_self_test(", self.text)
+        self.assertIn("csir_interpret_ref(", self.text)
+        self.assertIn("void chaos_sb_invalidate_sync(", self.text)
+        pub_sec = self.text.rsplit("int chaos_sb_publish(", 1)[1][:4500]
+        self.assertLess(
+            pub_sec.index("atomic64_or(new_bloom, &sb->tracked_bloom)"),
+            pub_sec.index("rcu_read_lock();"),
+        )
+        self.assertLess(
+            pub_sec.index("valid = validate_cb(validate_ctx);"),
+            pub_sec.index("tested = csb_self_test(bank_addr, prog, tests, nr_tests);"),
+        )
+        self.assertLess(
+            pub_sec.index("rcu_read_unlock();"),
+            pub_sec.index("rcu_assign_pointer(sb->fn, bank_addr);"),
+        )
+
+    def test_pgo_no_profile_and_boot_param(self):
+        self.assertIn("PGO_PROFILE_chaos_synth.o", self.text)
+        self.assertIn("PGO_PROFILE_chaos_synth_map.o", self.text)
+        self.assertIn("PGO_PROFILE_chaos_superblock.o", self.text)
+        self.assertIn('__setup("chaos_superblock.enable=", chaos_sb_boot_param);', self.text)
+        self.assertIn("ver=4.0", self.text)
+        self.assertIn("w_xor_x=strict", self.text)
+        self.assertIn("bti=yes", self.text)
+
+    def test_consumer_1_vma_range_sb(self):
+        for sym in (
+            "CHAOS_SB_DEFINE(vma_range_sb, CHAOS_SB_DISPATCH_RCU",
+            "vma_sb_build_lock",
+            "chaos_vma_sb_invalidate_vma",
+            "get_task_mm(task)",
+            "mmput(cands[i].mm)",
+            "vma_sb_validate",
+            "BUILD_BUG_ON(sizeof(struct mm_struct) > U16_MAX)",
+            "BUILD_BUG_ON(offsetof(struct mm_struct, mm_lock_seq.sequence) & 3)",
+        ):
+            self.assertIn(sym, self.text)
+
+    def test_consumer_2_dcache_rcu_sb(self):
+        for sym in (
+            "CHAOS_SB_DEFINE(dcache_rcu_sb, CHAOS_SB_DISPATCH_RCU",
+            "dc_sb_build_lock",
+            "dc_sb_invalidate_dentry(dentry);",
+            "offsetof(struct dentry, d_seq.seqcount.sequence)",
+            "csir_store_out_u32(CSIR_ARG2, 0, CSIR_TMP2)",
+            "dentry_cmp(dentry, str, hashlen_len(hashlen)) == 0",
+            "dc_sb_validate",
+            "BUILD_BUG_ON(offsetof(struct dentry, d_seq.seqcount.sequence) > 4095)",
+        ):
+            self.assertIn(sym, self.text)
+        # Invalidation hooked in both ___d_drop() and dentry_free()
+        self.assertGreaterEqual(self.text.count("dc_sb_invalidate_dentry(dentry);"), 2)
+
+    def test_consumer_3_selinux_inode_sb(self):
+        for sym in (
+            "DEFINE_STATIC_CALL_RET0(chaos_sb_selinux_inode_sc, selinux_inode_sb_stub);",
+            "CHAOS_SB_DEFINE(selinux_inode_sb, CHAOS_SB_DISPATCH_STATIC_CALL",
+            "se_sb_build_lock",
+            "SE_SB_SAFE_MAY_BITS",
+            "MAY_ACCESS | MAY_APPEND",
+            "selinux_inode_sb_invalidate();",
+            "se_sb_bench_inode",
+            "se_sb_bench_isec",
+            ".bench_safe = true",
+        ):
+            self.assertIn(sym, self.text)
+
+
+class TestM34CoexistenceAndDaemon(unittest.TestCase):
+    def test_pgo_collect_pauses_jit_and_restores_on_exit(self):
+        txt = PGO_SH.read_text(encoding="utf-8")
+        self.assertIn("--keep-jit", txt)
+        self.assertIn("PAUSE_JIT=1", txt)
+        self.assertIn("/proc/chaos_superblock /proc/chaos_synth /proc/chaos_synth_maps", txt)
+        self.assertIn("trap ", txt)
+        self.assertIn("chaos_superblock (M34 v4.0)", txt)
+
+    def test_p3_allowlist_blocks_superblock_engine_symbols(self):
+        for sym in ("chaos_sb_publish", "chaos_superblock_init", "__SCT__chaos_sb_selinux_inode_sc"):
+            ok, why = allowlist.is_symbol_allowlisted(sym)
+            self.assertFalse(ok, f"{sym} must be blocked from P3 IR rewrite")
+            self.assertIn("forbidden", why)
+
+    def test_chaos_daemon_exposes_m34_audit_status_and_cli(self):
+        txt = CHAOS_LIB.read_text(encoding="utf-8")
+        for sym in (
+            "/proc/chaos_superblock",
+            '"m34_superblock_jit"',
+            "fn parse_superblock_summary(",
+            "fn cmd_superblock(",
+            '"superblock" => cmd_superblock(',
+        ):
+            self.assertIn(sym, txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

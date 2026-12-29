@@ -8,7 +8,7 @@
 # Usage:
 #   bash opt/pgo_collect.sh [--base /home/dev/k618/pgo/vmlinux-b1.profdata] \
 #                           [--out  /home/dev/k618/pgo/vmlinux.profdata] \
-#                           [--dur  60] [--no-reset]
+#                           [--dur  60] [--no-reset] [--keep-jit]
 set -euo pipefail
 
 ADB="${ADB:-adb}"
@@ -17,6 +17,7 @@ OUT_PROF="/home/lily/k618/pgo/vmlinux-fresh.profdata"
 [ -d /home/dev/k618/pgo ] && OUT_PROF="/home/dev/k618/pgo/vmlinux-fresh.profdata"
 DUR=60
 DO_RESET=1
+PAUSE_JIT=1
 PROFDATA="${PROFDATA:-/usr/lib/llvm-22/bin/llvm-profdata}"
 LLVM_NM="${LLVM_NM:-/usr/lib/llvm-22/bin/llvm-nm}"
 VMLINUX="${VMLINUX:-/home/lily/k618/actions-runner-618/_work/op13_kernel_6.18/op13_kernel_6.18/out/gki/vmlinux.unstripped}"
@@ -27,6 +28,7 @@ while [ $# -gt 0 ]; do
     --out) OUT_PROF="$2"; shift 2 ;;
     --dur) DUR="$2"; shift 2 ;;
     --no-reset) DO_RESET=0; shift ;;
+    --keep-jit) PAUSE_JIT=0; shift ;;
     -h|--help)
       sed -n '2,12p' "$0"
       exit 0
@@ -43,6 +45,12 @@ echo "[pgo_collect] Checking device /proc/pgo_profraw..."
 if ! adb_su '[ -r /proc/pgo_profraw ]'; then
   echo "ERROR: /proc/pgo_profraw not found on device. Flash a pgo=gen or pgo=csgen kernel first." >&2
   exit 1
+fi
+
+if [ "$PAUSE_JIT" -eq 1 ]; then
+  echo "[pgo_collect] Pausing in-kernel Trace-JIT/Synth during PGO capture (use --keep-jit to override)..."
+  adb_su 'for f in /proc/chaos_superblock /proc/chaos_synth /proc/chaos_synth_maps; do [ -w "$f" ] && echo 0 > "$f"; done'
+  trap 'adb_su "for f in /proc/chaos_superblock /proc/chaos_synth /proc/chaos_synth_maps; do [ -w \"\$f\" ] && echo 1 > \"\$f\"; done" >/dev/null 2>&1 || true' EXIT
 fi
 
 if [ "$DO_RESET" -eq 1 ] && adb_su '[ -w /proc/pgo_reset ]'; then
@@ -141,6 +149,7 @@ funcs = [p[2] for l in nm.splitlines() if len(p := l.split()) >= 3 and p[1] in (
 for name, pat in [
     ("chaos_synth (M19 v2.2)", r"^(?:chaos_synth|cs_|avc_synth_)"),
     ("chaos_synth_map (M19 v3.1)", r"^(?:chaos_synth_map|csm_|sidtab_synth|memcg_synth)"),
+    ("chaos_superblock (M34 v4.0)", r"^(?:vma_sb_|dc_sb_|se_sb_|selinux_inode_sb_)"),
     ("ufs_bbr (0042)", r"^(?:ufs_bbr|ub_)"),
     ("cpufreq_chaos (0025)", r"^(?:chaos_get_next_freq|chaos_update_|chaos_should_commit|chaos_limits|chaos_start|chaos_eval_)"),
     ("cache_ext (0040)", r"^(?:cache_ext_)"),

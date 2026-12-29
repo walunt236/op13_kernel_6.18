@@ -1,0 +1,3056 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] arm64/mm/fs/selinux: M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR)
+
+Implements Chaos Superblock Trace-JIT v4.0 (arch/arm64/kernel/chaos_superblock.c
++ include/linux/chaos_superblock.h), evolving M19 v3.1 pure leaf maps into a
+live multi-hop speculative ARM64 superblock compiler with 3-layer verification:
+- Layer 1 (Static Chaos-SIR Verifier): mini eBPF-style typed register & struct
+  pointer-bounds dataflow verifier proving initialization, natural alignment,
+  offset bounds, post-guard-only out-ptr writes, prologue TMP preservation,
+  and acyclic forward-only control flow before codegen.
+- Layer 2 (ARM64 Machine-Code Whitelist Verifier): validates BTI c entry, RET
+  exit, whitelisted safe leaf opcodes (including LDR_IMM, LDAR, STR_IMM to
+  OUT_PTR args only), and strictly forward in-bounds branches.
+- Layer 3 (Live Shadow Equivalence Self-Test): runs newly-poked inactive RX
+  bank inside rcu_read_lock() against the C Chaos-SIR reference interpreter
+  strictly after tracked_bloom publication and consumer validate_cb.
+- Wires 3 live multi-hop kernel consumers backed by SM8750 simpleperf profiles:
+  1) vma_range_sb (mm/mmap_lock.c + mm/vma_init.c): interval range + live
+     vm_mm/vm_start/vm_end/vm_lock_seq guarded ARM64 superblock bypassing
+     Maple Tree mas_walk() in lock_vma_under_rcu() with SLAB_TYPESAFE_BY_RCU
+     + lockless 64-bit Bloom invalidation in vm_area_free().
+  2) dcache_rcu_sb (fs/dcache.c): multi-hop VFS RCU edge superblock with
+     native ARM64 LDAR d_seq acquire, !d_unhashed/d_parent/hash_len guards,
+     post-guard *seqp store, and Bloom invalidation in ___d_drop()/dentry_free().
+  3) selinux_inode_sb (security/selinux/{hooks.c,avc.c,include/avc.h}): pure
+     direct-branch static_call ARM64 superblock fusing isec->initialized,
+     i_mode & S_IFMT, isec->sid, isec->sclass, and zero-audit allow mask
+     with synchronous avc_ss_reset() invalidation.
+- Marks chaos_synth.o / chaos_synth_map.o / chaos_superblock.o PGO_PROFILE := n
+  and adds chaos_superblock.enable=0 boot parameter for clean CS-PGO capture.
+---
+diff --git a/include/linux/chaos_superblock.h b/include/linux/chaos_superblock.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/chaos_superblock.h
+@@ -0,0 +1,340 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR):
++ * Live Multi-Hop Speculative ARM64 Superblock Engine.
++ *
++ * Evolves M19 v3.1 pure leaf lookup maps into a statically verified,
++ * multi-hop guarded superblock Trace-JIT:
++ *  - Linear acyclic Superblock IR (Chaos-SIR) with typed registers and
++ *    pointer-bounds dataflow verification (mini eBPF-style verifier).
++ *  - Multi-hop struct field loads (u8/u16/u32/u64 + ARM64 LDAR acquire),
++ *    2-cycle interval range guards, bitmask guards, and verified out-arg
++ *    u32 stores (zero arbitrary heap writes).
++ *  - Multi-trace hot cascade with per-guard NEXT_TRACE or immediate
++ *    SIDE_EXIT / DEOPT fallback to the CS-PGO C slow path.
++ *  - Dual dispatch: zero-indirect-jump static_call (sleepable invalidation)
++ *    and RCU + 64-bit lockless pointer Bloom filter (atomic invalidation).
++ *  - 3-layer safety: Static IR verifier -> ARM64 opcode whitelist verifier ->
++ *    live RX shadow equivalence self-test against the C reference interpreter.
++ */
++#ifndef _LINUX_CHAOS_SUPERBLOCK_H
++#define _LINUX_CHAOS_SUPERBLOCK_H
++
++#include <linux/atomic.h>
++#include <linux/compiler.h>
++#include <linux/percpu.h>
++#include <linux/rcupdate.h>
++#include <linux/types.h>
++
++#define CHAOS_SB_MAX_SLOTS	8U
++#define CHAOS_SB_MAX_PROLOGUE	16U
++#define CHAOS_SB_MAX_TRACES	16U
++#define CHAOS_SB_MAX_TRACE_OPS	24U
++#define CHAOS_SB_MAX_TESTS	8U
++
++enum csir_reg {
++	CSIR_ARG0 = 0,	/* x0 */
++	CSIR_ARG1 = 1,	/* x1 */
++	CSIR_ARG2 = 2,	/* x2 */
++	CSIR_ARG3 = 3,	/* x3 */
++	CSIR_TMP0 = 4,	/* x9 */
++	CSIR_TMP1 = 5,	/* x10 */
++	CSIR_TMP2 = 6,	/* x11 */
++	CSIR_TMP3 = 7,	/* x12 */
++	CSIR_TMP4 = 8,	/* x13 */
++	CSIR_NR_REGS = 9,
++};
++
++enum csir_reg_type {
++	CSIR_TYPE_UNINIT = 0,
++	CSIR_TYPE_SCALAR = 1,
++	CSIR_TYPE_PTR = 2,
++	CSIR_TYPE_OUT_PTR = 3,
++};
++
++enum csir_fail_mode {
++	CSIR_FAIL_NEXT_TRACE = 0,
++	CSIR_FAIL_DEOPT = 1,
++};
++
++enum csir_op {
++	CSIR_OP_NOP = 0,
++	CSIR_OP_MOV_IMM64,		/* dst = imm64 (optional ptr_bound > 0 => PTR) */
++	CSIR_OP_MOV_REG,		/* dst = src1 */
++	CSIR_OP_AND_IMM,		/* dst = src1 & imm64 */
++	CSIR_OP_LOAD_U8,		/* dst = *(u8  *)(src1 + off) */
++	CSIR_OP_LOAD_U16,		/* dst = *(u16 *)(src1 + off) */
++	CSIR_OP_LOAD_U32,		/* dst = *(u32 *)(src1 + off) */
++	CSIR_OP_LOAD_U64,		/* dst = *(u64 *)(src1 + off) */
++	CSIR_OP_LOAD_ACQ_U32,		/* dst = ldar32(src1 + off) */
++	CSIR_OP_STORE_OUT_U32,		/* *(u32 *)(src1[OUT_PTR] + off) = (u32)src2 */
++	CSIR_OP_GUARD_EQ_IMM64,		/* if (src1 != imm64) fail */
++	CSIR_OP_GUARD_EQ_REG,		/* if (src1 != src2) fail */
++	CSIR_OP_GUARD_NE_REG,		/* if (src1 == src2) fail */
++	CSIR_OP_GUARD_NEZ,		/* if (src1 == 0) fail */
++	CSIR_OP_GUARD_RANGE_U64,	/* if (src1 < imm64 || src1 >= imm64_hi) fail */
++	CSIR_OP_GUARD_GE_REG,		/* if (src1 < src2) fail (unsigned) */
++	CSIR_OP_GUARD_LT_REG,		/* if (src1 >= src2) fail (unsigned) */
++	CSIR_OP_GUARD_BITS_CLEAR,	/* if ((src1 & imm64) != 0) fail */
++	CSIR_OP_RET_IMM64,		/* return imm64 */
++	CSIR_OP_RET_REG,		/* return src1 */
++	CSIR_OP_MAX,
++};
++
++struct csir_insn {
++	u8 op;		/* enum csir_op */
++	u8 dst;		/* enum csir_reg */
++	u8 src1;	/* enum csir_reg */
++	u8 src2;	/* enum csir_reg */
++	u8 fail;	/* enum csir_fail_mode */
++	u16 off;	/* byte offset for LOAD/STORE */
++	u16 ptr_bound;	/* >0 on MOV_IMM64 marks dst as CSIR_TYPE_PTR(ptr_bound) */
++	u64 imm64;
++	u64 imm64_hi;	/* upper exclusive bound for CSIR_OP_GUARD_RANGE_U64 */
++};
++
++struct csir_trace {
++	struct csir_insn ops[CHAOS_SB_MAX_TRACE_OPS];
++	u16 nr_ops;
++};
++
++struct csir_program {
++	u8 arg_types[4];
++	u16 arg_bounds[4];
++	struct csir_insn prologue[CHAOS_SB_MAX_PROLOGUE];
++	u16 nr_prologue;
++	struct csir_trace traces[CHAOS_SB_MAX_TRACES];
++	u16 nr_traces;
++	u64 miss_val;
++	u64 tracked_ptrs[CHAOS_SB_MAX_TRACES];
++	u16 nr_tracked;
++};
++
++struct csir_test_vec {
++	u64 args[4];
++	u32 out_arg_idx;	/* 0..3 when has_out_u32 is true */
++	bool has_out_u32;
++	bool bench_safe;
++};
++
++enum chaos_sb_dispatch_kind {
++	CHAOS_SB_DISPATCH_RCU = 0,
++	CHAOS_SB_DISPATCH_STATIC_CALL = 1,
++};
++
++typedef u64 (*chaos_sb_fn_t)(u64 a0, u64 a1, u64 a2, u64 a3);
++typedef bool (*chaos_sb_validate_fn_t)(void *ctx);
++
++struct chaos_sb_pcpu {
++	u64 hits;
++	u64 deopts;
++	u64 fallbacks;
++};
++
++struct chaos_superblock {
++	const char *name;
++	enum chaos_sb_dispatch_kind dispatch;
++	u64 miss_val;
++	void __rcu *fn;
++	void (*sc_update)(void *fn);
++	void (*rebalance_cb)(struct chaos_superblock *sb);
++	atomic64_t inval_gen;
++	atomic64_t tracked_bloom;
++	atomic64_t verify_fails;
++	struct chaos_sb_pcpu __percpu *pcpu;
++	int slot_idx;
++	u8 active_bank;
++	u16 nr_traces;
++	u16 nr_ir_ops;
++	u16 nr_insns;
++	u64 gen;
++	u64 last_swap_ns;
++	bool self_test_ok;
++	bool registered;
++	bool disabled;
++	u32 last_insns[8];
++};
++
++#define CHAOS_SB_DEFINE(_name, _dispatch, _miss, _sc_update)		\
++	static DEFINE_PER_CPU(struct chaos_sb_pcpu,			\
++			      __chaos_sb_pcpu_##_name);			\
++	static struct chaos_superblock _name = {			\
++		.name = #_name,						\
++		.dispatch = (_dispatch),				\
++		.miss_val = (_miss),					\
++		.sc_update = (_sc_update),				\
++		.inval_gen = ATOMIC64_INIT(0),				\
++		.tracked_bloom = ATOMIC64_INIT(0),			\
++		.verify_fails = ATOMIC64_INIT(0),			\
++		.pcpu = &__chaos_sb_pcpu_##_name,			\
++		.slot_idx = -1,						\
++	}
++
++/* Compact inline SIR instruction builders */
++static inline struct csir_insn csir_mov_imm64(u8 dst, u64 val, u16 ptr_bound)
++{
++	return (struct csir_insn){
++		.op = CSIR_OP_MOV_IMM64, .dst = dst,
++		.ptr_bound = ptr_bound, .imm64 = val,
++	};
++}
++
++static inline struct csir_insn csir_and_imm(u8 dst, u8 src1, u64 mask)
++{
++	return (struct csir_insn){
++		.op = CSIR_OP_AND_IMM, .dst = dst, .src1 = src1, .imm64 = mask,
++	};
++}
++
++static inline struct csir_insn csir_load(u8 op, u8 dst, u8 base, u16 off)
++{
++	return (struct csir_insn){
++		.op = op, .dst = dst, .src1 = base, .off = off,
++	};
++}
++
++static inline struct csir_insn csir_store_out_u32(u8 out_base, u16 off, u8 src)
++{
++	return (struct csir_insn){
++		.op = CSIR_OP_STORE_OUT_U32, .src1 = out_base,
++		.src2 = src, .off = off,
++	};
++}
++
++static inline struct csir_insn csir_guard_eq_imm(u8 reg, u64 val, u8 fail)
++{
++	return (struct csir_insn){
++		.op = CSIR_OP_GUARD_EQ_IMM64, .src1 = reg,
++		.imm64 = val, .fail = fail,
++	};
++}
++
++static inline struct csir_insn csir_guard_reg(u8 op, u8 r1, u8 r2, u8 fail)
++{
++	return (struct csir_insn){
++		.op = op, .src1 = r1, .src2 = r2, .fail = fail,
++	};
++}
++
++static inline struct csir_insn csir_guard_nez(u8 reg, u8 fail)
++{
++	return (struct csir_insn){
++		.op = CSIR_OP_GUARD_NEZ, .src1 = reg, .fail = fail,
++	};
++}
++
++static inline struct csir_insn csir_guard_range(u8 reg, u64 lo, u64 hi, u8 fail)
++{
++	return (struct csir_insn){
++		.op = CSIR_OP_GUARD_RANGE_U64, .src1 = reg,
++		.imm64 = lo, .imm64_hi = hi, .fail = fail,
++	};
++}
++
++static inline struct csir_insn csir_guard_bits_clear(u8 reg, u64 mask, u8 fail)
++{
++	return (struct csir_insn){
++		.op = CSIR_OP_GUARD_BITS_CLEAR, .src1 = reg,
++		.imm64 = mask, .fail = fail,
++	};
++}
++
++static inline struct csir_insn csir_ret_imm64(u64 val)
++{
++	return (struct csir_insn){ .op = CSIR_OP_RET_IMM64, .imm64 = val };
++}
++
++static inline struct csir_insn csir_ret_reg(u8 reg)
++{
++	return (struct csir_insn){ .op = CSIR_OP_RET_REG, .src1 = reg };
++}
++
++static inline u64 chaos_sb_bloom_bits(u64 ptr)
++{
++	u32 b1 = (u32)((ptr >> 6) ^ (ptr >> 22)) & 63U;
++	u32 b2 = (u32)((ptr >> 13) ^ (ptr >> 29)) & 63U;
++
++	return (1ULL << b1) | (1ULL << b2);
++}
++
++#ifdef CONFIG_ARM64
++int chaos_sb_register(struct chaos_superblock *sb);
++void chaos_sb_set_rebalance(struct chaos_superblock *sb,
++			    void (*cb)(struct chaos_superblock *sb));
++int chaos_sb_publish(struct chaos_superblock *sb,
++		     const struct csir_program *prog,
++		     const struct csir_test_vec *tests, unsigned int nr_tests,
++		     u64 expected_gen,
++		     chaos_sb_validate_fn_t validate_cb, void *validate_ctx);
++void chaos_sb_invalidate(struct chaos_superblock *sb);
++void chaos_sb_invalidate_sync(struct chaos_superblock *sb);
++bool chaos_sb_invalidate_bloom(struct chaos_superblock *sb, u64 ptr);
++bool chaos_sb_is_enabled(void);
++
++static inline u64 chaos_sb_gen(const struct chaos_superblock *sb)
++{
++	return (u64)atomic64_read(&sb->inval_gen);
++}
++
++static inline u64 chaos_sb_call_rcu(struct chaos_superblock *sb,
++				    u64 a0, u64 a1, u64 a2, u64 a3)
++{
++	chaos_sb_fn_t fn = (chaos_sb_fn_t)rcu_dereference(sb->fn);
++	u64 res;
++
++	if (unlikely(!fn)) {
++		this_cpu_inc(sb->pcpu->fallbacks);
++		return sb->miss_val;
++	}
++	res = fn(a0, a1, a2, a3);
++	if (likely(res != sb->miss_val))
++		this_cpu_inc(sb->pcpu->hits);
++	else
++		this_cpu_inc(sb->pcpu->deopts);
++	return res;
++}
++
++static inline void chaos_sb_note_hit(struct chaos_superblock *sb)
++{
++	this_cpu_inc(sb->pcpu->hits);
++}
++
++static inline void chaos_sb_note_deopt(struct chaos_superblock *sb)
++{
++	this_cpu_inc(sb->pcpu->deopts);
++}
++
++static inline void chaos_sb_note_fallback(struct chaos_superblock *sb)
++{
++	this_cpu_inc(sb->pcpu->fallbacks);
++}
++#else
++static inline int chaos_sb_register(struct chaos_superblock *sb) { return -ENODEV; }
++static inline void chaos_sb_set_rebalance(struct chaos_superblock *sb,
++					  void (*cb)(struct chaos_superblock *sb)) {}
++static inline int chaos_sb_publish(struct chaos_superblock *sb,
++				   const struct csir_program *prog,
++				   const struct csir_test_vec *tests,
++				   unsigned int nr_tests, u64 expected_gen,
++				   chaos_sb_validate_fn_t validate_cb,
++				   void *validate_ctx) { return -ENODEV; }
++static inline void chaos_sb_invalidate(struct chaos_superblock *sb) {}
++static inline void chaos_sb_invalidate_sync(struct chaos_superblock *sb) {}
++static inline bool chaos_sb_invalidate_bloom(struct chaos_superblock *sb,
++					     u64 ptr) { return false; }
++static inline bool chaos_sb_is_enabled(void) { return false; }
++static inline u64 chaos_sb_gen(const struct chaos_superblock *sb) { return 0; }
++static inline u64 chaos_sb_call_rcu(struct chaos_superblock *sb,
++				    u64 a0, u64 a1, u64 a2, u64 a3)
++{
++	return sb->miss_val;
++}
++static inline void chaos_sb_note_hit(struct chaos_superblock *sb) {}
++static inline void chaos_sb_note_deopt(struct chaos_superblock *sb) {}
++static inline void chaos_sb_note_fallback(struct chaos_superblock *sb) {}
++#endif
++
++struct vm_area_struct;
++void chaos_vma_sb_invalidate_vma(const struct vm_area_struct *vma);
++
++#endif /* _LINUX_CHAOS_SUPERBLOCK_H */
+diff --git a/arch/arm64/kernel/chaos_superblock.c b/arch/arm64/kernel/chaos_superblock.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/kernel/chaos_superblock.c
+@@ -0,0 +1,1548 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR):
++ * Live Multi-Hop Speculative ARM64 Superblock Engine.
++ *
++ * Allocates a 64 KiB (16-page) W^X RO+X EXECMEM_BPF arena partitioned into
++ * 8 dynamic superblock slots x 2 ping-pong 4 KiB banks (1024 ARM64 insns/bank).
++ *
++ * Safety architecture (3 independent defense layers):
++ *  1) Static Chaos-SIR Type & Pointer-Bounds Verifier (mini eBPF-style):
++ *     proves typed register initialization, struct pointer offset/alignment
++ *     bounds, out-arg-only stores (post-guard atomic), prologue TMP preservation,
++ *     and acyclic forward-only control flow BEFORE codegen.
++ *  2) ARM64 Machine-Code Opcode Whitelist Verifier:
++ *     inspects every emitted 32-bit word AFTER codegen (BTI c entry, RET exit,
++ *     strictly forward in-bounds branches, out-arg-only STR, zero privileged/
++ *     indirect/stack ops).
++ *  3) Live Shadow Execution Equivalence Self-Test:
++ *     executes the newly-poked inactive RX bank on consumer test vectors and
++ *     verifies bit-for-bit equality against the C Chaos-SIR reference interpreter
++ *     BEFORE publishing via static_call_update() or rcu_assign_pointer().
++ */
++#include <linux/atomic.h>
++#include <linux/build_bug.h>
++#include <linux/chaos_superblock.h>
++#include <linux/compiler.h>
++#include <linux/execmem.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/percpu.h>
++#include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
++#include <linux/seq_file.h>
++#include <linux/set_memory.h>
++#include <linux/smp.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#include <asm/arch_timer.h>
++#include <asm/barrier.h>
++#include <asm/insn.h>
++#include <asm/text-patching.h>
++
++#define CSB_ARENA_PAGES		16U
++#define CSB_BANK_BYTES		4096U
++#define CSB_BANK_INSNS		(CSB_BANK_BYTES / AARCH64_INSN_SIZE)	/* 1024 */
++#define CSB_MAX_EMIT_INSNS	1020U
++#define CSB_MAX_FIXUPS		256U
++#define CSB_BTI_C_INSN		0xd503245fU	/* hint #34 (bti c) */
++
++#define CSB_SCRATCH0		AARCH64_INSN_REG_14
++#define CSB_SCRATCH1		AARCH64_INSN_REG_15
++
++enum csb_fixup_kind {
++	CSB_FIX_BCOND = 0,
++	CSB_FIX_CBZ = 1,
++	CSB_FIX_CBNZ = 2,
++};
++
++struct csb_fixup {
++	u16 insn_idx;
++	u8 kind;	/* enum csb_fixup_kind */
++	u8 cond;	/* enum aarch64_insn_condition (for BCOND) */
++	u8 reg;		/* enum aarch64_insn_register (for CBZ/CBNZ) */
++	u8 is64;
++	u8 fail;	/* enum csir_fail_mode */
++	u8 trace_idx;
++};
++
++struct csb_emit_buf {
++	u32 insns[CSB_MAX_EMIT_INSNS];
++	u32 nr;
++	bool overflow;
++	struct csb_fixup fixups[CSB_MAX_FIXUPS];
++	u32 nr_fixups;
++};
++
++struct csb_bench_res {
++	u64 synth_ticks;
++	u64 c_ticks;
++	u32 iters;
++};
++
++struct csb_slot_meta {
++	struct chaos_superblock *sb;
++	struct csir_program last_prog;
++	bool has_last_prog;
++	struct csir_test_vec bench_vec;
++	bool has_bench_vec;
++	struct csb_bench_res bench;
++};
++
++static DEFINE_MUTEX(csb_lock);
++static void *csb_rx_arena;
++static bool csb_enabled = true;
++static bool csb_boot_disable;
++static bool csb_ready;
++static struct csb_slot_meta csb_slots[CHAOS_SB_MAX_SLOTS];
++/* Protected by csb_lock: keeps publish() kernel stack frame tiny. */
++static struct csb_emit_buf csb_scratch_buf;
++
++static int __init chaos_sb_boot_param(char *str)
++{
++	if (str && str[0] == '0') {
++		csb_boot_disable = true;
++		csb_enabled = false;
++	}
++	return 1;
++}
++__setup("chaos_superblock.enable=", chaos_sb_boot_param);
++
++bool chaos_sb_is_enabled(void)
++{
++	return READ_ONCE(csb_ready) && READ_ONCE(csb_enabled);
++}
++EXPORT_SYMBOL_GPL(chaos_sb_is_enabled);
++
++static inline void *csb_bank_addr(unsigned int slot, u8 bank)
++{
++	return (u8 *)csb_rx_arena +
++	       ((size_t)slot * 2U + (size_t)(bank & 1U)) * CSB_BANK_BYTES;
++}
++
++static inline enum aarch64_insn_register csb_map_reg(u8 vreg)
++{
++	static const enum aarch64_insn_register map[CSIR_NR_REGS] = {
++		[CSIR_ARG0] = AARCH64_INSN_REG_0,
++		[CSIR_ARG1] = AARCH64_INSN_REG_1,
++		[CSIR_ARG2] = AARCH64_INSN_REG_2,
++		[CSIR_ARG3] = AARCH64_INSN_REG_3,
++		[CSIR_TMP0] = AARCH64_INSN_REG_9,
++		[CSIR_TMP1] = AARCH64_INSN_REG_10,
++		[CSIR_TMP2] = AARCH64_INSN_REG_11,
++		[CSIR_TMP3] = AARCH64_INSN_REG_12,
++		[CSIR_TMP4] = AARCH64_INSN_REG_13,
++	};
++
++	return map[vreg < CSIR_NR_REGS ? vreg : 0];
++}
++
++/* =========================================================================
++ * Layer 1: Static Chaos-SIR Type & Pointer-Bounds Verifier
++ * ========================================================================= */
++
++struct csir_vstate {
++	u8 type[CSIR_NR_REGS];
++	u16 bound[CSIR_NR_REGS];
++};
++
++static bool csir_is_tmp(u8 r)
++{
++	return r >= CSIR_TMP0 && r < CSIR_NR_REGS;
++}
++
++static bool csir_is_valid_reg(u8 r)
++{
++	return r < CSIR_NR_REGS;
++}
++
++static bool csir_verify_insn(const struct csir_insn *in,
++			     struct csir_vstate *st,
++			     bool in_prologue,
++			     u16 prologue_tmp_mask,
++			     bool *seen_store,
++			     bool *seen_ret)
++{
++	u32 sz;
++
++	if (*seen_ret)
++		return false;
++
++	switch (in->op) {
++	case CSIR_OP_NOP:
++		return true;
++
++	case CSIR_OP_MOV_IMM64:
++		if (!csir_is_tmp(in->dst))
++			return false;
++		if (!in_prologue && (prologue_tmp_mask & BIT(in->dst)))
++			return false;
++		if (in->ptr_bound > 0) {
++			/* Baked kernel pointer must be non-NULL canonical */
++			if (!in->imm64)
++				return false;
++			st->type[in->dst] = CSIR_TYPE_PTR;
++			st->bound[in->dst] = in->ptr_bound;
++		} else {
++			st->type[in->dst] = CSIR_TYPE_SCALAR;
++			st->bound[in->dst] = 0;
++		}
++		return true;
++
++	case CSIR_OP_MOV_REG:
++		if (!csir_is_tmp(in->dst) || !csir_is_valid_reg(in->src1))
++			return false;
++		if (!in_prologue && (prologue_tmp_mask & BIT(in->dst)))
++			return false;
++		if (st->type[in->src1] == CSIR_TYPE_UNINIT)
++			return false;
++		st->type[in->dst] = st->type[in->src1];
++		st->bound[in->dst] = st->bound[in->src1];
++		return true;
++
++	case CSIR_OP_AND_IMM:
++		if (!csir_is_tmp(in->dst) || !csir_is_valid_reg(in->src1))
++			return false;
++		if (!in_prologue && (prologue_tmp_mask & BIT(in->dst)))
++			return false;
++		if (st->type[in->src1] != CSIR_TYPE_SCALAR)
++			return false;
++		st->type[in->dst] = CSIR_TYPE_SCALAR;
++		st->bound[in->dst] = 0;
++		return true;
++
++	case CSIR_OP_LOAD_U8:
++	case CSIR_OP_LOAD_U16:
++	case CSIR_OP_LOAD_U32:
++	case CSIR_OP_LOAD_U64:
++	case CSIR_OP_LOAD_ACQ_U32:
++		if (!csir_is_tmp(in->dst) || !csir_is_valid_reg(in->src1))
++			return false;
++		if (!in_prologue && (prologue_tmp_mask & BIT(in->dst)))
++			return false;
++		if (st->type[in->src1] != CSIR_TYPE_PTR)
++			return false;
++		if (in->op == CSIR_OP_LOAD_U8)
++			sz = 1;
++		else if (in->op == CSIR_OP_LOAD_U16)
++			sz = 2;
++		else if (in->op == CSIR_OP_LOAD_U64)
++			sz = 8;
++		else
++			sz = 4;
++		if (in->off & (sz - 1U))
++			return false;
++		if ((u32)in->off + sz > (u32)st->bound[in->src1])
++			return false;
++		if (in->op == CSIR_OP_LOAD_ACQ_U32 && in->off > 4095U)
++			return false;
++		st->type[in->dst] = CSIR_TYPE_SCALAR;
++		st->bound[in->dst] = 0;
++		return true;
++
++	case CSIR_OP_STORE_OUT_U32:
++		if (in_prologue)
++			return false;
++		if (in->src1 >= 4U || !csir_is_valid_reg(in->src2))
++			return false;
++		if (st->type[in->src1] != CSIR_TYPE_OUT_PTR)
++			return false;
++		if (st->type[in->src2] != CSIR_TYPE_SCALAR)
++			return false;
++		if ((in->off & 3U) || (u32)in->off + 4U > (u32)st->bound[in->src1])
++			return false;
++		*seen_store = true;
++		return true;
++
++	case CSIR_OP_GUARD_EQ_IMM64:
++	case CSIR_OP_GUARD_NEZ:
++	case CSIR_OP_GUARD_RANGE_U64:
++	case CSIR_OP_GUARD_BITS_CLEAR:
++		if (*seen_store)
++			return false;
++		if (!csir_is_valid_reg(in->src1) ||
++		    st->type[in->src1] == CSIR_TYPE_UNINIT)
++			return false;
++		if (in->fail != CSIR_FAIL_NEXT_TRACE &&
++		    in->fail != CSIR_FAIL_DEOPT)
++			return false;
++		if (in_prologue && in->fail != CSIR_FAIL_DEOPT)
++			return false;
++		if (in->op == CSIR_OP_GUARD_RANGE_U64 &&
++		    in->imm64_hi <= in->imm64)
++			return false;
++		return true;
++
++	case CSIR_OP_GUARD_EQ_REG:
++	case CSIR_OP_GUARD_NE_REG:
++	case CSIR_OP_GUARD_GE_REG:
++	case CSIR_OP_GUARD_LT_REG:
++		if (*seen_store)
++			return false;
++		if (!csir_is_valid_reg(in->src1) || !csir_is_valid_reg(in->src2))
++			return false;
++		if (st->type[in->src1] == CSIR_TYPE_UNINIT ||
++		    st->type[in->src2] == CSIR_TYPE_UNINIT)
++			return false;
++		if (in->fail != CSIR_FAIL_NEXT_TRACE &&
++		    in->fail != CSIR_FAIL_DEOPT)
++			return false;
++		if (in_prologue && in->fail != CSIR_FAIL_DEOPT)
++			return false;
++		return true;
++
++	case CSIR_OP_RET_IMM64:
++		if (in_prologue)
++			return false;
++		*seen_ret = true;
++		return true;
++
++	case CSIR_OP_RET_REG:
++		if (in_prologue)
++			return false;
++		if (!csir_is_valid_reg(in->src1) ||
++		    st->type[in->src1] == CSIR_TYPE_UNINIT)
++			return false;
++		*seen_ret = true;
++		return true;
++
++	default:
++		return false;
++	}
++}
++
++static bool csir_verify_program(const struct csir_program *prog)
++{
++	struct csir_vstate base_st = {};
++	u16 prologue_tmp_mask = 0;
++	unsigned int i, t;
++
++	if (!prog || prog->nr_prologue > CHAOS_SB_MAX_PROLOGUE ||
++	    prog->nr_traces == 0 || prog->nr_traces > CHAOS_SB_MAX_TRACES ||
++	    prog->nr_tracked > CHAOS_SB_MAX_TRACES)
++		return false;
++
++	for (i = 0; i < 4; i++) {
++		u8 ty = prog->arg_types[i];
++
++		if (ty > CSIR_TYPE_OUT_PTR)
++			return false;
++		if ((ty == CSIR_TYPE_PTR || ty == CSIR_TYPE_OUT_PTR) &&
++		    prog->arg_bounds[i] == 0)
++			return false;
++		base_st.type[i] = ty;
++		base_st.bound[i] = prog->arg_bounds[i];
++	}
++
++	for (i = 0; i < prog->nr_prologue; i++) {
++		bool seen_store = false, seen_ret = false;
++		const struct csir_insn *in = &prog->prologue[i];
++
++		if (!csir_verify_insn(in, &base_st, true, 0,
++				      &seen_store, &seen_ret))
++			return false;
++		if (csir_is_tmp(in->dst) &&
++		    (in->op == CSIR_OP_MOV_IMM64 || in->op == CSIR_OP_MOV_REG ||
++		     in->op == CSIR_OP_AND_IMM ||
++		     (in->op >= CSIR_OP_LOAD_U8 &&
++		      in->op <= CSIR_OP_LOAD_ACQ_U32)))
++			prologue_tmp_mask |= BIT(in->dst);
++	}
++
++	for (t = 0; t < prog->nr_traces; t++) {
++		const struct csir_trace *tr = &prog->traces[t];
++		struct csir_vstate st = base_st;
++		bool seen_store = false, seen_ret = false;
++
++		if (tr->nr_ops == 0 || tr->nr_ops > CHAOS_SB_MAX_TRACE_OPS)
++			return false;
++		for (i = 0; i < tr->nr_ops; i++) {
++			if (!csir_verify_insn(&tr->ops[i], &st, false,
++					      prologue_tmp_mask,
++					      &seen_store, &seen_ret))
++				return false;
++		}
++		if (!seen_ret)
++			return false;
++	}
++
++	return true;
++}
++
++/* =========================================================================
++ * Reference C Interpreter (Layer 3 Shadow Self-Test & A/B Bench Baseline)
++ * ========================================================================= */
++
++static noinline u64 csir_interpret_ref(const struct csir_program *prog,
++				       u64 a0, u64 a1, u64 a2, u64 a3)
++{
++	u64 base_regs[CSIR_NR_REGS] = { a0, a1, a2, a3 };
++	unsigned int i, t;
++
++	for (i = 0; i < prog->nr_prologue; i++) {
++		const struct csir_insn *in = &prog->prologue[i];
++
++		switch (in->op) {
++		case CSIR_OP_NOP:
++			break;
++		case CSIR_OP_MOV_IMM64:
++			base_regs[in->dst] = in->imm64;
++			break;
++		case CSIR_OP_MOV_REG:
++			base_regs[in->dst] = base_regs[in->src1];
++			break;
++		case CSIR_OP_AND_IMM:
++			base_regs[in->dst] = base_regs[in->src1] & in->imm64;
++			break;
++		case CSIR_OP_LOAD_U8:
++			base_regs[in->dst] = READ_ONCE(*(const u8 *)(uintptr_t)(base_regs[in->src1] + in->off));
++			break;
++		case CSIR_OP_LOAD_U16:
++			base_regs[in->dst] = READ_ONCE(*(const u16 *)(uintptr_t)(base_regs[in->src1] + in->off));
++			break;
++		case CSIR_OP_LOAD_U32:
++			base_regs[in->dst] = READ_ONCE(*(const u32 *)(uintptr_t)(base_regs[in->src1] + in->off));
++			break;
++		case CSIR_OP_LOAD_U64:
++			base_regs[in->dst] = READ_ONCE(*(const u64 *)(uintptr_t)(base_regs[in->src1] + in->off));
++			break;
++		case CSIR_OP_LOAD_ACQ_U32:
++			base_regs[in->dst] = smp_load_acquire((const u32 *)(uintptr_t)(base_regs[in->src1] + in->off));
++			break;
++		case CSIR_OP_GUARD_EQ_IMM64:
++			if (base_regs[in->src1] != in->imm64)
++				return prog->miss_val;
++			break;
++		case CSIR_OP_GUARD_EQ_REG:
++			if (base_regs[in->src1] != base_regs[in->src2])
++				return prog->miss_val;
++			break;
++		case CSIR_OP_GUARD_NE_REG:
++			if (base_regs[in->src1] == base_regs[in->src2])
++				return prog->miss_val;
++			break;
++		case CSIR_OP_GUARD_NEZ:
++			if (base_regs[in->src1] == 0)
++				return prog->miss_val;
++			break;
++		case CSIR_OP_GUARD_RANGE_U64:
++			if (base_regs[in->src1] < in->imm64 ||
++			    base_regs[in->src1] >= in->imm64_hi)
++				return prog->miss_val;
++			break;
++		case CSIR_OP_GUARD_GE_REG:
++			if (base_regs[in->src1] < base_regs[in->src2])
++				return prog->miss_val;
++			break;
++		case CSIR_OP_GUARD_LT_REG:
++			if (base_regs[in->src1] >= base_regs[in->src2])
++				return prog->miss_val;
++			break;
++		case CSIR_OP_GUARD_BITS_CLEAR:
++			if ((base_regs[in->src1] & in->imm64) != 0)
++				return prog->miss_val;
++			break;
++		default:
++			return prog->miss_val;
++		}
++	}
++
++	for (t = 0; t < prog->nr_traces; t++) {
++		const struct csir_trace *tr = &prog->traces[t];
++		u64 regs[CSIR_NR_REGS];
++		bool next_trace = false;
++
++		memcpy(regs, base_regs, sizeof(regs));
++		for (i = 0; i < tr->nr_ops; i++) {
++			const struct csir_insn *in = &tr->ops[i];
++			bool failed = false;
++
++			switch (in->op) {
++			case CSIR_OP_NOP:
++				break;
++			case CSIR_OP_MOV_IMM64:
++				regs[in->dst] = in->imm64;
++				break;
++			case CSIR_OP_MOV_REG:
++				regs[in->dst] = regs[in->src1];
++				break;
++			case CSIR_OP_AND_IMM:
++				regs[in->dst] = regs[in->src1] & in->imm64;
++				break;
++			case CSIR_OP_LOAD_U8:
++				regs[in->dst] = READ_ONCE(*(const u8 *)(uintptr_t)(regs[in->src1] + in->off));
++				break;
++			case CSIR_OP_LOAD_U16:
++				regs[in->dst] = READ_ONCE(*(const u16 *)(uintptr_t)(regs[in->src1] + in->off));
++				break;
++			case CSIR_OP_LOAD_U32:
++				regs[in->dst] = READ_ONCE(*(const u32 *)(uintptr_t)(regs[in->src1] + in->off));
++				break;
++			case CSIR_OP_LOAD_U64:
++				regs[in->dst] = READ_ONCE(*(const u64 *)(uintptr_t)(regs[in->src1] + in->off));
++				break;
++			case CSIR_OP_LOAD_ACQ_U32:
++				regs[in->dst] = smp_load_acquire((const u32 *)(uintptr_t)(regs[in->src1] + in->off));
++				break;
++			case CSIR_OP_STORE_OUT_U32:
++				WRITE_ONCE(*(u32 *)(uintptr_t)(regs[in->src1] + in->off),
++					   (u32)regs[in->src2]);
++				break;
++			case CSIR_OP_GUARD_EQ_IMM64:
++				failed = (regs[in->src1] != in->imm64);
++				break;
++			case CSIR_OP_GUARD_EQ_REG:
++				failed = (regs[in->src1] != regs[in->src2]);
++				break;
++			case CSIR_OP_GUARD_NE_REG:
++				failed = (regs[in->src1] == regs[in->src2]);
++				break;
++			case CSIR_OP_GUARD_NEZ:
++				failed = (regs[in->src1] == 0);
++				break;
++			case CSIR_OP_GUARD_RANGE_U64:
++				failed = (regs[in->src1] < in->imm64 ||
++					  regs[in->src1] >= in->imm64_hi);
++				break;
++			case CSIR_OP_GUARD_GE_REG:
++				failed = (regs[in->src1] < regs[in->src2]);
++				break;
++			case CSIR_OP_GUARD_LT_REG:
++				failed = (regs[in->src1] >= regs[in->src2]);
++				break;
++			case CSIR_OP_GUARD_BITS_CLEAR:
++				failed = ((regs[in->src1] & in->imm64) != 0);
++				break;
++			case CSIR_OP_RET_IMM64:
++				return in->imm64;
++			case CSIR_OP_RET_REG:
++				return regs[in->src1];
++			default:
++				return prog->miss_val;
++			}
++			if (failed) {
++				if (in->fail == CSIR_FAIL_DEOPT)
++					return prog->miss_val;
++				next_trace = true;
++				break;
++			}
++		}
++		if (!next_trace)
++			break;
++	}
++
++	return prog->miss_val;
++}
++
++/* =========================================================================
++ * ARM64 Superblock Backend Emitter
++ * ========================================================================= */
++
++static inline void csb_emit(struct csb_emit_buf *b, u32 insn)
++{
++	if (unlikely(b->nr >= CSB_MAX_EMIT_INSNS ||
++		     insn == AARCH64_BREAK_FAULT)) {
++		b->overflow = true;
++		return;
++	}
++	b->insns[b->nr++] = insn;
++}
++
++static void csb_add_fixup(struct csb_emit_buf *b, enum csb_fixup_kind kind,
++			  enum aarch64_insn_condition cond,
++			  enum aarch64_insn_register reg, bool is64,
++			  u8 fail, u8 trace_idx)
++{
++	struct csb_fixup *f;
++
++	if (unlikely(b->nr >= CSB_MAX_EMIT_INSNS ||
++		     b->nr_fixups >= CSB_MAX_FIXUPS)) {
++		b->overflow = true;
++		return;
++	}
++	f = &b->fixups[b->nr_fixups++];
++	f->insn_idx = (u16)b->nr;
++	f->kind = (u8)kind;
++	f->cond = (u8)cond;
++	f->reg = (u8)reg;
++	f->is64 = is64 ? 1U : 0U;
++	f->fail = fail;
++	f->trace_idx = trace_idx;
++	/* Placeholder slot filled in resolution pass */
++	b->insns[b->nr++] = aarch64_insn_gen_nop();
++}
++
++static void csb_emit_imm64(struct csb_emit_buf *b,
++			   enum aarch64_insn_register reg, u64 val)
++{
++	u16 w0 = (u16)(val & 0xffffULL);
++	u16 w1 = (u16)((val >> 16) & 0xffffULL);
++	u16 w2 = (u16)((val >> 32) & 0xffffULL);
++	u16 w3 = (u16)((val >> 48) & 0xffffULL);
++
++	csb_emit(b, aarch64_insn_gen_movewide(reg, w0, 0,
++					      AARCH64_INSN_VARIANT_64BIT,
++					      AARCH64_INSN_MOVEWIDE_ZERO));
++	if (w1)
++		csb_emit(b, aarch64_insn_gen_movewide(reg, w1, 16,
++						      AARCH64_INSN_VARIANT_64BIT,
++						      AARCH64_INSN_MOVEWIDE_KEEP));
++	if (w2)
++		csb_emit(b, aarch64_insn_gen_movewide(reg, w2, 32,
++						      AARCH64_INSN_VARIANT_64BIT,
++						      AARCH64_INSN_MOVEWIDE_KEEP));
++	if (w3)
++		csb_emit(b, aarch64_insn_gen_movewide(reg, w3, 48,
++						      AARCH64_INSN_VARIANT_64BIT,
++						      AARCH64_INSN_MOVEWIDE_KEEP));
++}
++
++static void csb_emit_cmp_imm64(struct csb_emit_buf *b,
++			       enum aarch64_insn_register reg, u64 imm)
++{
++	if (imm <= 4095ULL) {
++		csb_emit(b, aarch64_insn_gen_add_sub_imm(
++				AARCH64_INSN_REG_ZR, reg, (int)imm,
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++	} else {
++		csb_emit_imm64(b, CSB_SCRATCH0, imm);
++		csb_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, reg, CSB_SCRATCH0, 0,
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++	}
++}
++
++static void csb_emit_insn(struct csb_emit_buf *b, const struct csir_insn *in,
++			  u8 trace_idx)
++{
++	enum aarch64_insn_register rd = csb_map_reg(in->dst);
++	enum aarch64_insn_register r1 = csb_map_reg(in->src1);
++	enum aarch64_insn_register r2 = csb_map_reg(in->src2);
++	u32 insn;
++
++	switch (in->op) {
++	case CSIR_OP_NOP:
++		break;
++
++	case CSIR_OP_MOV_IMM64:
++		csb_emit_imm64(b, rd, in->imm64);
++		break;
++
++	case CSIR_OP_MOV_REG:
++		if (rd != r1)
++			csb_emit(b, aarch64_insn_gen_move_reg(
++					rd, r1, AARCH64_INSN_VARIANT_64BIT));
++		break;
++
++	case CSIR_OP_AND_IMM:
++		insn = aarch64_insn_gen_logical_immediate(
++				AARCH64_INSN_LOGIC_AND,
++				AARCH64_INSN_VARIANT_64BIT, r1, rd, in->imm64);
++		if (insn != AARCH64_BREAK_FAULT) {
++			csb_emit(b, insn);
++		} else {
++			csb_emit_imm64(b, CSB_SCRATCH0, in->imm64);
++			csb_emit(b, aarch64_insn_gen_logical_shifted_reg(
++					rd, r1, CSB_SCRATCH0, 0,
++					AARCH64_INSN_VARIANT_64BIT,
++					AARCH64_INSN_LOGIC_AND));
++		}
++		break;
++
++	case CSIR_OP_LOAD_U8:
++		csb_emit(b, aarch64_insn_gen_load_store_imm(
++				rd, r1, in->off, AARCH64_INSN_SIZE_8,
++				AARCH64_INSN_LDST_LOAD_IMM_OFFSET));
++		break;
++
++	case CSIR_OP_LOAD_U16:
++		csb_emit(b, aarch64_insn_gen_load_store_imm(
++				rd, r1, in->off, AARCH64_INSN_SIZE_16,
++				AARCH64_INSN_LDST_LOAD_IMM_OFFSET));
++		break;
++
++	case CSIR_OP_LOAD_U32:
++		csb_emit(b, aarch64_insn_gen_load_store_imm(
++				rd, r1, in->off, AARCH64_INSN_SIZE_32,
++				AARCH64_INSN_LDST_LOAD_IMM_OFFSET));
++		break;
++
++	case CSIR_OP_LOAD_U64:
++		csb_emit(b, aarch64_insn_gen_load_store_imm(
++				rd, r1, in->off, AARCH64_INSN_SIZE_64,
++				AARCH64_INSN_LDST_LOAD_IMM_OFFSET));
++		break;
++
++	case CSIR_OP_LOAD_ACQ_U32:
++		if (in->off == 0) {
++			csb_emit(b, aarch64_insn_gen_load_acq_store_rel(
++					rd, r1, AARCH64_INSN_SIZE_32,
++					AARCH64_INSN_LDST_LOAD_ACQ));
++		} else {
++			csb_emit(b, aarch64_insn_gen_add_sub_imm(
++					CSB_SCRATCH0, r1, (int)in->off,
++					AARCH64_INSN_VARIANT_64BIT,
++					AARCH64_INSN_ADSB_ADD));
++			csb_emit(b, aarch64_insn_gen_load_acq_store_rel(
++					rd, CSB_SCRATCH0, AARCH64_INSN_SIZE_32,
++					AARCH64_INSN_LDST_LOAD_ACQ));
++		}
++		break;
++
++	case CSIR_OP_STORE_OUT_U32:
++		csb_emit(b, aarch64_insn_gen_load_store_imm(
++				r2, r1, in->off, AARCH64_INSN_SIZE_32,
++				AARCH64_INSN_LDST_STORE_IMM_OFFSET));
++		break;
++
++	case CSIR_OP_GUARD_EQ_IMM64:
++		if (in->imm64 == 0) {
++			csb_add_fixup(b, CSB_FIX_CBNZ, 0, r1, true,
++				      in->fail, trace_idx);
++		} else {
++			csb_emit_cmp_imm64(b, r1, in->imm64);
++			csb_add_fixup(b, CSB_FIX_BCOND, AARCH64_INSN_COND_NE,
++				      0, true, in->fail, trace_idx);
++		}
++		break;
++
++	case CSIR_OP_GUARD_EQ_REG:
++		csb_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, r1, r2, 0,
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		csb_add_fixup(b, CSB_FIX_BCOND, AARCH64_INSN_COND_NE,
++			      0, true, in->fail, trace_idx);
++		break;
++
++	case CSIR_OP_GUARD_NE_REG:
++		csb_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, r1, r2, 0,
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		csb_add_fixup(b, CSB_FIX_BCOND, AARCH64_INSN_COND_EQ,
++			      0, true, in->fail, trace_idx);
++		break;
++
++	case CSIR_OP_GUARD_NEZ:
++		csb_add_fixup(b, CSB_FIX_CBZ, 0, r1, true,
++			      in->fail, trace_idx);
++		break;
++
++	case CSIR_OP_GUARD_RANGE_U64: {
++		u64 len = in->imm64_hi - in->imm64;
++
++		/* tmp = reg - lo; if (tmp >= len) fail (unsigned HS/CS) */
++		if (in->imm64 <= 4095ULL) {
++			csb_emit(b, aarch64_insn_gen_add_sub_imm(
++					CSB_SCRATCH1, r1, (int)in->imm64,
++					AARCH64_INSN_VARIANT_64BIT,
++					AARCH64_INSN_ADSB_SUB));
++		} else {
++			csb_emit_imm64(b, CSB_SCRATCH0, in->imm64);
++			csb_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++					CSB_SCRATCH1, r1, CSB_SCRATCH0, 0,
++					AARCH64_INSN_VARIANT_64BIT,
++					AARCH64_INSN_ADSB_SUB));
++		}
++		csb_emit_cmp_imm64(b, CSB_SCRATCH1, len);
++		csb_add_fixup(b, CSB_FIX_BCOND, AARCH64_INSN_COND_CS,
++			      0, true, in->fail, trace_idx);
++		break;
++	}
++
++	case CSIR_OP_GUARD_GE_REG:
++		csb_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, r1, r2, 0,
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		csb_add_fixup(b, CSB_FIX_BCOND, AARCH64_INSN_COND_CC,
++			      0, true, in->fail, trace_idx);
++		break;
++
++	case CSIR_OP_GUARD_LT_REG:
++		csb_emit(b, aarch64_insn_gen_add_sub_shifted_reg(
++				AARCH64_INSN_REG_ZR, r1, r2, 0,
++				AARCH64_INSN_VARIANT_64BIT,
++				AARCH64_INSN_ADSB_SUB_SETFLAGS));
++		csb_add_fixup(b, CSB_FIX_BCOND, AARCH64_INSN_COND_CS,
++			      0, true, in->fail, trace_idx);
++		break;
++
++	case CSIR_OP_GUARD_BITS_CLEAR:
++		if (in->imm64 == 0)
++			break;
++		insn = aarch64_insn_gen_logical_immediate(
++				AARCH64_INSN_LOGIC_AND_SETFLAGS,
++				AARCH64_INSN_VARIANT_64BIT, r1,
++				AARCH64_INSN_REG_ZR, in->imm64);
++		if (insn != AARCH64_BREAK_FAULT) {
++			csb_emit(b, insn);
++		} else {
++			csb_emit_imm64(b, CSB_SCRATCH0, in->imm64);
++			csb_emit(b, aarch64_insn_gen_logical_shifted_reg(
++					AARCH64_INSN_REG_ZR, r1, CSB_SCRATCH0, 0,
++					AARCH64_INSN_VARIANT_64BIT,
++					AARCH64_INSN_LOGIC_AND_SETFLAGS));
++		}
++		csb_add_fixup(b, CSB_FIX_BCOND, AARCH64_INSN_COND_NE,
++			      0, true, in->fail, trace_idx);
++		break;
++
++	case CSIR_OP_RET_IMM64:
++		csb_emit_imm64(b, AARCH64_INSN_REG_0, in->imm64);
++		csb_emit(b, aarch64_insn_gen_branch_reg(
++				AARCH64_INSN_REG_LR,
++				AARCH64_INSN_BRANCH_RETURN));
++		break;
++
++	case CSIR_OP_RET_REG:
++		if (r1 != AARCH64_INSN_REG_0)
++			csb_emit(b, aarch64_insn_gen_move_reg(
++					AARCH64_INSN_REG_0, r1,
++					AARCH64_INSN_VARIANT_64BIT));
++		csb_emit(b, aarch64_insn_gen_branch_reg(
++				AARCH64_INSN_REG_LR,
++				AARCH64_INSN_BRANCH_RETURN));
++		break;
++
++	default:
++		b->overflow = true;
++		break;
++	}
++}
++
++static bool csir_compile_arm64(struct csb_emit_buf *b,
++			       const struct csir_program *prog)
++{
++	u32 trace_start[CHAOS_SB_MAX_TRACES + 1];
++	u32 deopt_idx;
++	unsigned int i, t;
++
++	b->nr = 0;
++	b->overflow = false;
++	b->nr_fixups = 0;
++
++	/* ARM64_BTI landing pad */
++	csb_emit(b, CSB_BTI_C_INSN);
++
++	for (i = 0; i < prog->nr_prologue; i++)
++		csb_emit_insn(b, &prog->prologue[i], 0);
++
++	for (t = 0; t < prog->nr_traces; t++) {
++		trace_start[t] = b->nr;
++		for (i = 0; i < prog->traces[t].nr_ops; i++)
++			csb_emit_insn(b, &prog->traces[t].ops[i], (u8)t);
++	}
++
++	deopt_idx = b->nr;
++	trace_start[prog->nr_traces] = deopt_idx;
++
++	/* Shared Side-Exit / DEOPT epilogue: return miss_val */
++	csb_emit_imm64(b, AARCH64_INSN_REG_0, prog->miss_val);
++	csb_emit(b, aarch64_insn_gen_branch_reg(AARCH64_INSN_REG_LR,
++						AARCH64_INSN_BRANCH_RETURN));
++
++	if (b->overflow)
++		return false;
++
++	for (i = 0; i < b->nr_fixups; i++) {
++		const struct csb_fixup *f = &b->fixups[i];
++		u32 target = (f->fail == CSIR_FAIL_DEOPT) ?
++			     deopt_idx : trace_start[f->trace_idx + 1U];
++		long delta = ((long)target - (long)f->insn_idx) *
++			     (long)AARCH64_INSN_SIZE;
++		u32 insn = AARCH64_BREAK_FAULT;
++
++		if (target <= f->insn_idx || target >= b->nr)
++			return false;
++
++		if (f->kind == CSB_FIX_BCOND) {
++			insn = aarch64_insn_gen_cond_branch_imm(0, delta,
++								f->cond);
++		} else if (f->kind == CSB_FIX_CBZ) {
++			insn = aarch64_insn_gen_comp_branch_imm(
++					0, delta, f->reg,
++					AARCH64_INSN_VARIANT_64BIT,
++					AARCH64_INSN_BRANCH_COMP_ZERO);
++		} else if (f->kind == CSB_FIX_CBNZ) {
++			insn = aarch64_insn_gen_comp_branch_imm(
++					0, delta, f->reg,
++					AARCH64_INSN_VARIANT_64BIT,
++					AARCH64_INSN_BRANCH_COMP_NONZERO);
++		}
++		if (insn == AARCH64_BREAK_FAULT)
++			return false;
++		b->insns[f->insn_idx] = insn;
++	}
++
++	return true;
++}
++
++/* =========================================================================
++ * Layer 2: Post-Codegen ARM64 Machine-Code Opcode Whitelist Verifier
++ * ========================================================================= */
++
++static bool csb_verify_arm64_insns(const struct csb_emit_buf *b,
++				   const struct csir_program *prog)
++{
++	u32 ret_lr = aarch64_insn_gen_branch_reg(AARCH64_INSN_REG_LR,
++						 AARCH64_INSN_BRANCH_RETURN);
++	unsigned int i;
++
++	if (b->overflow || b->nr < 3U || b->nr > CSB_MAX_EMIT_INSNS)
++		return false;
++	if (b->insns[0] != CSB_BTI_C_INSN)
++		return false;
++	if (b->insns[b->nr - 1U] != ret_lr)
++		return false;
++
++	for (i = 1; i < b->nr; i++) {
++		u32 w = b->insns[i];
++
++		if (w == ret_lr)
++			continue;
++		if (aarch64_insn_is_movz(w) || aarch64_insn_is_movk(w) ||
++		    aarch64_insn_is_mov_reg(w) || aarch64_insn_is_add_imm(w) ||
++		    aarch64_insn_is_sub_imm(w) || aarch64_insn_is_subs_imm(w) ||
++		    aarch64_insn_is_sub(w) || aarch64_insn_is_subs(w) ||
++		    aarch64_insn_is_and_imm(w) || aarch64_insn_is_and(w) ||
++		    aarch64_insn_is_ands_imm(w) || aarch64_insn_is_ands(w) ||
++		    aarch64_insn_is_ldr_imm(w) || aarch64_insn_is_load_acq(w))
++			continue;
++
++		if (aarch64_insn_is_str_imm(w)) {
++			u32 rn = (w >> 5) & 0x1fU;
++
++			/* Only caller OUT_PTR argument registers (x0..x3) allowed */
++			if (rn >= 4U || prog->arg_types[rn] != CSIR_TYPE_OUT_PTR)
++				return false;
++			continue;
++		}
++
++		if (aarch64_insn_is_bcond(w) || aarch64_insn_is_cbz(w) ||
++		    aarch64_insn_is_cbnz(w)) {
++			s32 imm19 = sign_extend32((w >> 5) & 0x7ffffU, 18);
++			s64 dst = (s64)i + (s64)imm19;
++
++			/* Strictly forward and strictly within bank bounds */
++			if (imm19 <= 0 || dst >= (s64)b->nr)
++				return false;
++			continue;
++		}
++
++		return false;
++	}
++
++	return true;
++}
++
++/* =========================================================================
++ * Layer 3: Live Shadow Equivalence Self-Test
++ * ========================================================================= */
++
++static bool csb_self_test(void *bank_addr, const struct csir_program *prog,
++			  const struct csir_test_vec *tests,
++			  unsigned int nr_tests)
++{
++	chaos_sb_fn_t fn = (chaos_sb_fn_t)bank_addr;
++	unsigned int i;
++
++	if (!tests || nr_tests == 0)
++		return false;
++
++	for (i = 0; i < nr_tests; i++) {
++		unsigned int attempt;
++		bool matched = false;
++
++		for (attempt = 0; attempt < 3U; attempt++) {
++			u64 ref_args[4], jit_args[4];
++			u32 out_ref = 0x5a5a5a5aU, out_jit = 0x5a5a5a5aU;
++			u64 r_ref, r_jit;
++
++			memcpy(ref_args, tests[i].args, sizeof(ref_args));
++			memcpy(jit_args, tests[i].args, sizeof(jit_args));
++
++			if (tests[i].has_out_u32) {
++				if (tests[i].out_arg_idx >= 4U)
++					return false;
++				ref_args[tests[i].out_arg_idx] = (u64)(uintptr_t)&out_ref;
++				jit_args[tests[i].out_arg_idx] = (u64)(uintptr_t)&out_jit;
++			}
++
++			r_ref = csir_interpret_ref(prog, ref_args[0], ref_args[1],
++						   ref_args[2], ref_args[3]);
++			r_jit = fn(jit_args[0], jit_args[1], jit_args[2], jit_args[3]);
++
++			if (r_jit == r_ref &&
++			    (!tests[i].has_out_u32 || out_jit == out_ref)) {
++				matched = true;
++				break;
++			}
++		}
++		if (!matched)
++			return false;
++	}
++
++	return true;
++}
++
++/* =========================================================================
++ * Registration, Dekker-Coherent Publishing & Lockless Bloom Invalidation
++ * ========================================================================= */
++
++int chaos_sb_register(struct chaos_superblock *sb)
++{
++	unsigned int s;
++
++	if (!sb || !sb->name || !sb->pcpu)
++		return -EINVAL;
++	if (sb->dispatch == CHAOS_SB_DISPATCH_STATIC_CALL && !sb->sc_update)
++		return -EINVAL;
++
++	mutex_lock(&csb_lock);
++	if (sb->registered) {
++		mutex_unlock(&csb_lock);
++		return 0;
++	}
++	for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++		if (!csb_slots[s].sb) {
++			csb_slots[s].sb = sb;
++			sb->slot_idx = (int)s;
++			sb->registered = true;
++			mutex_unlock(&csb_lock);
++			return 0;
++		}
++	}
++	mutex_unlock(&csb_lock);
++	return -ENOSPC;
++}
++EXPORT_SYMBOL_GPL(chaos_sb_register);
++
++void chaos_sb_set_rebalance(struct chaos_superblock *sb,
++			    void (*cb)(struct chaos_superblock *sb))
++{
++	if (!sb)
++		return;
++	mutex_lock(&csb_lock);
++	sb->rebalance_cb = cb;
++	mutex_unlock(&csb_lock);
++}
++EXPORT_SYMBOL_GPL(chaos_sb_set_rebalance);
++
++void chaos_sb_invalidate(struct chaos_superblock *sb)
++{
++	if (!sb)
++		return;
++	atomic64_inc(&sb->inval_gen);
++	smp_mb();
++	RCU_INIT_POINTER(sb->fn, NULL);
++	if (sb->dispatch == CHAOS_SB_DISPATCH_STATIC_CALL && sb->sc_update)
++		sb->sc_update(NULL);
++}
++EXPORT_SYMBOL_GPL(chaos_sb_invalidate);
++
++void chaos_sb_invalidate_sync(struct chaos_superblock *sb)
++{
++	if (!sb)
++		return;
++	mutex_lock(&csb_lock);
++	chaos_sb_invalidate(sb);
++	synchronize_rcu();
++	mutex_unlock(&csb_lock);
++}
++EXPORT_SYMBOL_GPL(chaos_sb_invalidate_sync);
++
++bool chaos_sb_invalidate_bloom(struct chaos_superblock *sb, u64 ptr)
++{
++	u64 mask;
++
++	if (!sb)
++		return false;
++	mask = chaos_sb_bloom_bits(ptr);
++	if (likely((atomic64_read(&sb->tracked_bloom) & mask) != mask))
++		return false;
++
++	atomic64_inc(&sb->inval_gen);
++	smp_mb();
++	RCU_INIT_POINTER(sb->fn, NULL);
++	return true;
++}
++EXPORT_SYMBOL_GPL(chaos_sb_invalidate_bloom);
++
++static u16 csir_count_ops(const struct csir_program *prog)
++{
++	u16 total = prog->nr_prologue;
++	unsigned int t;
++
++	for (t = 0; t < prog->nr_traces; t++)
++		total += prog->traces[t].nr_ops;
++	return total;
++}
++
++int chaos_sb_publish(struct chaos_superblock *sb,
++		     const struct csir_program *prog,
++		     const struct csir_test_vec *tests, unsigned int nr_tests,
++		     u64 expected_gen,
++		     chaos_sb_validate_fn_t validate_cb, void *validate_ctx)
++{
++	struct csb_emit_buf *buf = &csb_scratch_buf;
++	struct csb_slot_meta *meta;
++	u64 new_bloom = 0;
++	u8 next_bank;
++	void *bank_addr;
++	u64 t0;
++	unsigned int i;
++	int ret = 0;
++
++	if (!sb || !prog || !tests || nr_tests == 0 ||
++	    nr_tests > CHAOS_SB_MAX_TESTS)
++		return -EINVAL;
++
++	mutex_lock(&csb_lock);
++	if (!csb_ready || !csb_enabled || !sb->registered || sb->disabled ||
++	    sb->slot_idx < 0 || sb->slot_idx >= (int)CHAOS_SB_MAX_SLOTS) {
++		mutex_unlock(&csb_lock);
++		return -ENODEV;
++	}
++
++	if ((u64)atomic64_read(&sb->inval_gen) != expected_gen) {
++		mutex_unlock(&csb_lock);
++		return -EAGAIN;
++	}
++
++	meta = &csb_slots[sb->slot_idx];
++	if ((rcu_access_pointer(sb->fn) != NULL) &&
++	    meta->has_last_prog &&
++	    !memcmp(&meta->last_prog, prog, sizeof(*prog)))
++		goto out_unlock;
++
++	t0 = ktime_get_mono_fast_ns();
++
++	/* Layer 1: Static IR Type & Bounds Verification */
++	if (!csir_verify_program(prog)) {
++		atomic64_inc(&sb->verify_fails);
++		sb->self_test_ok = false;
++		ret = -EINVAL;
++		goto out_unlock;
++	}
++
++	/* Compile Chaos-SIR -> native ARM64 superblock */
++	if (!csir_compile_arm64(buf, prog)) {
++		atomic64_inc(&sb->verify_fails);
++		sb->self_test_ok = false;
++		ret = -E2BIG;
++		goto out_unlock;
++	}
++
++	/* Layer 2: Machine-Code Opcode Whitelist Verification */
++	if (!csb_verify_arm64_insns(buf, prog)) {
++		atomic64_inc(&sb->verify_fails);
++		sb->self_test_ok = false;
++		ret = -EPERM;
++		goto out_unlock;
++	}
++
++	next_bank = sb->active_bank ^ 1U;
++	bank_addr = csb_bank_addr((unsigned int)sb->slot_idx, next_bank);
++
++	if (!aarch64_insn_copy(bank_addr, buf->insns,
++			       (size_t)buf->nr * AARCH64_INSN_SIZE)) {
++		atomic64_inc(&sb->verify_fails);
++		sb->self_test_ok = false;
++		ret = -EFAULT;
++		goto out_unlock;
++	}
++
++	for (i = 0; i < prog->nr_tracked; i++)
++		new_bloom |= chaos_sb_bloom_bits(prog->tracked_ptrs[i]);
++
++	/*
++	 * Dekker publication + RCU-safe Layer-3 Self-Test protocol:
++	 * 1) Publish tracked_bloom bits + smp_mb() BEFORE re-validating live
++	 *    tracked objects and BEFORE exposing bank_addr.
++	 * 2) Inside a single rcu_read_lock() critical section, run consumer
++	 *    validate_cb (proving every tracked RCU/SLAB_TYPESAFE_BY_RCU object
++	 *    is still live & attached strictly AFTER tracked_bloom became visible)
++	 *    and immediately execute Layer-3 shadow equivalence self-test while
++	 *    those objects are RCU-pinned.
++	 * 3) Expose bank_addr, smp_mb(), re-check inval_gen; abort cleanly if
++	 *    any atomic invalidator raced.
++	 */
++	if (new_bloom) {
++		atomic64_or(new_bloom, &sb->tracked_bloom);
++		smp_mb();
++	}
++
++	{
++		bool valid = true, tested = false;
++
++		rcu_read_lock();
++		if (validate_cb)
++			valid = validate_cb(validate_ctx);
++		if (valid)
++			tested = csb_self_test(bank_addr, prog, tests, nr_tests);
++		rcu_read_unlock();
++
++		if (!valid) {
++			ret = -EAGAIN;
++			goto out_unlock;
++		}
++		if (!tested) {
++			atomic64_inc(&sb->verify_fails);
++			sb->self_test_ok = false;
++			ret = -EIO;
++			goto out_unlock;
++		}
++	}
++
++	if ((u64)atomic64_read(&sb->inval_gen) != expected_gen) {
++		ret = -EAGAIN;
++		goto out_unlock;
++	}
++
++	rcu_assign_pointer(sb->fn, bank_addr);
++	if (sb->dispatch == CHAOS_SB_DISPATCH_STATIC_CALL && sb->sc_update)
++		sb->sc_update(bank_addr);
++	smp_mb();
++
++	if ((u64)atomic64_read(&sb->inval_gen) != expected_gen) {
++		RCU_INIT_POINTER(sb->fn, NULL);
++		if (sb->dispatch == CHAOS_SB_DISPATCH_STATIC_CALL &&
++		    sb->sc_update)
++			sb->sc_update(NULL);
++		synchronize_rcu();
++		ret = -EAGAIN;
++		goto out_unlock;
++	}
++
++	synchronize_rcu();
++
++	/* Old bank is retired; shrink Bloom filter strictly to active traces */
++	atomic64_set(&sb->tracked_bloom, new_bloom);
++
++	sb->active_bank = next_bank;
++	sb->nr_traces = prog->nr_traces;
++	sb->nr_ir_ops = csir_count_ops(prog);
++	sb->nr_insns = (u16)buf->nr;
++	sb->gen++;
++	sb->last_swap_ns = ktime_get_mono_fast_ns() - t0;
++	sb->self_test_ok = true;
++	memset(sb->last_insns, 0, sizeof(sb->last_insns));
++	memcpy(sb->last_insns, buf->insns,
++	       min_t(size_t, buf->nr, ARRAY_SIZE(sb->last_insns)) * sizeof(u32));
++
++	memcpy(&meta->last_prog, prog, sizeof(*prog));
++	meta->has_last_prog = true;
++	if (tests[0].bench_safe) {
++		meta->bench_vec = tests[0];
++		meta->has_bench_vec = true;
++	} else {
++		meta->has_bench_vec = false;
++	}
++
++out_unlock:
++	mutex_unlock(&csb_lock);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(chaos_sb_publish);
++
++/* =========================================================================
++ * /proc/chaos_superblock Telemetry, Controls & cntvct_el0 A/B Benchmark
++ * ========================================================================= */
++
++static void csb_run_bench(void)
++{
++	const u32 iters = 10000U;
++	unsigned int s, i;
++
++	mutex_lock(&csb_lock);
++	for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++		struct chaos_superblock *sb = csb_slots[s].sb;
++		struct csb_slot_meta *meta = &csb_slots[s];
++		chaos_sb_fn_t fn;
++		u64 args[4];
++		u32 out_dummy = 0;
++		u64 t0, t1, t2, acc = 0;
++
++		if (!sb || !meta->has_last_prog || !meta->has_bench_vec ||
++		    !rcu_access_pointer(sb->fn))
++			continue;
++		if (!meta->bench_vec.bench_safe)
++			continue;
++
++		fn = (chaos_sb_fn_t)csb_bank_addr(s, sb->active_bank);
++		memcpy(args, meta->bench_vec.args, sizeof(args));
++		if (meta->bench_vec.has_out_u32 &&
++		    meta->bench_vec.out_arg_idx < 4U)
++			args[meta->bench_vec.out_arg_idx] = (u64)(uintptr_t)&out_dummy;
++
++		t0 = __arch_counter_get_cntvct();
++		for (i = 0; i < iters; i++) {
++			u64 a0 = args[0];
++
++			OPTIMIZER_HIDE_VAR(a0);
++			acc ^= fn(a0, args[1], args[2], args[3]);
++		}
++		t1 = __arch_counter_get_cntvct();
++		for (i = 0; i < iters; i++) {
++			u64 a0 = args[0];
++
++			OPTIMIZER_HIDE_VAR(a0);
++			acc ^= csir_interpret_ref(&meta->last_prog, a0,
++						  args[1], args[2], args[3]);
++		}
++		t2 = __arch_counter_get_cntvct();
++		OPTIMIZER_HIDE_VAR(acc);
++
++		meta->bench.synth_ticks = t1 - t0;
++		meta->bench.c_ticks = t2 - t1;
++		meta->bench.iters = iters;
++	}
++	mutex_unlock(&csb_lock);
++}
++
++static int csb_proc_show(struct seq_file *m, void *v)
++{
++	unsigned int s, active = 0;
++
++	mutex_lock(&csb_lock);
++	for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++)
++		if (csb_slots[s].sb)
++			active++;
++
++	seq_printf(m, "enable=%d ready=%d rx_arena=%s bti=yes w_xor_x=strict ver=4.0 slots=%u/%u arena_kb=%lu\n",
++		   csb_enabled ? 1 : 0, csb_ready ? 1 : 0,
++		   csb_rx_arena ? "ok" : "none",
++		   active, CHAOS_SB_MAX_SLOTS,
++		   (unsigned long)((CSB_ARENA_PAGES * PAGE_SIZE) / 1024U));
++
++	for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++		struct chaos_superblock *sb = csb_slots[s].sb;
++		u64 hits = 0, deopts = 0, fallbacks = 0, tot, pct10;
++		int cpu;
++		u32 j;
++
++		if (!sb)
++			continue;
++		for_each_possible_cpu(cpu) {
++			struct chaos_sb_pcpu *p = per_cpu_ptr(sb->pcpu, cpu);
++
++			hits += READ_ONCE(p->hits);
++			deopts += READ_ONCE(p->deopts);
++			fallbacks += READ_ONCE(p->fallbacks);
++		}
++		tot = hits + deopts + fallbacks;
++		pct10 = tot ? (hits * 1000ULL) / tot : 0;
++
++		seq_printf(m, "sb[%u] %-18s dispatch=%-11s state=%s traces=%u ir_ops=%u insns=%u gen=%llu bank=%u swap_us=%llu self_test=%s hits=%llu deopts=%llu fallbacks=%llu hit_pct=%llu.%llu%% vfails=%lld hex=",
++			   s, sb->name,
++			   sb->dispatch == CHAOS_SB_DISPATCH_STATIC_CALL ?
++			   "static_call" : "rcu_bloom",
++			   sb->disabled ? "off" : "on",
++			   sb->nr_traces, sb->nr_ir_ops, sb->nr_insns,
++			   sb->gen, sb->active_bank, sb->last_swap_ns / 1000ULL,
++			   sb->self_test_ok ? "PASS" : "IDLE",
++			   hits, deopts, fallbacks,
++			   pct10 / 10ULL, pct10 % 10ULL,
++			   (long long)atomic64_read(&sb->verify_fails));
++		for (j = 0; j < min_t(u32, sb->nr_insns, 8U); j++)
++			seq_printf(m, "%s%08x", j ? "," : "", sb->last_insns[j]);
++		seq_putc(m, '\n');
++
++		if (csb_slots[s].bench.iters) {
++			u64 st = csb_slots[s].bench.synth_ticks;
++			u64 ct = csb_slots[s].bench.c_ticks;
++			u64 sp = st ? (ct * 100ULL) / st : 0;
++
++			seq_printf(m, "bench[%u] %-16s iters=%u sb_ticks=%llu ref_ticks=%llu speedup=%llu.%02llux\n",
++				   s, sb->name, csb_slots[s].bench.iters,
++				   st, ct, sp / 100ULL, sp % 100ULL);
++		}
++	}
++	mutex_unlock(&csb_lock);
++	return 0;
++}
++
++static int csb_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, csb_proc_show, NULL);
++}
++
++static ssize_t csb_proc_write(struct file *file, const char __user *ubuf,
++			      size_t count, loff_t *ppos)
++{
++	char buf[64];
++	char *trimmed;
++	size_t len = min(count, sizeof(buf) - 1U);
++	unsigned int s;
++
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++	trimmed = strim(buf);
++
++	if (!strcmp(trimmed, "bench")) {
++		csb_run_bench();
++		return count;
++	}
++	if (!strcmp(trimmed, "rebalance")) {
++		void (*cbs[CHAOS_SB_MAX_SLOTS])(struct chaos_superblock *);
++		struct chaos_superblock *sbs[CHAOS_SB_MAX_SLOTS];
++
++		mutex_lock(&csb_lock);
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			sbs[s] = csb_slots[s].sb;
++			cbs[s] = (sbs[s] && !sbs[s]->disabled) ?
++				 sbs[s]->rebalance_cb : NULL;
++		}
++		mutex_unlock(&csb_lock);
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			if (cbs[s])
++				cbs[s](sbs[s]);
++		}
++		return count;
++	}
++	if (!strcmp(trimmed, "reset_stats")) {
++		int cpu;
++
++		mutex_lock(&csb_lock);
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			struct chaos_superblock *sb = csb_slots[s].sb;
++
++			if (!sb)
++				continue;
++			for_each_possible_cpu(cpu) {
++				struct chaos_sb_pcpu *p = per_cpu_ptr(sb->pcpu, cpu);
++
++				WRITE_ONCE(p->hits, 0);
++				WRITE_ONCE(p->deopts, 0);
++				WRITE_ONCE(p->fallbacks, 0);
++			}
++		}
++		mutex_unlock(&csb_lock);
++		return count;
++	}
++	if (!strncmp(trimmed, "disable ", 8)) {
++		const char *target = trimmed + 8;
++
++		mutex_lock(&csb_lock);
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			struct chaos_superblock *sb = csb_slots[s].sb;
++
++			if (sb && !strcmp(sb->name, target)) {
++				sb->disabled = true;
++				chaos_sb_invalidate(sb);
++				synchronize_rcu();
++				mutex_unlock(&csb_lock);
++				return count;
++			}
++		}
++		mutex_unlock(&csb_lock);
++		return -ENOENT;
++	}
++	if (!strncmp(trimmed, "enable ", 7)) {
++		const char *target = trimmed + 7;
++		void (*cb)(struct chaos_superblock *) = NULL;
++		struct chaos_superblock *found = NULL;
++
++		mutex_lock(&csb_lock);
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			struct chaos_superblock *sb = csb_slots[s].sb;
++
++			if (sb && !strcmp(sb->name, target)) {
++				sb->disabled = false;
++				found = sb;
++				cb = sb->rebalance_cb;
++				break;
++			}
++		}
++		mutex_unlock(&csb_lock);
++		if (!found)
++			return -ENOENT;
++		if (cb)
++			cb(found);
++		return count;
++	}
++	if (trimmed[0] == '0') {
++		mutex_lock(&csb_lock);
++		csb_enabled = false;
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			if (csb_slots[s].sb)
++				chaos_sb_invalidate(csb_slots[s].sb);
++		}
++		synchronize_rcu();
++		mutex_unlock(&csb_lock);
++		return count;
++	}
++	if (trimmed[0] == '1') {
++		void (*cbs[CHAOS_SB_MAX_SLOTS])(struct chaos_superblock *);
++		struct chaos_superblock *sbs[CHAOS_SB_MAX_SLOTS];
++
++		mutex_lock(&csb_lock);
++		csb_enabled = true;
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			sbs[s] = csb_slots[s].sb;
++			cbs[s] = (sbs[s] && !sbs[s]->disabled) ?
++				 sbs[s]->rebalance_cb : NULL;
++		}
++		mutex_unlock(&csb_lock);
++		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
++			if (cbs[s])
++				cbs[s](sbs[s]);
++		}
++		return count;
++	}
++	return -EINVAL;
++}
++
++static const struct proc_ops csb_proc_ops = {
++	.proc_open = csb_proc_open,
++	.proc_read = seq_read,
++	.proc_write = csb_proc_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init chaos_superblock_init(void)
++{
++	size_t arena_bytes = CSB_ARENA_PAGES * PAGE_SIZE;
++	u32 *words;
++	size_t i;
++
++	BUILD_BUG_ON(CHAOS_SB_MAX_SLOTS * 2U * CSB_BANK_BYTES >
++		     CSB_ARENA_PAGES * PAGE_SIZE);
++
++	csb_rx_arena = execmem_alloc(EXECMEM_BPF, arena_bytes);
++	if (!csb_rx_arena) {
++		pr_err("chaos_superblock: failed to allocate %zuB RX arena\n",
++		       arena_bytes);
++		return -ENOMEM;
++	}
++
++	words = csb_rx_arena;
++	for (i = 0; i < arena_bytes / sizeof(u32); i++)
++		words[i] = AARCH64_BREAK_FAULT;
++
++	if (set_memory_rox((unsigned long)csb_rx_arena, CSB_ARENA_PAGES)) {
++		execmem_free(csb_rx_arena);
++		csb_rx_arena = NULL;
++		pr_err("chaos_superblock: set_memory_rox() failed\n");
++		return -EPERM;
++	}
++
++	mutex_lock(&csb_lock);
++	csb_ready = true;
++	mutex_unlock(&csb_lock);
++
++	proc_create("chaos_superblock", 0644, NULL, &csb_proc_ops);
++	pr_info("chaos_superblock: v4.0 Trace-JIT arena ready (%zu KiB W^X RO+X BTI, boot_enable=%d)\n",
++		arena_bytes / 1024U, csb_boot_disable ? 0 : 1);
++	return 0;
++}
++subsys_initcall(chaos_superblock_init);
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -74,6 +74,10 @@
+ obj-$(CONFIG_ARM64_PTR_AUTH)		+= pointer_auth.o
+ obj-$(CONFIG_ARM64_MTE)			+= mte.o
+ obj-y					+= chaos_synth_map.o
++obj-y					+= chaos_superblock.o
++PGO_PROFILE_chaos_synth.o		:= n
++PGO_PROFILE_chaos_synth_map.o		:= n
++PGO_PROFILE_chaos_superblock.o		:= n
+ obj-$(CONFIG_SCHED_CLASS_EXT)		+= chaos_synth.o
+ obj-y					+= vdso-wrap.o
+ obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
+diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
+--- a/mm/mmap_lock.c
++++ b/mm/mmap_lock.c
+@@ -12,6 +12,12 @@
+ #include <linux/smp.h>
+ #include <linux/trace_events.h>
+ #include <linux/local_lock.h>
++#include <linux/chaos_superblock.h>
++#include <linux/irq_work.h>
++#include <linux/pid.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <linux/workqueue.h>
+ 
+ void mmdrop_async(struct mm_struct *mm);
+ 
+@@ -222,6 +228,336 @@
+  * stable and not isolated. If the VMA is not found or is being modified the
+  * function returns NULL.
+  */
++
++#ifdef CONFIG_PER_VMA_LOCK
++/*
++ * M34 Chaos Superblock Consumer 1: vma_range_sb
++ * Compiles top-16 hot (mm, [vm_start, vm_end) -> vma) intervals into a native
++ * ARM64 multi-hop guarded superblock bypassing 3-4 level Maple Tree mas_walk().
++ */
++#define VMA_SB_SETS		16U
++#define VMA_SB_WAYS		4U
++#define VMA_SB_SAMPLE_MASK	31U
++
++struct vma_sb_entry {
++	u32 tgid;
++	unsigned long addr;
++	u32 hits;
++};
++
++struct vma_sb_cand {
++	struct mm_struct *mm;
++	struct vm_area_struct *vma;
++	unsigned long start;
++	unsigned long end;
++	u32 hits;
++};
++
++struct vma_sb_val_ctx {
++	struct vma_sb_cand *cands;
++	unsigned int nr;
++};
++
++CHAOS_SB_DEFINE(vma_range_sb, CHAOS_SB_DISPATCH_RCU, 0, NULL);
++
++static struct vma_sb_entry vma_sb_tbl[VMA_SB_SETS][VMA_SB_WAYS];
++static DEFINE_PER_CPU(u32, vma_sb_sample_cnt);
++static atomic_t vma_sb_dirty = ATOMIC_INIT(0);
++static DEFINE_MUTEX(vma_sb_build_lock);
++static struct csir_program vma_sb_prog_buf;
++
++static void vma_sb_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(vma_sb_work, vma_sb_work_fn);
++
++static void vma_sb_irq_fn(struct irq_work *iw)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &vma_sb_work,
++					    msecs_to_jiffies(250));
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &vma_sb_work, msecs_to_jiffies(250));
++}
++static DEFINE_IRQ_WORK(vma_sb_irq_work, vma_sb_irq_fn);
++
++void chaos_vma_sb_invalidate_vma(const struct vm_area_struct *vma)
++{
++	if (chaos_sb_invalidate_bloom(&vma_range_sb, (u64)(uintptr_t)vma)) {
++		atomic_set(&vma_sb_dirty, 1);
++		irq_work_queue(&vma_sb_irq_work);
++	}
++}
++
++static inline void vma_sb_maybe_sample(struct mm_struct *mm, unsigned long addr)
++{
++	u32 cnt, set, w, min_w = 0, min_h = U32_MAX;
++	u32 tgid;
++	unsigned long pg;
++
++	if (unlikely(!chaos_sb_is_enabled() || mm != current->mm))
++		return;
++	cnt = this_cpu_inc_return(vma_sb_sample_cnt);
++	if (likely(cnt & VMA_SB_SAMPLE_MASK))
++		return;
++
++	tgid = (u32)current->tgid;
++	pg = addr & PAGE_MASK;
++	set = (tgid ^ (u32)(pg >> 16)) & (VMA_SB_SETS - 1U);
++
++	for (w = 0; w < VMA_SB_WAYS; w++) {
++		struct vma_sb_entry *e = &vma_sb_tbl[set][w];
++
++		if (READ_ONCE(e->tgid) == tgid &&
++		    (READ_ONCE(e->addr) >> 20) == (pg >> 20)) {
++			WRITE_ONCE(e->hits, READ_ONCE(e->hits) + 1U);
++			WRITE_ONCE(e->addr, pg);
++			goto maybe_trigger;
++		}
++		if (READ_ONCE(e->hits) < min_h) {
++			min_h = READ_ONCE(e->hits);
++			min_w = w;
++		}
++	}
++
++	WRITE_ONCE(vma_sb_tbl[set][min_w].tgid, tgid);
++	WRITE_ONCE(vma_sb_tbl[set][min_w].addr, pg);
++	WRITE_ONCE(vma_sb_tbl[set][min_w].hits, 1U);
++
++maybe_trigger:
++	if ((cnt & 1023U) == 0 || atomic_xchg(&vma_sb_dirty, 0))
++		irq_work_queue(&vma_sb_irq_work);
++}
++
++static bool vma_sb_validate(void *ctx)
++{
++	struct vma_sb_val_ctx *vc = ctx;
++	unsigned int i;
++
++	for (i = 0; i < vc->nr; i++) {
++		struct vma_sb_cand *c = &vc->cands[i];
++		MA_STATE(mas, &c->mm->mm_mt, c->start, c->start);
++		struct vm_area_struct *vma = mas_walk(&mas);
++
++		if (vma != c->vma ||
++		    READ_ONCE(vma->vm_mm) != c->mm ||
++		    READ_ONCE(vma->vm_start) != c->start ||
++		    READ_ONCE(vma->vm_end) != c->end)
++			return false;
++	}
++	return true;
++}
++
++static void vma_sb_rebuild(struct chaos_superblock *sb)
++{
++	struct vma_sb_cand cands[CHAOS_SB_MAX_TRACES];
++	struct csir_test_vec tests[CHAOS_SB_MAX_TESTS];
++	struct vma_sb_val_ctx vctx;
++	struct csir_program *prog = &vma_sb_prog_buf;
++	unsigned int nr = 0, nr_tests = 0, s, w, i, j;
++	u64 expected_gen;
++
++	if (!chaos_sb_is_enabled())
++		return;
++	if (!mutex_trylock(&vma_sb_build_lock))
++		return;
++
++	expected_gen = chaos_sb_gen(&vma_range_sb);
++
++	for (s = 0; s < VMA_SB_SETS; s++) {
++		for (w = 0; w < VMA_SB_WAYS; w++) {
++			u32 tgid = READ_ONCE(vma_sb_tbl[s][w].tgid);
++			unsigned long addr = READ_ONCE(vma_sb_tbl[s][w].addr);
++			u32 hits = READ_ONCE(vma_sb_tbl[s][w].hits);
++			struct task_struct *task = NULL;
++			struct mm_struct *mm = NULL;
++			struct vm_area_struct *vma = NULL;
++			unsigned long start = 0, end = 0;
++			bool dup = false;
++
++			/* Exponential aging */
++			WRITE_ONCE(vma_sb_tbl[s][w].hits, hits >> 1);
++			if (!tgid || hits < 2U)
++				continue;
++
++			rcu_read_lock();
++			task = find_task_by_pid_ns((pid_t)tgid, &init_pid_ns);
++			if (task)
++				get_task_struct(task);
++			rcu_read_unlock();
++			if (!task)
++				continue;
++
++			mm = get_task_mm(task);
++			put_task_struct(task);
++			if (!mm)
++				continue;
++
++			rcu_read_lock();
++			{
++				MA_STATE(mas, &mm->mm_mt, addr, addr);
++
++				vma = mas_walk(&mas);
++				if (vma && READ_ONCE(vma->vm_mm) == mm) {
++					start = READ_ONCE(vma->vm_start);
++					end = READ_ONCE(vma->vm_end);
++					if (end <= start)
++						vma = NULL;
++				} else {
++					vma = NULL;
++				}
++			}
++			rcu_read_unlock();
++
++			if (!vma) {
++				mmput(mm);
++				continue;
++			}
++
++			for (i = 0; i < nr; i++) {
++				if (cands[i].mm == mm && cands[i].vma == vma) {
++					cands[i].hits += hits;
++					dup = true;
++					break;
++				}
++			}
++			if (dup) {
++				mmput(mm);
++				continue;
++			}
++
++			if (nr < CHAOS_SB_MAX_TRACES) {
++				cands[nr].mm = mm;
++				cands[nr].vma = vma;
++				cands[nr].start = start;
++				cands[nr].end = end;
++				cands[nr].hits = hits;
++				nr++;
++			} else {
++				unsigned int min_i = 0;
++
++				for (i = 1; i < nr; i++)
++					if (cands[i].hits < cands[min_i].hits)
++						min_i = i;
++				if (hits > cands[min_i].hits) {
++					mmput(cands[min_i].mm);
++					cands[min_i].mm = mm;
++					cands[min_i].vma = vma;
++					cands[min_i].start = start;
++					cands[min_i].end = end;
++					cands[min_i].hits = hits;
++				} else {
++					mmput(mm);
++				}
++			}
++		}
++	}
++
++	if (nr == 0) {
++		mutex_unlock(&vma_sb_build_lock);
++		return;
++	}
++
++	/* Sort hot-first descending */
++	for (i = 0; i < nr; i++) {
++		for (j = i + 1; j < nr; j++) {
++			if (cands[j].hits > cands[i].hits)
++				swap(cands[i], cands[j]);
++		}
++	}
++
++	memset(prog, 0, sizeof(*prog));
++	prog->arg_types[0] = CSIR_TYPE_PTR;
++	prog->arg_bounds[0] = (u16)sizeof(struct mm_struct);
++	prog->arg_types[1] = CSIR_TYPE_SCALAR;
++	prog->miss_val = 0;
++
++	for (i = 0; i < nr; i++) {
++		struct csir_trace *tr = &prog->traces[i];
++		u16 k = 0;
++
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG0,
++						 (u64)(uintptr_t)cands[i].mm,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_range(CSIR_ARG1,
++						cands[i].start, cands[i].end,
++						CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_mov_imm64(CSIR_TMP0,
++					      (u64)(uintptr_t)cands[i].vma,
++					      (u16)sizeof(struct vm_area_struct));
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP1, CSIR_TMP0,
++					 offsetof(struct vm_area_struct, vm_mm));
++		tr->ops[k++] = csir_guard_reg(CSIR_OP_GUARD_EQ_REG, CSIR_TMP1,
++					      CSIR_ARG0, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP1, CSIR_TMP0,
++					 offsetof(struct vm_area_struct, vm_start));
++		tr->ops[k++] = csir_guard_reg(CSIR_OP_GUARD_GE_REG, CSIR_ARG1,
++					      CSIR_TMP1, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP1, CSIR_TMP0,
++					 offsetof(struct vm_area_struct, vm_end));
++		tr->ops[k++] = csir_guard_reg(CSIR_OP_GUARD_LT_REG, CSIR_ARG1,
++					      CSIR_TMP1, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U32, CSIR_TMP1, CSIR_TMP0,
++					 offsetof(struct vm_area_struct, vm_lock_seq));
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U32, CSIR_TMP2, CSIR_ARG0,
++					 offsetof(struct mm_struct, mm_lock_seq.sequence));
++		tr->ops[k++] = csir_guard_reg(CSIR_OP_GUARD_NE_REG, CSIR_TMP1,
++					      CSIR_TMP2, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_ret_reg(CSIR_TMP0);
++		tr->nr_ops = k;
++
++		prog->tracked_ptrs[i] = (u64)(uintptr_t)cands[i].vma;
++	}
++	prog->nr_traces = (u16)nr;
++	prog->nr_tracked = (u16)nr;
++
++	for (i = 0; i < nr && nr_tests < CHAOS_SB_MAX_TESTS - 1U; i++) {
++		tests[nr_tests++] = (struct csir_test_vec){
++			.args = { (u64)(uintptr_t)cands[i].mm,
++				  cands[i].start, 0, 0 },
++		};
++	}
++	/* Guaranteed DEOPT/MISS vector */
++	tests[nr_tests++] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)cands[0].mm, 0, 0, 0 },
++	};
++
++	vctx.cands = cands;
++	vctx.nr = nr;
++	chaos_sb_publish(&vma_range_sb, prog, tests, nr_tests,
++			 expected_gen, vma_sb_validate, &vctx);
++
++	for (i = 0; i < nr; i++)
++		mmput(cands[i].mm);
++	mutex_unlock(&vma_sb_build_lock);
++}
++
++static void vma_sb_work_fn(struct work_struct *w)
++{
++	vma_sb_rebuild(&vma_range_sb);
++}
++
++static int __init vma_sb_init(void)
++{
++	BUILD_BUG_ON(sizeof(struct mm_struct) > U16_MAX);
++	BUILD_BUG_ON(sizeof(struct vm_area_struct) > U16_MAX);
++	BUILD_BUG_ON(offsetof(struct vm_area_struct, vm_mm) & 7);
++	BUILD_BUG_ON(offsetof(struct vm_area_struct, vm_start) & 7);
++	BUILD_BUG_ON(offsetof(struct vm_area_struct, vm_end) & 7);
++	BUILD_BUG_ON(offsetof(struct vm_area_struct, vm_lock_seq) & 3);
++	BUILD_BUG_ON(offsetof(struct mm_struct, mm_lock_seq.sequence) & 3);
++	if (!chaos_sb_register(&vma_range_sb))
++		chaos_sb_set_rebalance(&vma_range_sb, vma_sb_rebuild);
++	return 0;
++}
++late_initcall(vma_sb_init);
++#else
++void chaos_vma_sb_invalidate_vma(const struct vm_area_struct *vma) {}
++#endif /* CONFIG_PER_VMA_LOCK */
++
+ struct vm_area_struct *lock_vma_under_rcu(struct mm_struct *mm,
+ 					  unsigned long address)
+ {
+@@ -230,7 +566,10 @@
+ 
+ retry:
+ 	rcu_read_lock();
+-	vma = mas_walk(&mas);
++	vma = (struct vm_area_struct *)(uintptr_t)chaos_sb_call_rcu(
++		&vma_range_sb, (u64)(uintptr_t)mm, (u64)address, 0, 0);
++	if (!vma)
++		vma = mas_walk(&mas);
+ 	if (!vma) {
+ 		rcu_read_unlock();
+ 		goto inval;
+@@ -263,6 +602,7 @@
+ 		goto inval;
+ 	}
+ 
++	vma_sb_maybe_sample(mm, address);
+ 	return vma;
+ 
+ inval:
+diff --git a/mm/vma_init.c b/mm/vma_init.c
+--- a/mm/vma_init.c
++++ b/mm/vma_init.c
+@@ -142,8 +142,11 @@
+ 	return new;
+ }
+ 
++extern void chaos_vma_sb_invalidate_vma(const struct vm_area_struct *vma);
++
+ void vm_area_free(struct vm_area_struct *vma)
+ {
++	chaos_vma_sb_invalidate_vma(vma);
+ 	/* The vma should be detached while being destroyed. */
+ 	vma_assert_detached(vma);
+ 	vma_numab_state_free(vma);
+diff --git a/fs/dcache.c b/fs/dcache.c
+--- a/fs/dcache.c
++++ b/fs/dcache.c
+@@ -37,6 +37,9 @@
+ #include "mount.h"
+ 
+ #include <asm/runtime-const.h>
++#include <linux/chaos_superblock.h>
++#include <linux/irq_work.h>
++#include <linux/workqueue.h>
+ 
+ /*
+  * Usage:
+@@ -426,8 +429,11 @@
+ 		this_cpu_inc(nr_dentry_negative);
+ }
+ 
++static inline void dc_sb_invalidate_dentry(const struct dentry *dentry);
++
+ static void dentry_free(struct dentry *dentry)
+ {
++	dc_sb_invalidate_dentry(dentry);
+ 	WARN_ON(!hlist_unhashed(&dentry->d_u.d_alias));
+ 	if (unlikely(dname_external(dentry))) {
+ 		struct external_name *p = external_name(dentry);
+@@ -579,6 +585,7 @@
+ 	hlist_bl_lock(b);
+ 	__hlist_bl_del(&dentry->d_hash);
+ 	hlist_bl_unlock(b);
++	dc_sb_invalidate_dentry(dentry);
+ }
+ 
+ void __d_drop(struct dentry *dentry)
+@@ -2279,6 +2286,316 @@
+  * NOTE! The caller *has* to check the resulting dentry against the sequence
+  * number we've returned before using any of the resulting dentry state!
+  */
++
++/*
++ * M34 Chaos Superblock Consumer 2: dcache_rcu_sb
++ * Compiles top-16 hot (parent, hash_len -> dentry) VFS RCU edges into an
++ * ARM64 multi-hop guarded superblock with native LDAR d_seq acquire,
++ * !d_unhashed / d_parent / hash_len guards, and post-guard *seqp store.
++ */
++#define DC_SB_SETS		16U
++#define DC_SB_WAYS		4U
++#define DC_SB_SAMPLE_MASK	31U
++
++struct dc_sb_entry {
++	u64 parent;
++	u64 hash_len;
++	u32 hits;
++};
++
++struct dc_sb_cand {
++	struct dentry *parent;
++	struct dentry *dentry;
++	u64 hash_len;
++	u32 hits;
++};
++
++struct dc_sb_val_ctx {
++	struct dc_sb_cand *cands;
++	unsigned int nr;
++};
++
++CHAOS_SB_DEFINE(dcache_rcu_sb, CHAOS_SB_DISPATCH_RCU, 0, NULL);
++
++static struct dc_sb_entry dc_sb_tbl[DC_SB_SETS][DC_SB_WAYS];
++static DEFINE_PER_CPU(u32, dc_sb_sample_cnt);
++static atomic_t dc_sb_dirty = ATOMIC_INIT(0);
++static DEFINE_MUTEX(dc_sb_build_lock);
++static struct csir_program dc_sb_prog_buf;
++
++static void dc_sb_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(dc_sb_work, dc_sb_work_fn);
++
++static void dc_sb_irq_fn(struct irq_work *iw)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &dc_sb_work,
++					    msecs_to_jiffies(250));
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &dc_sb_work, msecs_to_jiffies(250));
++}
++static DEFINE_IRQ_WORK(dc_sb_irq_work, dc_sb_irq_fn);
++
++static inline void dc_sb_invalidate_dentry(const struct dentry *dentry)
++{
++	if (chaos_sb_invalidate_bloom(&dcache_rcu_sb, (u64)(uintptr_t)dentry)) {
++		atomic_set(&dc_sb_dirty, 1);
++		irq_work_queue(&dc_sb_irq_work);
++	}
++}
++
++static inline void dc_sb_maybe_sample(const struct dentry *parent, u64 hashlen)
++{
++	u32 cnt, set, w, min_w = 0, min_h = U32_MAX;
++	u64 p = (u64)(uintptr_t)parent;
++
++	if (unlikely(!chaos_sb_is_enabled()))
++		return;
++	cnt = this_cpu_inc_return(dc_sb_sample_cnt);
++	if (likely(cnt & DC_SB_SAMPLE_MASK))
++		return;
++
++	set = (u32)((hashlen ^ (p >> 7)) & (DC_SB_SETS - 1U));
++	for (w = 0; w < DC_SB_WAYS; w++) {
++		struct dc_sb_entry *e = &dc_sb_tbl[set][w];
++
++		if (READ_ONCE(e->hash_len) == hashlen &&
++		    READ_ONCE(e->parent) == p) {
++			WRITE_ONCE(e->hits, READ_ONCE(e->hits) + 1U);
++			goto maybe_trigger;
++		}
++		if (READ_ONCE(e->hits) < min_h) {
++			min_h = READ_ONCE(e->hits);
++			min_w = w;
++		}
++	}
++
++	WRITE_ONCE(dc_sb_tbl[set][min_w].parent, p);
++	WRITE_ONCE(dc_sb_tbl[set][min_w].hash_len, hashlen);
++	WRITE_ONCE(dc_sb_tbl[set][min_w].hits, 1U);
++
++maybe_trigger:
++	if ((cnt & 1023U) == 0 || atomic_xchg(&dc_sb_dirty, 0))
++		irq_work_queue(&dc_sb_irq_work);
++}
++
++static bool dc_sb_validate(void *ctx)
++{
++	struct dc_sb_val_ctx *vc = ctx;
++	unsigned int i;
++
++	for (i = 0; i < vc->nr; i++) {
++		struct dc_sb_cand *c = &vc->cands[i];
++		struct hlist_bl_head *b = d_hash(c->hash_len);
++		struct hlist_bl_node *node;
++		struct dentry *d;
++		bool found = false;
++
++		hlist_bl_for_each_entry_rcu(d, node, b, d_hash) {
++			if (d == c->dentry &&
++			    READ_ONCE(d->d_parent) == c->parent &&
++			    READ_ONCE(d->d_name.hash_len) == c->hash_len &&
++			    !d_unhashed(d) &&
++			    !(READ_ONCE(d->d_flags) & DCACHE_NORCU) &&
++			    !(READ_ONCE(c->parent->d_flags) & DCACHE_OP_COMPARE)) {
++				found = true;
++				break;
++			}
++		}
++		if (!found)
++			return false;
++	}
++	return true;
++}
++
++static void dc_sb_rebuild(struct chaos_superblock *sb)
++{
++	struct dc_sb_cand cands[CHAOS_SB_MAX_TRACES];
++	struct csir_test_vec tests[CHAOS_SB_MAX_TESTS];
++	struct dc_sb_val_ctx vctx;
++	struct csir_program *prog = &dc_sb_prog_buf;
++	unsigned int nr = 0, nr_tests = 0, s, w, i, j;
++	u64 expected_gen;
++
++	if (!chaos_sb_is_enabled())
++		return;
++	if (!mutex_trylock(&dc_sb_build_lock))
++		return;
++
++	expected_gen = chaos_sb_gen(&dcache_rcu_sb);
++
++	rcu_read_lock();
++	for (s = 0; s < DC_SB_SETS; s++) {
++		for (w = 0; w < DC_SB_WAYS; w++) {
++			u64 p = READ_ONCE(dc_sb_tbl[s][w].parent);
++			u64 hl = READ_ONCE(dc_sb_tbl[s][w].hash_len);
++			u32 hits = READ_ONCE(dc_sb_tbl[s][w].hits);
++			struct hlist_bl_head *b;
++			struct hlist_bl_node *node;
++			struct dentry *d, *match = NULL;
++			bool dup = false;
++
++			WRITE_ONCE(dc_sb_tbl[s][w].hits, hits >> 1);
++			if (!p || !hl || hits < 2U)
++				continue;
++
++			b = d_hash(hl);
++			hlist_bl_for_each_entry_rcu(d, node, b, d_hash) {
++				if ((u64)(uintptr_t)READ_ONCE(d->d_parent) == p &&
++				    READ_ONCE(d->d_name.hash_len) == hl &&
++				    !d_unhashed(d) &&
++				    !(READ_ONCE(d->d_flags) & DCACHE_NORCU) &&
++				    !(READ_ONCE(d->d_parent->d_flags) & DCACHE_OP_COMPARE)) {
++					match = d;
++					break;
++				}
++			}
++			if (!match)
++				continue;
++
++			for (i = 0; i < nr; i++) {
++				if (cands[i].dentry == match) {
++					cands[i].hits += hits;
++					dup = true;
++					break;
++				}
++			}
++			if (dup)
++				continue;
++
++			if (nr < CHAOS_SB_MAX_TRACES) {
++				cands[nr].parent = match->d_parent;
++				cands[nr].dentry = match;
++				cands[nr].hash_len = hl;
++				cands[nr].hits = hits;
++				nr++;
++			} else {
++				unsigned int min_i = 0;
++
++				for (i = 1; i < nr; i++)
++					if (cands[i].hits < cands[min_i].hits)
++						min_i = i;
++				if (hits > cands[min_i].hits) {
++					cands[min_i].parent = match->d_parent;
++					cands[min_i].dentry = match;
++					cands[min_i].hash_len = hl;
++					cands[min_i].hits = hits;
++				}
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	if (nr == 0) {
++		mutex_unlock(&dc_sb_build_lock);
++		return;
++	}
++
++	for (i = 0; i < nr; i++) {
++		for (j = i + 1; j < nr; j++) {
++			if (cands[j].hits > cands[i].hits)
++				swap(cands[i], cands[j]);
++		}
++	}
++
++	memset(prog, 0, sizeof(*prog));
++	prog->arg_types[0] = CSIR_TYPE_PTR;
++	prog->arg_bounds[0] = (u16)sizeof(struct dentry);
++	prog->arg_types[1] = CSIR_TYPE_SCALAR;
++	prog->arg_types[2] = CSIR_TYPE_OUT_PTR;
++	prog->arg_bounds[2] = sizeof(unsigned int);
++	prog->miss_val = 0;
++
++	/* Shared prologue: DEOPT immediately if parent has custom DCACHE_OP_COMPARE */
++	prog->prologue[0] = csir_load(CSIR_OP_LOAD_U32, CSIR_TMP0, CSIR_ARG0,
++				      offsetof(struct dentry, d_flags));
++	prog->prologue[1] = csir_guard_bits_clear(CSIR_TMP0, DCACHE_OP_COMPARE,
++						  CSIR_FAIL_DEOPT);
++	prog->nr_prologue = 2;
++
++	for (i = 0; i < nr; i++) {
++		struct csir_trace *tr = &prog->traces[i];
++		u16 k = 0;
++
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG1, cands[i].hash_len,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG0,
++						 (u64)(uintptr_t)cands[i].parent,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_mov_imm64(CSIR_TMP1,
++					      (u64)(uintptr_t)cands[i].dentry,
++					      (u16)sizeof(struct dentry));
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_ACQ_U32, CSIR_TMP2, CSIR_TMP1,
++					 offsetof(struct dentry, d_seq.seqcount.sequence));
++		tr->ops[k++] = csir_guard_bits_clear(CSIR_TMP2, 1ULL,
++						     CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP3, CSIR_TMP1,
++					 offsetof(struct dentry, d_parent));
++		tr->ops[k++] = csir_guard_reg(CSIR_OP_GUARD_EQ_REG, CSIR_TMP3,
++					      CSIR_ARG0, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP3, CSIR_TMP1,
++					 offsetof(struct dentry, d_hash.pprev));
++		tr->ops[k++] = csir_guard_nez(CSIR_TMP3, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP3, CSIR_TMP1,
++					 offsetof(struct dentry, d_name.hash_len));
++		tr->ops[k++] = csir_guard_reg(CSIR_OP_GUARD_EQ_REG, CSIR_TMP3,
++					      CSIR_ARG1, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_store_out_u32(CSIR_ARG2, 0, CSIR_TMP2);
++		tr->ops[k++] = csir_ret_reg(CSIR_TMP1);
++		tr->nr_ops = k;
++
++		prog->tracked_ptrs[i] = (u64)(uintptr_t)cands[i].dentry;
++	}
++	prog->nr_traces = (u16)nr;
++	prog->nr_tracked = (u16)nr;
++
++	for (i = 0; i < nr && nr_tests < CHAOS_SB_MAX_TESTS - 1U; i++) {
++		tests[nr_tests++] = (struct csir_test_vec){
++			.args = { (u64)(uintptr_t)cands[i].parent,
++				  cands[i].hash_len, 0, 0 },
++			.out_arg_idx = 2,
++			.has_out_u32 = true,
++		};
++	}
++	tests[nr_tests++] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)cands[0].parent,
++			  cands[0].hash_len ^ 0x55aa55aaULL, 0, 0 },
++		.out_arg_idx = 2,
++		.has_out_u32 = true,
++	};
++
++	vctx.cands = cands;
++	vctx.nr = nr;
++	chaos_sb_publish(&dcache_rcu_sb, prog, tests, nr_tests,
++			 expected_gen, dc_sb_validate, &vctx);
++	mutex_unlock(&dc_sb_build_lock);
++}
++
++static void dc_sb_work_fn(struct work_struct *w)
++{
++	dc_sb_rebuild(&dcache_rcu_sb);
++}
++
++static int __init dc_sb_init(void)
++{
++	BUILD_BUG_ON(sizeof(struct dentry) > U16_MAX);
++	BUILD_BUG_ON(offsetof(struct dentry, d_flags) & 3);
++	BUILD_BUG_ON(offsetof(struct dentry, d_seq.seqcount.sequence) & 3);
++	BUILD_BUG_ON(offsetof(struct dentry, d_seq.seqcount.sequence) > 4095);
++	BUILD_BUG_ON(offsetof(struct dentry, d_parent) & 7);
++	BUILD_BUG_ON(offsetof(struct dentry, d_hash.pprev) & 7);
++	BUILD_BUG_ON(offsetof(struct dentry, d_name.hash_len) & 7);
++	if (!chaos_sb_register(&dcache_rcu_sb))
++		chaos_sb_set_rebalance(&dcache_rcu_sb, dc_sb_rebuild);
++	return 0;
++}
++late_initcall(dc_sb_init);
++
+ struct dentry *__d_lookup_rcu(const struct dentry *parent,
+ 				const struct qstr *name,
+ 				unsigned *seqp)
+@@ -2299,6 +2616,16 @@
+ 	if (unlikely(parent->d_flags & DCACHE_OP_COMPARE))
+ 		return __d_lookup_rcu_op_compare(parent, name, seqp);
+ 
++	dentry = (struct dentry *)(uintptr_t)chaos_sb_call_rcu(
++		&dcache_rcu_sb, (u64)(uintptr_t)parent, hashlen,
++		(u64)(uintptr_t)seqp, 0);
++	if (likely(dentry)) {
++		if (likely(dentry_cmp(dentry, str, hashlen_len(hashlen)) == 0)) {
++			dc_sb_maybe_sample(parent, hashlen);
++			return dentry;
++		}
++	}
++
+ 	/*
+ 	 * The hash list is protected using RCU.
+ 	 *
+@@ -2342,6 +2669,7 @@
+ 		if (dentry_cmp(dentry, str, hashlen_len(hashlen)) != 0)
+ 			continue;
+ 		*seqp = seq;
++		dc_sb_maybe_sample(parent, hashlen);
+ 		return dentry;
+ 	}
+ 	return NULL;
+diff --git a/security/selinux/include/avc.h b/security/selinux/include/avc.h
+--- a/security/selinux/include/avc.h
++++ b/security/selinux/include/avc.h
+@@ -169,4 +169,6 @@
+ DECLARE_PER_CPU(struct avc_cache_stats, avc_cache_stats);
+ #endif
+ 
++void selinux_inode_sb_invalidate(void);
++
+ #endif /* _SELINUX_AVC_H_ */
+diff --git a/security/selinux/avc.c b/security/selinux/avc.c
+--- a/security/selinux/avc.c
++++ b/security/selinux/avc.c
+@@ -1095,6 +1095,7 @@
+ 	int rc = 0, tmprc;
+ 
+ 	avc_flush();
++	selinux_inode_sb_invalidate();
+ 
+ 	for (c = avc_callbacks; c; c = c->next) {
+ 		if (c->events & AVC_CALLBACK_RESET) {
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -94,6 +94,10 @@
+ #include <linux/io_uring/cmd.h>
+ #include <uapi/linux/lsm.h>
+ #include <linux/memfd.h>
++#include <linux/chaos_superblock.h>
++#include <linux/irq_work.h>
++#include <linux/static_call.h>
++#include <linux/workqueue.h>
+ 
+ #include "avc.h"
+ #include "objsec.h"
+@@ -3222,6 +3226,275 @@
+  * Check if the current task is allowed to access @inode according to
+  * @requested.  Returns 0 if allowed, negative values otherwise.
+  */
++
++/*
++ * M34 Chaos Superblock Consumer 3: selinux_inode_sb
++ * Pure direct-branch static_call ARM64 superblock fusing isec->initialized,
++ * inode->i_mode & S_IFMT, isec->sid, isec->sclass, and zero-audit allow mask
++ * into a single 14-insn fast-path (skips file_mask_to_av + avdcache + avc).
++ */
++#define SE_SB_SETS		16U
++#define SE_SB_WAYS		4U
++#define SE_SB_SAMPLE_MASK	31U
++#define SE_SB_SAFE_MAY_BITS	(MAY_READ | MAY_WRITE | MAY_EXEC)
++
++static u64 selinux_inode_sb_stub(u64 inode_p, u64 isec_p, u64 sid, u64 mask)
++{
++	return 0;
++}
++DEFINE_STATIC_CALL_RET0(chaos_sb_selinux_inode_sc, selinux_inode_sb_stub);
++
++static void selinux_sb_sc_update(void *fn)
++{
++	if (fn)
++		static_call_update(chaos_sb_selinux_inode_sc,
++				   (typeof(&selinux_inode_sb_stub))fn);
++	else
++		static_call_update(chaos_sb_selinux_inode_sc,
++				   selinux_inode_sb_stub);
++}
++
++CHAOS_SB_DEFINE(selinux_inode_sb, CHAOS_SB_DISPATCH_STATIC_CALL, 0,
++		selinux_sb_sc_update);
++
++struct se_sb_entry {
++	u32 sid;
++	u32 isid;
++	u16 sclass;
++	u16 imode_fmt;
++	u8 allowed_may;
++	u32 hits;
++};
++
++static struct se_sb_entry se_sb_tbl[SE_SB_SETS][SE_SB_WAYS];
++static DEFINE_PER_CPU(u32, se_sb_sample_cnt);
++static DEFINE_MUTEX(se_sb_build_lock);
++static struct csir_program se_sb_prog_buf;
++/* Permanent static bench fixtures for /proc/chaos_superblock "bench" */
++static struct inode se_sb_bench_inode;
++static struct inode_security_struct se_sb_bench_isec;
++
++static void se_sb_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(se_sb_work, se_sb_work_fn);
++
++static void se_sb_irq_fn(struct irq_work *iw)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &se_sb_work,
++					    msecs_to_jiffies(250));
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &se_sb_work, msecs_to_jiffies(250));
++}
++static DEFINE_IRQ_WORK(se_sb_irq_work, se_sb_irq_fn);
++
++void selinux_inode_sb_invalidate(void)
++{
++	chaos_sb_invalidate_sync(&selinux_inode_sb);
++	memset(se_sb_tbl, 0, sizeof(se_sb_tbl));
++}
++
++static inline void se_sb_maybe_sample(u32 sid, u32 isid, u16 sclass,
++				      u16 imode_fmt, u8 may_bits)
++{
++	u32 cnt, set, w, min_w = 0, min_h = U32_MAX;
++
++	if (unlikely(!chaos_sb_is_enabled() || !may_bits))
++		return;
++	cnt = this_cpu_inc_return(se_sb_sample_cnt);
++	if (likely(cnt & SE_SB_SAMPLE_MASK))
++		return;
++
++	set = (sid ^ isid ^ ((u32)sclass << 2) ^ (imode_fmt >> 12)) &
++	      (SE_SB_SETS - 1U);
++	for (w = 0; w < SE_SB_WAYS; w++) {
++		struct se_sb_entry *e = &se_sb_tbl[set][w];
++
++		if (READ_ONCE(e->sid) == sid &&
++		    READ_ONCE(e->isid) == isid &&
++		    READ_ONCE(e->sclass) == sclass &&
++		    READ_ONCE(e->imode_fmt) == imode_fmt) {
++			WRITE_ONCE(e->allowed_may,
++				   READ_ONCE(e->allowed_may) | may_bits);
++			WRITE_ONCE(e->hits, READ_ONCE(e->hits) + 1U);
++			goto maybe_trigger;
++		}
++		if (READ_ONCE(e->hits) < min_h) {
++			min_h = READ_ONCE(e->hits);
++			min_w = w;
++		}
++	}
++
++	WRITE_ONCE(se_sb_tbl[set][min_w].sid, sid);
++	WRITE_ONCE(se_sb_tbl[set][min_w].isid, isid);
++	WRITE_ONCE(se_sb_tbl[set][min_w].sclass, sclass);
++	WRITE_ONCE(se_sb_tbl[set][min_w].imode_fmt, imode_fmt);
++	WRITE_ONCE(se_sb_tbl[set][min_w].allowed_may, may_bits);
++	WRITE_ONCE(se_sb_tbl[set][min_w].hits, 1U);
++
++maybe_trigger:
++	if ((cnt & 1023U) == 0)
++		irq_work_queue(&se_sb_irq_work);
++}
++
++static void se_sb_rebuild(struct chaos_superblock *sb)
++{
++	struct se_sb_entry cands[CHAOS_SB_MAX_TRACES];
++	struct csir_test_vec tests[3];
++	struct inode bad_inode = {};
++	struct inode_security_struct bad_isec = {};
++	struct csir_program *prog = &se_sb_prog_buf;
++	unsigned int nr = 0, s, w, i, j;
++	u64 expected_gen;
++
++	if (!chaos_sb_is_enabled())
++		return;
++	if (!mutex_trylock(&se_sb_build_lock))
++		return;
++
++	expected_gen = chaos_sb_gen(&selinux_inode_sb);
++
++	for (s = 0; s < SE_SB_SETS; s++) {
++		for (w = 0; w < SE_SB_WAYS; w++) {
++			struct se_sb_entry cur;
++
++			cur.sid = READ_ONCE(se_sb_tbl[s][w].sid);
++			cur.isid = READ_ONCE(se_sb_tbl[s][w].isid);
++			cur.sclass = READ_ONCE(se_sb_tbl[s][w].sclass);
++			cur.imode_fmt = READ_ONCE(se_sb_tbl[s][w].imode_fmt);
++			cur.allowed_may = READ_ONCE(se_sb_tbl[s][w].allowed_may) &
++					  SE_SB_SAFE_MAY_BITS;
++			cur.hits = READ_ONCE(se_sb_tbl[s][w].hits);
++
++			WRITE_ONCE(se_sb_tbl[s][w].hits, cur.hits >> 1);
++			if (!cur.sid || !cur.isid || !cur.allowed_may ||
++			    cur.hits < 2U)
++				continue;
++
++			if (nr < CHAOS_SB_MAX_TRACES) {
++				cands[nr++] = cur;
++			} else {
++				unsigned int min_i = 0;
++
++				for (i = 1; i < nr; i++)
++					if (cands[i].hits < cands[min_i].hits)
++						min_i = i;
++				if (cur.hits > cands[min_i].hits)
++					cands[min_i] = cur;
++			}
++		}
++	}
++
++	if (nr == 0) {
++		mutex_unlock(&se_sb_build_lock);
++		return;
++	}
++
++	for (i = 0; i < nr; i++) {
++		for (j = i + 1; j < nr; j++) {
++			if (cands[j].hits > cands[i].hits)
++				swap(cands[i], cands[j]);
++		}
++	}
++
++	memset(prog, 0, sizeof(*prog));
++	prog->arg_types[0] = CSIR_TYPE_PTR;
++	prog->arg_bounds[0] = (u16)sizeof(struct inode);
++	prog->arg_types[1] = CSIR_TYPE_PTR;
++	prog->arg_bounds[1] = (u16)sizeof(struct inode_security_struct);
++	prog->arg_types[2] = CSIR_TYPE_SCALAR;	/* sid */
++	prog->arg_types[3] = CSIR_TYPE_SCALAR;	/* mask */
++	prog->miss_val = 0;
++
++	/* Shared multi-hop prologue: verify isec->initialized, extract i_mode&S_IFMT, isid, sclass */
++	prog->prologue[0] = csir_load(CSIR_OP_LOAD_U8, CSIR_TMP0, CSIR_ARG1,
++				      offsetof(struct inode_security_struct, initialized));
++	prog->prologue[1] = csir_guard_eq_imm(CSIR_TMP0, LABEL_INITIALIZED,
++					      CSIR_FAIL_DEOPT);
++	prog->prologue[2] = csir_load(CSIR_OP_LOAD_U16, CSIR_TMP0, CSIR_ARG0,
++				      offsetof(struct inode, i_mode));
++	prog->prologue[3] = csir_and_imm(CSIR_TMP0, CSIR_TMP0, (u64)S_IFMT);
++	prog->prologue[4] = csir_load(CSIR_OP_LOAD_U32, CSIR_TMP1, CSIR_ARG1,
++				      offsetof(struct inode_security_struct, sid));
++	prog->prologue[5] = csir_load(CSIR_OP_LOAD_U16, CSIR_TMP2, CSIR_ARG1,
++				      offsetof(struct inode_security_struct, sclass));
++	prog->nr_prologue = 6;
++
++	for (i = 0; i < nr; i++) {
++		struct csir_trace *tr = &prog->traces[i];
++		u16 k = 0;
++		u64 forbid_mask = ~((u64)cands[i].allowed_may);
++
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG2, cands[i].sid,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_TMP1, cands[i].isid,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_TMP2, cands[i].sclass,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_TMP0, cands[i].imode_fmt,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_bits_clear(CSIR_ARG3, forbid_mask,
++						     CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_ret_imm64(1ULL);
++		tr->nr_ops = k;
++	}
++	prog->nr_traces = (u16)nr;
++
++	/* Populate permanent bench fixtures for Layer-3 self-test & /proc bench */
++	se_sb_bench_inode.i_mode = cands[0].imode_fmt;
++	se_sb_bench_isec.initialized = LABEL_INITIALIZED;
++	se_sb_bench_isec.sid = cands[0].isid;
++	se_sb_bench_isec.sclass = cands[0].sclass;
++
++	bad_inode.i_mode = cands[0].imode_fmt;
++	bad_isec.initialized = LABEL_INVALID;
++	bad_isec.sid = cands[0].isid;
++	bad_isec.sclass = cands[0].sclass;
++
++	tests[0] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)&se_sb_bench_inode,
++			  (u64)(uintptr_t)&se_sb_bench_isec,
++			  cands[0].sid, cands[0].allowed_may },
++		.bench_safe = true,
++	};
++	tests[1] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)&se_sb_bench_inode,
++			  (u64)(uintptr_t)&se_sb_bench_isec,
++			  cands[0].sid, MAY_APPEND },
++	};
++	tests[2] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)&bad_inode,
++			  (u64)(uintptr_t)&bad_isec,
++			  cands[0].sid, cands[0].allowed_may },
++	};
++
++	chaos_sb_publish(&selinux_inode_sb, prog, tests, 3,
++			 expected_gen, NULL, NULL);
++	mutex_unlock(&se_sb_build_lock);
++}
++
++static void se_sb_work_fn(struct work_struct *w)
++{
++	se_sb_rebuild(&selinux_inode_sb);
++}
++
++static int __init se_sb_init(void)
++{
++	BUILD_BUG_ON(sizeof(struct inode) > U16_MAX);
++	BUILD_BUG_ON(sizeof(struct inode_security_struct) > U16_MAX);
++	BUILD_BUG_ON(offsetof(struct inode, i_mode) & 1);
++	BUILD_BUG_ON(offsetof(struct inode_security_struct, sid) & 3);
++	BUILD_BUG_ON(offsetof(struct inode_security_struct, sclass) & 1);
++	if (!chaos_sb_register(&selinux_inode_sb))
++		chaos_sb_set_rebalance(&selinux_inode_sb, se_sb_rebuild);
++	return 0;
++}
++late_initcall(se_sb_init);
++
+ static int selinux_inode_permission(struct inode *inode, int requested)
+ {
+ 	int mask;
+@@ -3241,6 +3514,23 @@
+ 	if (!mask)
+ 		return 0;
+ 
++	if (likely(!(requested & (MAY_ACCESS | MAY_APPEND)))) {
++		struct inode_security_struct *sb_isec = selinux_inode(inode);
++
++		if (likely(sb_isec) &&
++		    static_call(chaos_sb_selinux_inode_sc)(
++			(u64)(uintptr_t)inode, (u64)(uintptr_t)sb_isec,
++			(u64)sid, (u64)(u32)mask)) {
++			chaos_sb_note_hit(&selinux_inode_sb);
++			se_sb_maybe_sample(sid, READ_ONCE(sb_isec->sid),
++					   READ_ONCE(sb_isec->sclass),
++					   inode->i_mode & S_IFMT,
++					   (u8)(mask & SE_SB_SAFE_MAY_BITS));
++			return 0;
++		}
++		chaos_sb_note_deopt(&selinux_inode_sb);
++	}
++
+ 	tsec = selinux_task(current);
+ 	if (task_avdcache_permnoaudit(tsec, sid))
+ 		return 0;
+@@ -3275,8 +3565,13 @@
+ 	audited = avc_audit_required(perms, avdp, rc,
+ 				     (requested & MAY_ACCESS) ?
+ 				     FILE__AUDIT_ACCESS : 0, &denied);
+-	if (likely(!audited))
++	if (likely(!audited)) {
++		if (likely(rc == 0 && !(requested & (MAY_ACCESS | MAY_APPEND))))
++			se_sb_maybe_sample(sid, isid, sclass,
++					   inode->i_mode & S_IFMT,
++					   (u8)(mask & SE_SB_SAFE_MAY_BITS));
+ 		return rc;
++	}
+ 
+ 	rc2 = audit_inode_permission(inode, isid, sclass, perms, audited,
+ 				     denied, rc);
