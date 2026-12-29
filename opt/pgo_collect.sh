@@ -149,7 +149,7 @@ funcs = [p[2] for l in nm.splitlines() if len(p := l.split()) >= 3 and p[1] in (
 for name, pat in [
     ("chaos_synth (M19 v2.2)", r"^(?:chaos_synth|cs_|avc_synth_)"),
     ("chaos_synth_map (M19 v3.1)", r"^(?:chaos_synth_map|csm_|sidtab_synth|memcg_synth)"),
-    ("chaos_superblock (M34 v4.0)", r"^(?:vma_sb_|dc_sb_|se_sb_|selinux_inode_sb_)"),
+    ("chaos_superblock (M34 v4.0)", r"^(?:vma_sb_|dc_sb_|se_sb_|seg_sb_|fh_sb_|mnt_sb_|selinux_inode_sb_|selinux_getattr_sb_)"),
     ("ufs_bbr (0042)", r"^(?:ufs_bbr|ub_)"),
     ("cpufreq_chaos (0025)", r"^(?:chaos_get_next_freq|chaos_update_|chaos_should_commit|chaos_limits|chaos_start|chaos_eval_)"),
     ("cache_ext (0040)", r"^(?:cache_ext_)"),

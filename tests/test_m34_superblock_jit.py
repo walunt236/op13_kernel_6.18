@@ -127,6 +127,52 @@ class TestM34SuperblockPatch(unittest.TestCase):
         ):
             self.assertIn(sym, self.text)
 
+    def test_consumer_4_selinux_getattr_sb(self):
+        for sym in (
+            "DEFINE_STATIC_CALL_RET0(chaos_sb_selinux_getattr_sc, selinux_getattr_sb_stub);",
+            "CHAOS_SB_DEFINE(selinux_getattr_sb, CHAOS_SB_DISPATCH_STATIC_CALL",
+            "seg_sb_build_lock",
+            "selinux_getattr_sb_invalidate();",
+            "FILE__GETATTR, 0, &avd) != 0",
+            "(FILE__GETATTR & ~avd.allowed) != 0",
+            "seg_sb_bench_isec",
+        ):
+            self.assertIn(sym, self.text)
+
+    def test_consumer_5_futex_hash_sb(self):
+        for sym in (
+            "CHAOS_SB_DEFINE(futex_hash_sb, CHAOS_SB_DISPATCH_RCU",
+            "fh_sb_build_lock",
+            "fh_sb_invalidate_fph(fph);",
+            "fh_sb_validate",
+            "offsetof(struct futex_private_hash, mm)",
+            "offsetof(struct futex_private_hash, hash_mask)",
+            "BUILD_BUG_ON(sizeof(struct futex_private_hash) > U16_MAX)",
+            "bool from_mm = !fph;",
+        ):
+            self.assertIn(sym, self.text)
+        # Invalidation hooked in both __futex_pivot_hash() and futex_hash_free()
+        self.assertGreaterEqual(self.text.count("fh_sb_invalidate_fph(fph);"), 2)
+
+    def test_consumer_6_vfs_mnt_sb(self):
+        for sym in (
+            "CHAOS_SB_DEFINE(vfs_mnt_sb, CHAOS_SB_DISPATCH_RCU",
+            "mnt_sb_build_lock",
+            "mnt_sb_invalidate_mnt(mnt);",
+            "mnt_sb_validate",
+            "offsetof(struct mount, mnt_hash.pprev)",
+            "offsetof(struct mount, mnt_mountpoint)",
+            "offsetof(struct mount, mnt_parent)",
+            "BUILD_BUG_ON(sizeof(struct mount) > U16_MAX)",
+        ):
+            self.assertIn(sym, self.text)
+        # Invalidation hooked in __umount_mnt(), mnt_change_mountpoint(), and free_vfsmnt()
+        self.assertGreaterEqual(self.text.count("mnt_sb_invalidate_mnt(mnt);"), 3)
+        # __lookup_mnt must guard chaos_sb_call_rcu inside explicit rcu_read_lock()
+        lm_sec = self.text.split("struct mount *__lookup_mnt(", 1)[1][:500]
+        self.assertIn("rcu_read_lock();", lm_sec)
+        self.assertIn("rcu_read_unlock();", lm_sec)
+
 
 class TestM34CoexistenceAndDaemon(unittest.TestCase):
     def test_pgo_collect_pauses_jit_and_restores_on_exit(self):

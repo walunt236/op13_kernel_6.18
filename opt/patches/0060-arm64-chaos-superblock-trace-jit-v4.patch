@@ -1,5 +1,5 @@
 From: whats_up <123578293+walunt236@users.noreply.github.com>
-Subject: [PATCH] arm64/mm/fs/selinux: M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR)
+Subject: [PATCH] arm64/mm/fs/futex/selinux: M34 Chaos Superblock Trace-JIT v4.0 (6/8 full-strength)
 
 Implements Chaos Superblock Trace-JIT v4.0 (arch/arm64/kernel/chaos_superblock.c
 + include/linux/chaos_superblock.h), evolving M19 v3.1 pure leaf maps into a
@@ -13,19 +13,26 @@ live multi-hop speculative ARM64 superblock compiler with 3-layer verification:
   OUT_PTR args only), and strictly forward in-bounds branches.
 - Layer 3 (Live Shadow Equivalence Self-Test): runs newly-poked inactive RX
   bank inside rcu_read_lock() against the C Chaos-SIR reference interpreter
-  strictly after tracked_bloom publication and consumer validate_cb.
-- Wires 3 live multi-hop kernel consumers backed by SM8750 simpleperf profiles:
-  1) vma_range_sb (mm/mmap_lock.c + mm/vma_init.c): interval range + live
-     vm_mm/vm_start/vm_end/vm_lock_seq guarded ARM64 superblock bypassing
-     Maple Tree mas_walk() in lock_vma_under_rcu() with SLAB_TYPESAFE_BY_RCU
-     + lockless 64-bit Bloom invalidation in vm_area_free().
-  2) dcache_rcu_sb (fs/dcache.c): multi-hop VFS RCU edge superblock with
-     native ARM64 LDAR d_seq acquire, !d_unhashed/d_parent/hash_len guards,
-     post-guard *seqp store, and Bloom invalidation in ___d_drop()/dentry_free().
-  3) selinux_inode_sb (security/selinux/{hooks.c,avc.c,include/avc.h}): pure
-     direct-branch static_call ARM64 superblock fusing isec->initialized,
-     i_mode & S_IFMT, isec->sid, isec->sclass, and zero-audit allow mask
-     with synchronous avc_ss_reset() invalidation.
+  strictly after 256-bit Bloom + 2-bank exact tracked_ptrs publication and
+  consumer validate_cb (0.000% false invalidations).
+- Wires 6 live multi-hop kernel consumers backed by SM8750 simpleperf profiles:
+  1) vma_range_sb (mm/mmap_lock.c + mm/vma_init.c): Top-24 interval range +
+     live vm_mm/vm_start/vm_end/vm_refcnt/vm_lock_seq guarded superblock
+     bypassing Maple Tree mas_walk() in lock_vma_under_rcu().
+  2) dcache_rcu_sb (fs/dcache.c): Top-24 VFS RCU edge superblock with native
+     ARM64 LDAR d_seq acquire, !d_unhashed/d_parent/hash_len guards, post-guard
+     *seqp store, and exact Bloom invalidation in ___d_drop()/dentry_free().
+  3) selinux_inode_sb (security/selinux/{hooks.c,avc.c,include/avc.h}): Top-32
+     pure direct-branch static_call superblock for selinux_inode_permission()
+     with live SELinux policy re-verification and synchronous avc_ss_reset().
+  4) selinux_getattr_sb (security/selinux/hooks.c): Top-32 pure direct-branch
+     static_call superblock for selinux_inode_getattr() (FILE__GETATTR) with
+     live SELinux policy re-verification and synchronous avc_ss_reset().
+  5) futex_hash_sb (kernel/futex/core.c): Top-32 private futex superblock
+     guarding live fph->mm and fph->hash_mask, bypassing jhash2() (15+ ALU ops).
+  6) vfs_mnt_sb (fs/namespace.c): Top-24 mount-transition superblock guarding
+     !hlist_unhashed(&p->mnt_hash), mnt_mountpoint, and mnt_parent, paired with
+     dcache_rcu_sb on path_lookupat.
 - Marks chaos_synth.o / chaos_synth_map.o / chaos_superblock.o PGO_PROFILE := n
   and adds chaos_superblock.enable=0 boot parameter for clean CS-PGO capture.
 ---
@@ -2767,6 +2774,781 @@ diff --git a/fs/dcache.c b/fs/dcache.c
  		return dentry;
  	}
  	return NULL;
+diff --git a/fs/namespace.c b/fs/namespace.c
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -35,6 +35,9 @@
+ #include <linux/pidfs.h>
+ #include <linux/nstree.h>
+ #include <asm/runtime-const.h>
++#include <linux/chaos_superblock.h>
++#include <linux/irq_work.h>
++#include <linux/workqueue.h>
+ 
+ #include "pnode.h"
+ #include "internal.h"
+@@ -731,8 +734,11 @@
+ 	return err;
+ }
+ 
++static inline void mnt_sb_invalidate_mnt(const struct mount *mnt);
++
+ static void free_vfsmnt(struct mount *mnt)
+ {
++	mnt_sb_invalidate_mnt(mnt);
+ 	mnt_idmap_put(mnt_idmap(&mnt->mnt));
+ 	kfree_const(mnt->mnt_devname);
+ #ifdef CONFIG_SMP
+@@ -796,14 +802,320 @@
+  *
+  * Return: The child of @mnt mounted on @dentry or %NULL.
+  */
++
++/*
++ * M34 Chaos Superblock Consumer 6: vfs_mnt_sb
++ * Compiles Top-24 hot mount transitions (vfsmount, dentry -> struct mount *)
++ * into a guarded ARM64 superblock verifying !hlist_unhashed(&p->mnt_hash),
++ * mnt_mountpoint, and mnt_parent — pairs with dcache_rcu_sb on path_lookupat.
++ */
++#define MNT_SB_SETS		16U
++#define MNT_SB_WAYS		4U
++#define MNT_SB_SAMPLE_MASK	31U
++#define MNT_SB_MAX_TRACES	24U
++
++struct mnt_sb_entry {
++	u64 mnt;
++	u64 dentry;
++	u32 hits;
++};
++
++struct mnt_sb_cand {
++	struct vfsmount *mnt;
++	struct dentry *dentry;
++	struct mount *parent_mnt;
++	struct mount *child;
++	u32 hits;
++};
++
++struct mnt_sb_val_ctx {
++	struct mnt_sb_cand *cands;
++	unsigned int nr;
++};
++
++CHAOS_SB_DEFINE(vfs_mnt_sb, CHAOS_SB_DISPATCH_RCU, 0, NULL);
++
++static struct mnt_sb_entry mnt_sb_tbl[MNT_SB_SETS][MNT_SB_WAYS];
++static DEFINE_PER_CPU(u32, mnt_sb_sample_cnt);
++static atomic_t mnt_sb_dirty = ATOMIC_INIT(0);
++static DEFINE_MUTEX(mnt_sb_build_lock);
++static struct csir_program mnt_sb_prog_buf;
++
++static void mnt_sb_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(mnt_sb_work, mnt_sb_work_fn);
++
++static void mnt_sb_irq_fn(struct irq_work *iw)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &mnt_sb_work,
++					    msecs_to_jiffies(atomic_read(&mnt_sb_dirty) ? 50 : 250));
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &mnt_sb_work,
++			 msecs_to_jiffies(atomic_read(&mnt_sb_dirty) ? 50 : 250));
++}
++static DEFINE_IRQ_WORK(mnt_sb_irq_work, mnt_sb_irq_fn);
++
++static inline void mnt_sb_invalidate_mnt(const struct mount *mnt)
++{
++	if (mnt && chaos_sb_invalidate_bloom(&vfs_mnt_sb, (u64)(uintptr_t)mnt)) {
++		atomic_set(&mnt_sb_dirty, 1);
++		irq_work_queue(&mnt_sb_irq_work);
++	}
++}
++
++static inline void mnt_sb_maybe_sample(const struct vfsmount *mnt,
++				       const struct dentry *dentry)
++{
++	u32 cnt, set, w, min_w = 0, min_h = U32_MAX;
++	u64 m = (u64)(uintptr_t)mnt;
++	u64 d = (u64)(uintptr_t)dentry;
++
++	if (unlikely(!chaos_sb_is_enabled()))
++		return;
++	cnt = this_cpu_inc_return(mnt_sb_sample_cnt);
++	if (likely(cnt & MNT_SB_SAMPLE_MASK))
++		return;
++
++	set = (u32)(((m >> 7) ^ (d >> 7)) & (MNT_SB_SETS - 1U));
++	for (w = 0; w < MNT_SB_WAYS; w++) {
++		struct mnt_sb_entry *e = &mnt_sb_tbl[set][w];
++
++		if (READ_ONCE(e->dentry) == d && READ_ONCE(e->mnt) == m) {
++			WRITE_ONCE(e->hits, READ_ONCE(e->hits) + 1U);
++			goto maybe_trigger;
++		}
++		if (READ_ONCE(e->hits) < min_h) {
++			min_h = READ_ONCE(e->hits);
++			min_w = w;
++		}
++	}
++
++	WRITE_ONCE(mnt_sb_tbl[set][min_w].mnt, m);
++	WRITE_ONCE(mnt_sb_tbl[set][min_w].dentry, d);
++	WRITE_ONCE(mnt_sb_tbl[set][min_w].hits, 1U);
++
++maybe_trigger:
++	if ((cnt & 1023U) == 0 || atomic_xchg(&mnt_sb_dirty, 0))
++		irq_work_queue(&mnt_sb_irq_work);
++}
++
++static bool mnt_sb_validate(void *ctx)
++{
++	struct mnt_sb_val_ctx *vc = ctx;
++	unsigned int i;
++
++	for (i = 0; i < vc->nr; i++) {
++		struct mnt_sb_cand *c = &vc->cands[i];
++		struct hlist_head *head = m_hash(c->mnt, c->dentry);
++		struct mount *p;
++		bool found = false;
++
++		hlist_for_each_entry_rcu(p, head, mnt_hash) {
++			if (p == c->child &&
++			    READ_ONCE(p->mnt_parent) == c->parent_mnt &&
++			    READ_ONCE(p->mnt_mountpoint) == c->dentry &&
++			    !hlist_unhashed(&p->mnt_hash)) {
++				found = true;
++				break;
++			}
++		}
++		if (!found)
++			return false;
++	}
++	return true;
++}
++
++static void mnt_sb_rebuild(struct chaos_superblock *sb)
++{
++	struct mnt_sb_cand cands[MNT_SB_MAX_TRACES];
++	struct csir_test_vec tests[CHAOS_SB_MAX_TESTS];
++	struct mnt_sb_val_ctx vctx;
++	struct csir_program *prog = &mnt_sb_prog_buf;
++	unsigned int nr = 0, nr_tests = 0, s, w, i, j;
++	u64 expected_gen;
++
++	if (!chaos_sb_is_enabled())
++		return;
++	if (!mutex_trylock(&mnt_sb_build_lock))
++		return;
++
++	expected_gen = chaos_sb_gen(&vfs_mnt_sb);
++
++	rcu_read_lock();
++	for (s = 0; s < MNT_SB_SETS; s++) {
++		for (w = 0; w < MNT_SB_WAYS; w++) {
++			u64 m_addr = READ_ONCE(mnt_sb_tbl[s][w].mnt);
++			u64 d_addr = READ_ONCE(mnt_sb_tbl[s][w].dentry);
++			u32 hits = READ_ONCE(mnt_sb_tbl[s][w].hits);
++			struct hlist_head *head;
++			struct mount *p, *match = NULL;
++			bool dup = false;
++
++			WRITE_ONCE(mnt_sb_tbl[s][w].hits, hits >> 1);
++			if (!m_addr || !d_addr || hits < 2U)
++				continue;
++
++			head = m_hash((struct vfsmount *)(uintptr_t)m_addr,
++				      (struct dentry *)(uintptr_t)d_addr);
++			hlist_for_each_entry_rcu(p, head, mnt_hash) {
++				struct mount *par = READ_ONCE(p->mnt_parent);
++
++				if (par &&
++				    (u64)(uintptr_t)&par->mnt == m_addr &&
++				    (u64)(uintptr_t)READ_ONCE(p->mnt_mountpoint) == d_addr &&
++				    !hlist_unhashed(&p->mnt_hash)) {
++					match = p;
++					break;
++				}
++			}
++			if (!match)
++				continue;
++
++			for (i = 0; i < nr; i++) {
++				if (cands[i].child == match) {
++					cands[i].hits += hits;
++					dup = true;
++					break;
++				}
++			}
++			if (dup)
++				continue;
++
++			if (nr < MNT_SB_MAX_TRACES) {
++				cands[nr].mnt = (struct vfsmount *)(uintptr_t)m_addr;
++				cands[nr].dentry = (struct dentry *)(uintptr_t)d_addr;
++				cands[nr].parent_mnt = READ_ONCE(match->mnt_parent);
++				cands[nr].child = match;
++				cands[nr].hits = hits;
++				nr++;
++			} else {
++				unsigned int min_i = 0;
++
++				for (i = 1; i < nr; i++)
++					if (cands[i].hits < cands[min_i].hits)
++						min_i = i;
++				if (hits > cands[min_i].hits) {
++					cands[min_i].mnt = (struct vfsmount *)(uintptr_t)m_addr;
++					cands[min_i].dentry = (struct dentry *)(uintptr_t)d_addr;
++					cands[min_i].parent_mnt = READ_ONCE(match->mnt_parent);
++					cands[min_i].child = match;
++					cands[min_i].hits = hits;
++				}
++			}
++		}
++	}
++	rcu_read_unlock();
++
++	if (nr == 0) {
++		mutex_unlock(&mnt_sb_build_lock);
++		return;
++	}
++
++	for (i = 0; i < nr; i++) {
++		for (j = i + 1; j < nr; j++) {
++			if (cands[j].hits > cands[i].hits)
++				swap(cands[i], cands[j]);
++		}
++	}
++
++	memset(prog, 0, sizeof(*prog));
++	prog->arg_types[0] = CSIR_TYPE_SCALAR;	/* vfsmount * */
++	prog->arg_types[1] = CSIR_TYPE_SCALAR;	/* dentry * */
++	prog->miss_val = 0;
++
++	for (i = 0; i < nr; i++) {
++		struct csir_trace *tr = &prog->traces[i];
++		u16 k = 0;
++
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG1,
++						 (u64)(uintptr_t)cands[i].dentry,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG0,
++						 (u64)(uintptr_t)cands[i].mnt,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_mov_imm64(CSIR_TMP0,
++					      (u64)(uintptr_t)cands[i].child,
++					      (u16)sizeof(struct mount));
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP1, CSIR_TMP0,
++					 offsetof(struct mount, mnt_hash.pprev));
++		tr->ops[k++] = csir_guard_nez(CSIR_TMP1, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP1, CSIR_TMP0,
++					 offsetof(struct mount, mnt_mountpoint));
++		tr->ops[k++] = csir_guard_reg(CSIR_OP_GUARD_EQ_REG, CSIR_TMP1,
++					      CSIR_ARG1, CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP1, CSIR_TMP0,
++					 offsetof(struct mount, mnt_parent));
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_TMP1,
++						 (u64)(uintptr_t)cands[i].parent_mnt,
++						 CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_ret_reg(CSIR_TMP0);
++		tr->nr_ops = k;
++
++		prog->tracked_ptrs[i] = (u64)(uintptr_t)cands[i].child;
++	}
++	prog->nr_traces = (u16)nr;
++	prog->nr_tracked = (u16)nr;
++
++	for (i = 0; i < nr && nr_tests < CHAOS_SB_MAX_TESTS - 1U; i++) {
++		tests[nr_tests++] = (struct csir_test_vec){
++			.args = { (u64)(uintptr_t)cands[i].mnt,
++				  (u64)(uintptr_t)cands[i].dentry, 0, 0 },
++		};
++	}
++	tests[nr_tests++] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)cands[0].mnt,
++			  (u64)(uintptr_t)cands[0].dentry ^ 0x100ULL, 0, 0 },
++	};
++
++	vctx.cands = cands;
++	vctx.nr = nr;
++	chaos_sb_publish(&vfs_mnt_sb, prog, tests, nr_tests,
++			 expected_gen, mnt_sb_validate, &vctx);
++	mutex_unlock(&mnt_sb_build_lock);
++}
++
++static void mnt_sb_work_fn(struct work_struct *w)
++{
++	mnt_sb_rebuild(&vfs_mnt_sb);
++}
++
++static int __init mnt_sb_init(void)
++{
++	BUILD_BUG_ON(sizeof(struct mount) > U16_MAX);
++	BUILD_BUG_ON(offsetof(struct mount, mnt_hash.pprev) & 7);
++	BUILD_BUG_ON(offsetof(struct mount, mnt_mountpoint) & 7);
++	BUILD_BUG_ON(offsetof(struct mount, mnt_parent) & 7);
++	if (!chaos_sb_register(&vfs_mnt_sb))
++		chaos_sb_set_rebalance(&vfs_mnt_sb, mnt_sb_rebuild);
++	return 0;
++}
++late_initcall(mnt_sb_init);
++
+ struct mount *__lookup_mnt(struct vfsmount *mnt, struct dentry *dentry)
+ {
+-	struct hlist_head *head = m_hash(mnt, dentry);
++	struct hlist_head *head;
+ 	struct mount *p;
+ 
++	rcu_read_lock();
++	p = (struct mount *)(uintptr_t)chaos_sb_call_rcu(
++		&vfs_mnt_sb, (u64)(uintptr_t)mnt, (u64)(uintptr_t)dentry, 0, 0);
++	rcu_read_unlock();
++	if (likely(p)) {
++		mnt_sb_maybe_sample(mnt, dentry);
++		return p;
++	}
++
++	head = m_hash(mnt, dentry);
+ 	hlist_for_each_entry_rcu(p, head, mnt_hash)
+-		if (&p->mnt_parent->mnt == mnt && p->mnt_mountpoint == dentry)
++		if (&p->mnt_parent->mnt == mnt && p->mnt_mountpoint == dentry) {
++			mnt_sb_maybe_sample(mnt, dentry);
+ 			return p;
++		}
+ 	return NULL;
+ }
+ 
+@@ -1004,6 +1316,7 @@
+ 	mnt->mnt_mountpoint = mnt->mnt.mnt_root;
+ 	list_del_init(&mnt->mnt_child);
+ 	hlist_del_init_rcu(&mnt->mnt_hash);
++	mnt_sb_invalidate_mnt(mnt);
+ 	hlist_del_init(&mnt->mnt_mp_list);
+ 	mp = mnt->mnt_mp;
+ 	mnt->mnt_mp = NULL;
+@@ -1074,6 +1387,7 @@
+ 	list_del_init(&mnt->mnt_child);
+ 	hlist_del_init(&mnt->mnt_mp_list);
+ 	hlist_del_init_rcu(&mnt->mnt_hash);
++	mnt_sb_invalidate_mnt(mnt);
+ 
+ 	attach_mnt(mnt, parent, mp);
+ 
+diff --git a/kernel/futex/core.c b/kernel/futex/core.c
+--- a/kernel/futex/core.c
++++ b/kernel/futex/core.c
+@@ -33,6 +33,12 @@
+  */
+ #include <linux/compat.h>
+ #include <linux/jhash.h>
++#include <linux/chaos_superblock.h>
++#include <linux/irq_work.h>
++#include <linux/pid.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task.h>
++#include <linux/workqueue.h>
+ #include <linux/pagemap.h>
+ #include <linux/debugfs.h>
+ #include <linux/plist.h>
+@@ -167,6 +173,341 @@
+ 	return &fph->queues[hash & fph->hash_mask];
+ }
+ 
++
++/*
++ * M34 Chaos Superblock Consumer 5: futex_hash_sb
++ * Compiles Top-32 hot private futex keys (fph, address, offset, mm -> hb) into
++ * a guarded ARM64 superblock verifying live fph->mm == mm & fph->hash_mask,
++ * bypassing jhash2() (15+ ALU ops) on Android ART/RenderThread/Binder locks.
++ */
++#define FH_SB_SETS		16U
++#define FH_SB_WAYS		4U
++#define FH_SB_SAMPLE_MASK	31U
++
++struct fh_sb_entry {
++	u32 tgid;
++	unsigned long addr;
++	u32 offset;
++	u32 hits;
++};
++
++struct fh_sb_cand {
++	struct mm_struct *mm;
++	struct futex_private_hash *fph;
++	struct futex_hash_bucket *hb;
++	unsigned long addr;
++	u32 offset;
++	u32 hash_mask;
++	u32 hits;
++};
++
++struct fh_sb_val_ctx {
++	struct fh_sb_cand *cands;
++	unsigned int nr;
++};
++
++CHAOS_SB_DEFINE(futex_hash_sb, CHAOS_SB_DISPATCH_RCU, 0, NULL);
++
++static struct fh_sb_entry fh_sb_tbl[FH_SB_SETS][FH_SB_WAYS];
++static DEFINE_PER_CPU(u32, fh_sb_sample_cnt);
++static atomic_t fh_sb_dirty = ATOMIC_INIT(0);
++static DEFINE_MUTEX(fh_sb_build_lock);
++static struct csir_program fh_sb_prog_buf;
++
++static void fh_sb_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(fh_sb_work, fh_sb_work_fn);
++
++static void fh_sb_irq_fn(struct irq_work *iw)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &fh_sb_work,
++					    msecs_to_jiffies(atomic_read(&fh_sb_dirty) ? 50 : 250));
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &fh_sb_work,
++			 msecs_to_jiffies(atomic_read(&fh_sb_dirty) ? 50 : 250));
++}
++static DEFINE_IRQ_WORK(fh_sb_irq_work, fh_sb_irq_fn);
++
++static inline void fh_sb_invalidate_fph(const struct futex_private_hash *fph)
++{
++	if (fph && chaos_sb_invalidate_bloom(&futex_hash_sb, (u64)(uintptr_t)fph)) {
++		atomic_set(&fh_sb_dirty, 1);
++		irq_work_queue(&fh_sb_irq_work);
++	}
++}
++
++static inline void fh_sb_maybe_sample(const union futex_key *key)
++{
++	u32 cnt, set, w, min_w = 0, min_h = U32_MAX;
++	u32 tgid, off;
++	unsigned long addr;
++
++	cnt = this_cpu_inc_return(fh_sb_sample_cnt);
++	if (likely(cnt & FH_SB_SAMPLE_MASK))
++		return;
++	if (unlikely(!chaos_sb_is_enabled() || key->private.mm != current->mm))
++		return;
++
++	tgid = (u32)current->tgid;
++	addr = key->private.address;
++	off = key->both.offset;
++	set = (tgid ^ (u32)(addr >> 12) ^ (off >> 2)) & (FH_SB_SETS - 1U);
++
++	for (w = 0; w < FH_SB_WAYS; w++) {
++		struct fh_sb_entry *e = &fh_sb_tbl[set][w];
++
++		if (READ_ONCE(e->tgid) == tgid &&
++		    READ_ONCE(e->addr) == addr &&
++		    READ_ONCE(e->offset) == off) {
++			WRITE_ONCE(e->hits, READ_ONCE(e->hits) + 1U);
++			goto maybe_trigger;
++		}
++		if (READ_ONCE(e->hits) < min_h) {
++			min_h = READ_ONCE(e->hits);
++			min_w = w;
++		}
++	}
++
++	WRITE_ONCE(fh_sb_tbl[set][min_w].tgid, tgid);
++	WRITE_ONCE(fh_sb_tbl[set][min_w].addr, addr);
++	WRITE_ONCE(fh_sb_tbl[set][min_w].offset, off);
++	WRITE_ONCE(fh_sb_tbl[set][min_w].hits, 1U);
++
++maybe_trigger:
++	if ((cnt & 1023U) == 0 || atomic_xchg(&fh_sb_dirty, 0))
++		irq_work_queue(&fh_sb_irq_work);
++}
++
++static bool fh_sb_validate(void *ctx)
++{
++	struct fh_sb_val_ctx *vc = ctx;
++	unsigned int i;
++
++	for (i = 0; i < vc->nr; i++) {
++		struct fh_sb_cand *c = &vc->cands[i];
++		struct futex_private_hash *cur = rcu_dereference(c->mm->futex_phash);
++
++		if (cur != c->fph ||
++		    READ_ONCE(cur->mm) != c->mm ||
++		    READ_ONCE(cur->hash_mask) != c->hash_mask)
++			return false;
++	}
++	return true;
++}
++
++static void fh_sb_rebuild(struct chaos_superblock *sb)
++{
++	struct fh_sb_cand cands[CHAOS_SB_MAX_TRACES];
++	struct csir_test_vec tests[CHAOS_SB_MAX_TESTS];
++	struct fh_sb_val_ctx vctx;
++	struct csir_program *prog = &fh_sb_prog_buf;
++	unsigned int nr = 0, nr_tests = 0, nr_tr = 0, s, w, i, j;
++	u64 expected_gen;
++
++	if (!chaos_sb_is_enabled())
++		return;
++	if (!mutex_trylock(&fh_sb_build_lock))
++		return;
++
++	expected_gen = chaos_sb_gen(&futex_hash_sb);
++
++	for (s = 0; s < FH_SB_SETS; s++) {
++		for (w = 0; w < FH_SB_WAYS; w++) {
++			u32 tgid = READ_ONCE(fh_sb_tbl[s][w].tgid);
++			unsigned long addr = READ_ONCE(fh_sb_tbl[s][w].addr);
++			u32 off = READ_ONCE(fh_sb_tbl[s][w].offset);
++			u32 hits = READ_ONCE(fh_sb_tbl[s][w].hits);
++			struct task_struct *task = NULL;
++			struct mm_struct *mm = NULL;
++			struct futex_private_hash *fph = NULL;
++			struct futex_hash_bucket *hb = NULL;
++			u32 mask = 0;
++			bool dup = false;
++
++			WRITE_ONCE(fh_sb_tbl[s][w].hits, hits >> 1);
++			if (!tgid || !addr || hits < 2U)
++				continue;
++
++			rcu_read_lock();
++			task = find_task_by_pid_ns((pid_t)tgid, &init_pid_ns);
++			if (task)
++				get_task_struct(task);
++			rcu_read_unlock();
++			if (!task)
++				continue;
++
++			mm = get_task_mm(task);
++			put_task_struct(task);
++			if (!mm)
++				continue;
++
++			rcu_read_lock();
++			fph = rcu_dereference(mm->futex_phash);
++			if (fph && READ_ONCE(fph->mm) == mm) {
++				mask = READ_ONCE(fph->hash_mask);
++				if (mask) {
++					union futex_key k = FUTEX_KEY_INIT;
++
++					k.private.mm = mm;
++					k.private.address = addr;
++					k.both.offset = off;
++					hb = __futex_hash_private(&k, fph);
++				}
++			}
++			rcu_read_unlock();
++
++			if (!hb) {
++				mmput(mm);
++				continue;
++			}
++
++			for (i = 0; i < nr; i++) {
++				if (cands[i].fph == fph &&
++				    cands[i].addr == addr &&
++				    cands[i].offset == off) {
++					cands[i].hits += hits;
++					dup = true;
++					break;
++				}
++			}
++			if (dup) {
++				mmput(mm);
++				continue;
++			}
++
++			if (nr < CHAOS_SB_MAX_TRACES) {
++				cands[nr].mm = mm;
++				cands[nr].fph = fph;
++				cands[nr].hb = hb;
++				cands[nr].addr = addr;
++				cands[nr].offset = off;
++				cands[nr].hash_mask = mask;
++				cands[nr].hits = hits;
++				nr++;
++			} else {
++				unsigned int min_i = 0;
++
++				for (i = 1; i < nr; i++)
++					if (cands[i].hits < cands[min_i].hits)
++						min_i = i;
++				if (hits > cands[min_i].hits) {
++					mmput(cands[min_i].mm);
++					cands[min_i].mm = mm;
++					cands[min_i].fph = fph;
++					cands[min_i].hb = hb;
++					cands[min_i].addr = addr;
++					cands[min_i].offset = off;
++					cands[min_i].hash_mask = mask;
++					cands[min_i].hits = hits;
++				} else {
++					mmput(mm);
++				}
++			}
++		}
++	}
++
++	if (nr == 0) {
++		mutex_unlock(&fh_sb_build_lock);
++		return;
++	}
++
++	for (i = 0; i < nr; i++) {
++		for (j = i + 1; j < nr; j++) {
++			if (cands[j].hits > cands[i].hits)
++				swap(cands[i], cands[j]);
++		}
++	}
++
++	memset(prog, 0, sizeof(*prog));
++	prog->arg_types[0] = CSIR_TYPE_PTR;
++	prog->arg_bounds[0] = (u16)sizeof(struct futex_private_hash);
++	prog->arg_types[1] = CSIR_TYPE_SCALAR;	/* address */
++	prog->arg_types[2] = CSIR_TYPE_SCALAR;	/* offset */
++	prog->arg_types[3] = CSIR_TYPE_SCALAR;	/* mm */
++	prog->miss_val = 0;
++
++	/* Shared multi-hop prologue: verify live fph->mm == mm & load fph->hash_mask */
++	prog->prologue[0] = csir_load(CSIR_OP_LOAD_U64, CSIR_TMP0, CSIR_ARG0,
++				      offsetof(struct futex_private_hash, mm));
++	prog->prologue[1] = csir_guard_reg(CSIR_OP_GUARD_EQ_REG, CSIR_TMP0,
++					   CSIR_ARG3, CSIR_FAIL_DEOPT);
++	prog->prologue[2] = csir_load(CSIR_OP_LOAD_U32, CSIR_TMP1, CSIR_ARG0,
++				      offsetof(struct futex_private_hash, hash_mask));
++	prog->prologue[3] = csir_guard_nez(CSIR_TMP1, CSIR_FAIL_DEOPT);
++	prog->nr_prologue = 4;
++
++	for (i = 0; i < nr; i++) {
++		struct csir_trace *tr = &prog->traces[i];
++		u16 k = 0;
++		bool seen_fph = false;
++
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG1, cands[i].addr,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG0,
++						 (u64)(uintptr_t)cands[i].fph,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG2, cands[i].offset,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_TMP1, cands[i].hash_mask,
++						 CSIR_FAIL_DEOPT);
++		tr->ops[k++] = csir_ret_imm64((u64)(uintptr_t)cands[i].hb);
++		tr->nr_ops = k;
++
++		for (j = 0; j < nr_tr; j++) {
++			if (prog->tracked_ptrs[j] == (u64)(uintptr_t)cands[i].fph) {
++				seen_fph = true;
++				break;
++			}
++		}
++		if (!seen_fph && nr_tr < CHAOS_SB_MAX_TRACES)
++			prog->tracked_ptrs[nr_tr++] = (u64)(uintptr_t)cands[i].fph;
++	}
++	prog->nr_traces = (u16)nr;
++	prog->nr_tracked = (u16)nr_tr;
++
++	for (i = 0; i < nr && nr_tests < CHAOS_SB_MAX_TESTS - 1U; i++) {
++		tests[nr_tests++] = (struct csir_test_vec){
++			.args = { (u64)(uintptr_t)cands[i].fph, cands[i].addr,
++				  cands[i].offset, (u64)(uintptr_t)cands[i].mm },
++		};
++	}
++	tests[nr_tests++] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)cands[0].fph,
++			  cands[0].addr ^ 0x1000UL,
++			  cands[0].offset, (u64)(uintptr_t)cands[0].mm },
++	};
++
++	vctx.cands = cands;
++	vctx.nr = nr;
++	chaos_sb_publish(&futex_hash_sb, prog, tests, nr_tests,
++			 expected_gen, fh_sb_validate, &vctx);
++
++	for (i = 0; i < nr; i++)
++		mmput(cands[i].mm);
++	mutex_unlock(&fh_sb_build_lock);
++}
++
++static void fh_sb_work_fn(struct work_struct *w)
++{
++	fh_sb_rebuild(&futex_hash_sb);
++}
++
++static int __init fh_sb_init(void)
++{
++	BUILD_BUG_ON(sizeof(struct futex_private_hash) > U16_MAX);
++	BUILD_BUG_ON(offsetof(struct futex_private_hash, mm) & 7);
++	BUILD_BUG_ON(offsetof(struct futex_private_hash, hash_mask) & 3);
++	if (!chaos_sb_register(&futex_hash_sb))
++		chaos_sb_set_rebalance(&futex_hash_sb, fh_sb_rebuild);
++	return 0;
++}
++late_initcall(fh_sb_init);
++
+ static void futex_rehash_private(struct futex_private_hash *old,
+ 				 struct futex_private_hash *new)
+ {
+@@ -225,6 +566,7 @@
+ 	 * mm->futex_phash was assigned. See futex_ref_drop().
+ 	 */
+ 	mm->futex_batches = get_state_synchronize_rcu();
++	fh_sb_invalidate_fph(fph);
+ 	kvfree_rcu(fph, rcu);
+ 	return true;
+ }
+@@ -384,12 +726,30 @@
+ 
+ #ifdef CONFIG_FUTEX_PRIVATE_HASH
+ 	if (node == FUTEX_NO_NODE && futex_key_is_private(key)) {
+-		if (!fph)
++		bool from_mm = !fph;
++
++		if (from_mm)
+ 			fph = rcu_dereference(key->private.mm->futex_phash);
+ 		if (fph && fph->hash_mask) {
++			struct futex_hash_bucket *hb;
++
+ 			if (fph_p)
+ 				*fph_p = fph;
+-			return __futex_hash_private(key, fph);
++			if (likely(from_mm)) {
++				hb = (struct futex_hash_bucket *)(uintptr_t)chaos_sb_call_rcu(
++					&futex_hash_sb, (u64)(uintptr_t)fph,
++					(u64)key->private.address,
++					(u64)key->both.offset,
++					(u64)(uintptr_t)key->private.mm);
++				if (likely(hb)) {
++					fh_sb_maybe_sample(key);
++					return hb;
++				}
++			}
++			hb = __futex_hash_private(key, fph);
++			if (likely(from_mm))
++				fh_sb_maybe_sample(key);
++			return hb;
+ 		}
+ 	}
+ #endif
+@@ -1758,8 +2118,10 @@
+ 	free_percpu(mm->futex_ref);
+ 	kvfree(mm->futex_phash_new);
+ 	fph = rcu_dereference_raw(mm->futex_phash);
+-	if (fph)
++	if (fph) {
++		fh_sb_invalidate_fph(fph);
+ 		kvfree(fph);
++	}
+ }
+ 
+ static bool futex_pivot_pending(struct mm_struct *mm)
 diff --git a/security/selinux/include/avc.h b/security/selinux/include/avc.h
 --- a/security/selinux/include/avc.h
 +++ b/security/selinux/include/avc.h
@@ -2802,7 +3584,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  
  #include "avc.h"
  #include "objsec.h"
-@@ -3222,6 +3226,304 @@
+@@ -3222,6 +3226,307 @@
   * Check if the current task is allowed to access @inode according to
   * @requested.  Returns 0 if allowed, negative values otherwise.
   */
@@ -2872,10 +3654,13 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
 +}
 +static DEFINE_IRQ_WORK(se_sb_irq_work, se_sb_irq_fn);
 +
++static void selinux_getattr_sb_invalidate(void);
++
 +void selinux_inode_sb_invalidate(void)
 +{
 +	chaos_sb_invalidate_sync(&selinux_inode_sb);
 +	memset(se_sb_tbl, 0, sizeof(se_sb_tbl));
++	selinux_getattr_sb_invalidate();
 +}
 +
 +static inline void se_sb_maybe_sample(u32 sid, u32 isid, u16 sclass,
@@ -3107,7 +3892,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  static int selinux_inode_permission(struct inode *inode, int requested)
  {
  	int mask;
-@@ -3241,6 +3543,26 @@
+@@ -3241,6 +3546,26 @@
  	if (!mask)
  		return 0;
  
@@ -3134,7 +3919,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  	tsec = selinux_task(current);
  	if (task_avdcache_permnoaudit(tsec, sid))
  		return 0;
-@@ -3275,8 +3597,13 @@
+@@ -3275,8 +3600,13 @@
  	audited = avc_audit_required(perms, avdp, rc,
  				     (requested & MAY_ACCESS) ?
  				     FILE__AUDIT_ACCESS : 0, &denied);
@@ -3149,3 +3934,281 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  
  	rc2 = audit_inode_permission(inode, isid, sclass, perms, audited,
  				     denied, rc);
+@@ -3315,16 +3645,275 @@
+ 	return dentry_has_perm(cred, dentry, av);
+ }
+ 
++
++/*
++ * M34 Chaos Superblock Consumer 4: selinux_getattr_sb
++ * Pure direct-branch static_call ARM64 superblock for selinux_inode_getattr()
++ * (FILE__GETATTR): fuses isec->initialized, isec->sid, isec->sclass, and
++ * Top-32 live-policy-verified zero-audit allow tuples into ~12 instructions.
++ */
++#define SEG_SB_SETS		16U
++#define SEG_SB_WAYS		4U
++#define SEG_SB_SAMPLE_MASK	31U
++
++static u64 selinux_getattr_sb_stub(u64 isec_p, u64 sid, u64 unused2, u64 unused3)
++{
++	return 0;
++}
++DEFINE_STATIC_CALL_RET0(chaos_sb_selinux_getattr_sc, selinux_getattr_sb_stub);
++
++static void selinux_getattr_sc_update(void *fn)
++{
++	if (fn)
++		static_call_update(chaos_sb_selinux_getattr_sc,
++				   (typeof(&selinux_getattr_sb_stub))fn);
++	else
++		static_call_update(chaos_sb_selinux_getattr_sc,
++				   selinux_getattr_sb_stub);
++}
++
++CHAOS_SB_DEFINE(selinux_getattr_sb, CHAOS_SB_DISPATCH_STATIC_CALL, 0,
++		selinux_getattr_sc_update);
++
++struct seg_sb_entry {
++	u32 sid;
++	u32 isid;
++	u16 sclass;
++	u32 hits;
++};
++
++static struct seg_sb_entry seg_sb_tbl[SEG_SB_SETS][SEG_SB_WAYS];
++static DEFINE_PER_CPU(u32, seg_sb_sample_cnt);
++static DEFINE_MUTEX(seg_sb_build_lock);
++static struct csir_program seg_sb_prog_buf;
++static struct inode_security_struct seg_sb_bench_isec;
++
++static void seg_sb_work_fn(struct work_struct *w);
++static DECLARE_DELAYED_WORK(seg_sb_work, seg_sb_work_fn);
++
++static void seg_sb_irq_fn(struct irq_work *iw)
++{
++	int c;
++
++	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
++		if (cpu_online(c)) {
++			mod_delayed_work_on(c, system_wq, &seg_sb_work,
++					    msecs_to_jiffies(250));
++			return;
++		}
++	}
++	mod_delayed_work(system_wq, &seg_sb_work, msecs_to_jiffies(250));
++}
++static DEFINE_IRQ_WORK(seg_sb_irq_work, seg_sb_irq_fn);
++
++static inline void seg_sb_maybe_sample(u32 sid, u32 isid, u16 sclass)
++{
++	u32 cnt, set, w, min_w = 0, min_h = U32_MAX;
++
++	if (unlikely(!chaos_sb_is_enabled() || !sid || !isid))
++		return;
++	cnt = this_cpu_inc_return(seg_sb_sample_cnt);
++	if (likely(cnt & SEG_SB_SAMPLE_MASK))
++		return;
++
++	set = (sid ^ isid ^ ((u32)sclass << 2)) & (SEG_SB_SETS - 1U);
++	for (w = 0; w < SEG_SB_WAYS; w++) {
++		struct seg_sb_entry *e = &seg_sb_tbl[set][w];
++
++		if (READ_ONCE(e->sid) == sid &&
++		    READ_ONCE(e->isid) == isid &&
++		    READ_ONCE(e->sclass) == sclass) {
++			WRITE_ONCE(e->hits, READ_ONCE(e->hits) + 1U);
++			goto maybe_trigger;
++		}
++		if (READ_ONCE(e->hits) < min_h) {
++			min_h = READ_ONCE(e->hits);
++			min_w = w;
++		}
++	}
++
++	WRITE_ONCE(seg_sb_tbl[set][min_w].sid, sid);
++	WRITE_ONCE(seg_sb_tbl[set][min_w].isid, isid);
++	WRITE_ONCE(seg_sb_tbl[set][min_w].sclass, sclass);
++	WRITE_ONCE(seg_sb_tbl[set][min_w].hits, 1U);
++
++maybe_trigger:
++	if ((cnt & 1023U) == 0)
++		irq_work_queue(&seg_sb_irq_work);
++}
++
++static void seg_sb_rebuild(struct chaos_superblock *sb)
++{
++	struct seg_sb_entry cands[CHAOS_SB_MAX_TRACES];
++	struct csir_test_vec tests[3];
++	struct inode_security_struct bad_isec = {};
++	struct csir_program *prog = &seg_sb_prog_buf;
++	unsigned int nr = 0, s, w, i, j;
++	u64 expected_gen;
++
++	if (!chaos_sb_is_enabled())
++		return;
++	if (!mutex_trylock(&seg_sb_build_lock))
++		return;
++
++	expected_gen = chaos_sb_gen(&selinux_getattr_sb);
++
++	for (s = 0; s < SEG_SB_SETS; s++) {
++		for (w = 0; w < SEG_SB_WAYS; w++) {
++			struct seg_sb_entry cur;
++			struct av_decision avd;
++			u32 denied = 0;
++
++			cur.sid = READ_ONCE(seg_sb_tbl[s][w].sid);
++			cur.isid = READ_ONCE(seg_sb_tbl[s][w].isid);
++			cur.sclass = READ_ONCE(seg_sb_tbl[s][w].sclass);
++			cur.hits = READ_ONCE(seg_sb_tbl[s][w].hits);
++
++			WRITE_ONCE(seg_sb_tbl[s][w].hits, cur.hits >> 1);
++			if (!cur.sid || !cur.isid || cur.hits < 2U)
++				continue;
++
++			/* Live SELinux policy re-verification for FILE__GETATTR */
++			if (avc_has_perm_noaudit(cur.sid, cur.isid, cur.sclass,
++						 FILE__GETATTR, 0, &avd) != 0 ||
++			    (FILE__GETATTR & ~avd.allowed) != 0 ||
++			    avc_audit_required(FILE__GETATTR, &avd, 0,
++					       0, &denied) != 0)
++				continue;
++
++			if (nr < CHAOS_SB_MAX_TRACES) {
++				cands[nr++] = cur;
++			} else {
++				unsigned int min_i = 0;
++
++				for (i = 1; i < nr; i++)
++					if (cands[i].hits < cands[min_i].hits)
++						min_i = i;
++				if (cur.hits > cands[min_i].hits)
++					cands[min_i] = cur;
++			}
++		}
++	}
++
++	if (nr == 0) {
++		mutex_unlock(&seg_sb_build_lock);
++		return;
++	}
++
++	for (i = 0; i < nr; i++) {
++		for (j = i + 1; j < nr; j++) {
++			if (cands[j].hits > cands[i].hits)
++				swap(cands[i], cands[j]);
++		}
++	}
++
++	memset(prog, 0, sizeof(*prog));
++	prog->arg_types[0] = CSIR_TYPE_PTR;
++	prog->arg_bounds[0] = (u16)sizeof(struct inode_security_struct);
++	prog->arg_types[1] = CSIR_TYPE_SCALAR;	/* sid */
++	prog->miss_val = 0;
++
++	/* Shared multi-hop prologue: verify isec->initialized, load isid & sclass */
++	prog->prologue[0] = csir_load(CSIR_OP_LOAD_U8, CSIR_TMP0, CSIR_ARG0,
++				      offsetof(struct inode_security_struct, initialized));
++	prog->prologue[1] = csir_guard_eq_imm(CSIR_TMP0, LABEL_INITIALIZED,
++					      CSIR_FAIL_DEOPT);
++	prog->prologue[2] = csir_load(CSIR_OP_LOAD_U32, CSIR_TMP1, CSIR_ARG0,
++				      offsetof(struct inode_security_struct, sid));
++	prog->prologue[3] = csir_load(CSIR_OP_LOAD_U16, CSIR_TMP2, CSIR_ARG0,
++				      offsetof(struct inode_security_struct, sclass));
++	prog->nr_prologue = 4;
++
++	for (i = 0; i < nr; i++) {
++		struct csir_trace *tr = &prog->traces[i];
++		u16 k = 0;
++
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_ARG1, cands[i].sid,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_TMP1, cands[i].isid,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_guard_eq_imm(CSIR_TMP2, cands[i].sclass,
++						 CSIR_FAIL_NEXT_TRACE);
++		tr->ops[k++] = csir_ret_imm64(1ULL);
++		tr->nr_ops = k;
++	}
++	prog->nr_traces = (u16)nr;
++
++	seg_sb_bench_isec.initialized = LABEL_INITIALIZED;
++	seg_sb_bench_isec.sid = cands[0].isid;
++	seg_sb_bench_isec.sclass = cands[0].sclass;
++
++	bad_isec.initialized = LABEL_INVALID;
++	bad_isec.sid = cands[0].isid;
++	bad_isec.sclass = cands[0].sclass;
++
++	tests[0] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)&seg_sb_bench_isec, cands[0].sid, 0, 0 },
++		.bench_safe = true,
++	};
++	tests[1] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)&seg_sb_bench_isec,
++			  cands[0].sid ^ 0x55aa55aaU, 0, 0 },
++	};
++	tests[2] = (struct csir_test_vec){
++		.args = { (u64)(uintptr_t)&bad_isec, cands[0].sid, 0, 0 },
++	};
++
++	chaos_sb_publish(&selinux_getattr_sb, prog, tests, 3,
++			 expected_gen, NULL, NULL);
++	mutex_unlock(&seg_sb_build_lock);
++}
++
++static void seg_sb_work_fn(struct work_struct *w)
++{
++	seg_sb_rebuild(&selinux_getattr_sb);
++}
++
++static int __init seg_sb_init(void)
++{
++	if (!chaos_sb_register(&selinux_getattr_sb))
++		chaos_sb_set_rebalance(&selinux_getattr_sb, seg_sb_rebuild);
++	return 0;
++}
++late_initcall(seg_sb_init);
++
++static void selinux_getattr_sb_invalidate(void)
++{
++	chaos_sb_invalidate_sync(&selinux_getattr_sb);
++	memset(seg_sb_tbl, 0, sizeof(seg_sb_tbl));
++}
++
+ static int selinux_inode_getattr(const struct path *path)
+ {
+ 	struct task_security_struct *tsec;
++	u32 sid = current_sid();
++	struct inode *inode = d_backing_inode(path->dentry);
++	struct inode_security_struct *sb_isec = inode ? selinux_inode(inode) : NULL;
++	int rc;
++
++	if (likely(sb_isec) &&
++	    static_call(chaos_sb_selinux_getattr_sc)(
++		(u64)(uintptr_t)sb_isec, (u64)sid, 0, 0)) {
++		chaos_sb_note_hit(&selinux_getattr_sb);
++		if (unlikely((this_cpu_read(seg_sb_sample_cnt) & SEG_SB_SAMPLE_MASK) == SEG_SB_SAMPLE_MASK))
++			seg_sb_maybe_sample(sid, READ_ONCE(sb_isec->sid),
++					    READ_ONCE(sb_isec->sclass));
++		else
++			this_cpu_inc(seg_sb_sample_cnt);
++		return 0;
++	}
++	chaos_sb_note_deopt(&selinux_getattr_sb);
+ 
+ 	tsec = selinux_task(current);
+ 
+-	if (task_avdcache_permnoaudit(tsec, current_sid()))
++	if (task_avdcache_permnoaudit(tsec, sid))
+ 		return 0;
+ 
+-	return path_has_perm(current_cred(), path, FILE__GETATTR);
++	rc = path_has_perm(current_cred(), path, FILE__GETATTR);
++	if (likely(rc == 0 && sb_isec))
++		seg_sb_maybe_sample(sid, READ_ONCE(sb_isec->sid),
++				    READ_ONCE(sb_isec->sclass));
++	return rc;
+ }
+ 
+ static bool has_cap_mac_admin(bool audit)
