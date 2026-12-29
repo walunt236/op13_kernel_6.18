@@ -203,6 +203,11 @@ class TestSocFix(unittest.TestCase):
                 "}\n"
                 "int init(void) {\n\tdcvs_data->inited = true;\n\treturn 0;\n}\n"
             ),
+            "drivers/soc/qcom/dcvs/memlat.c": (
+                "#include <soc/qcom/dcvs.h>\n"
+                "\tif (delta_ns > ms_to_ktime(memlat_data->sample_ms)) {\n"
+                "\tif (delta_ns < ms_to_ktime(memlat_data->sample_ms))\n"
+            ),
             "drivers/hwtracing/coresight/coresight-funnel.c": (
                 "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
                 "\tif (IS_ERR(drvdata->pclk))\n"
@@ -267,7 +272,9 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 24 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 27 edits applied", r1.stdout)
+                memlat_txt = (root / "drivers/soc/qcom/dcvs/memlat.c").read_text()
+                self.assertIn("chaos_memlat_eff_sample_ms", memlat_txt)
                 self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
                 self.assertIn("WRITE_ONCE(chaos_llcc_kick_fn, chaos_llcc_apply_boost);", (root / "drivers/soc/qcom/llcc_heuristics.c").read_text())
                 dcvs = (root / "drivers/soc/qcom/dcvs/dcvs.c").read_text()

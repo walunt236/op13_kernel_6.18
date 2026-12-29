@@ -73,7 +73,8 @@ use sensors::{
     monotonic_ns, read_battery_power, read_frame_hdr_pinned, read_mpc_lut_pinned, SensorHub,
 };
 use sysfs::{
-    enforce_conflicts_once, ensure_state_dirs, isolate_oppo_conflicts, kernel_has_native_chaos_gate,
+    apply_net_gro_coalesce, enforce_conflicts_once, ensure_state_dirs, format_net_gro_status,
+    isolate_oppo_conflicts, kernel_has_native_chaos_gate,
     read_guard_pid, read_sysfs, read_u64_sysfs, restore_oppo_conflicts, restore_walt_bug_original,
     save_walt_bug_original, select_target_governor, wait_sched_ext_disabled, write_guard_status,
     write_sysfs, write_text_file, CHAOS_GOV_P0_PATH, CHAOS_GOV_P6_PATH, CHAOS_GUARD_PID,
@@ -193,6 +194,7 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
 
     let native_gate = !force_legacy && kernel_has_native_chaos_gate();
     let (gov, touched_knobs) = isolate_oppo_conflicts(native_gate);
+    let _ = apply_net_gro_coalesce(true);
 
     let link = unsafe { chaos_ffi_attach_ops(skel) };
     if link.is_null() {
@@ -376,6 +378,7 @@ fn stop_internal(quiet: bool) -> i32 {
     }
 
     thread::sleep(Duration::from_millis(50));
+    let _ = apply_net_gro_coalesce(false);
     let restored = restore_oppo_conflicts();
     restore_walt_bug_original();
     let _ = fs::remove_file(CHAOS_GUARD_PID);
@@ -476,6 +479,7 @@ fn cmd_guard(args: &[String]) -> i32 {
     let mut gpu_surfer = ShadowGpuSurfer::new();
     let mut gpu_max_guard = GpuMaxFreqGuard::discover();
     let mut last_unclamps = 0u64;
+    let mut last_gro_en: Option<bool> = None;
     let mut tick_idx = 0u64;
 
     write_guard_status(0, 0, &per_knob);
@@ -507,6 +511,11 @@ fn cmd_guard(args: &[String]) -> i32 {
                 let fsum = FramePackedSummary::from_lut(&lut);
                 let frame_active = (fsum.state_flags & M12_S_ACTIVE) != 0;
                 let is_game = lut.regime_id == REGIME_GAME;
+                let want_gro = !is_game;
+                if last_gro_en != Some(want_gro) || tick_idx % 15 == 0 {
+                    let _ = apply_net_gro_coalesce(want_gro);
+                    last_gro_en = Some(want_gro);
+                }
                 vrs_ctl.step(
                     tel.now_ns,
                     is_game,
@@ -1115,6 +1124,9 @@ fn cmd_status() -> i32 {
         if let Some(hdr) = hw_txt.lines().next() {
             println!("gpu_hwsched={hdr}");
         }
+    }
+    if let Some(gro) = format_net_gro_status() {
+        println!("net_gro={gro}");
     }
 
     let bfd = bpf_obj_get_path(CHAOS_PIN_BINDER);

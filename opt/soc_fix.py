@@ -429,6 +429,31 @@ for _edit in (
      "\tWRITE_ONCE(chaos_dcvs_kick_fn, chaos_dcvs_apply_boost);\n"
      "\tWRITE_ONCE(chaos_dcvs_fp_kick_fn, chaos_dcvs_fp_apply);\n",
      "WRITE_ONCE(chaos_dcvs_fp_kick_fn, chaos_dcvs_fp_apply);"),
+    # M31: 4x memlat polling backoff when chaos_soc dcvs_gate actively owns DDR/LLCC
+    ("drivers/soc/qcom/dcvs/memlat.c",
+     "#include <soc/qcom/dcvs.h>\n",
+     "#include <soc/qcom/dcvs.h>\n"
+     "#include <linux/static_key.h>\n"
+     "#include <linux/ktime.h>\n"
+     "#include <linux/chaos_soc.h>\n"
+     "/* op13 M31: memlat polling backoff under chaos dcvs_gate (opt/soc_fix.py) */\n"
+     "extern struct static_key_false __scx_enabled;\n"
+     "static inline u32 chaos_memlat_eff_sample_ms(u32 base_ms)\n"
+     "{\n"
+     "\tif (static_branch_unlikely(&__scx_enabled) &&\n"
+     "\t    ktime_get_ns() < READ_ONCE(chaos_soc_ctrl.dcvs_gate_until_ns))\n"
+     "\t\treturn max_t(u32, base_ms << 2, 32U);\n"
+     "\treturn base_ms;\n"
+     "}\n",
+     "chaos_memlat_eff_sample_ms"),
+    ("drivers/soc/qcom/dcvs/memlat.c",
+     "\tif (delta_ns > ms_to_ktime(memlat_data->sample_ms)) {\n",
+     "\tif (delta_ns > ms_to_ktime(chaos_memlat_eff_sample_ms(memlat_data->sample_ms))) {\n",
+     "delta_ns > ms_to_ktime(chaos_memlat_eff_sample_ms"),
+    ("drivers/soc/qcom/dcvs/memlat.c",
+     "\tif (delta_ns < ms_to_ktime(memlat_data->sample_ms))\n",
+     "\tif (delta_ns < ms_to_ktime(chaos_memlat_eff_sample_ms(memlat_data->sample_ms)))\n",
+     "delta_ns < ms_to_ktime(chaos_memlat_eff_sample_ms"),
     ("drivers/soc/qcom/llcc_heuristics.c", "#include <linux/of.h>\n",
      "#include <linux/of.h>\n#include <linux/mutex.h>\n#include <linux/workqueue.h>\n#include <linux/jiffies.h>\n#include <linux/ktime.h>\n#include <linux/chaos_soc.h>\n",
      "#include <linux/chaos_soc.h>"),

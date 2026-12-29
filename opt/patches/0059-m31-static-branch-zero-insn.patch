@@ -1,0 +1,355 @@
+diff --git a/kernel/sched/chaos_direct.h b/kernel/sched/chaos_direct.h
+index 78c331f..06e717e 100644
+--- a/kernel/sched/chaos_direct.h
++++ b/kernel/sched/chaos_direct.h
+@@ -13,6 +13,7 @@
+ 
+ #include <linux/types.h>
+ #include <linux/cpumask.h>
++#include <linux/jump_label.h>
+ 
+ struct task_struct;
+ 
+@@ -23,6 +24,13 @@ void chaos_direct_scmi_register_fc(u32 domain_id, void __iomem *set_addr,
+ 				   u32 nr_opps);
+ void chaos_direct_scmi_bind_cpus(const struct cpumask *cpus, u32 domain_id);
+ void chaos_direct_scmi_unbind_cpus(const struct cpumask *cpus);
++DECLARE_STATIC_KEY_TRUE(chaos_direct_scmi_key);
++DECLARE_STATIC_KEY_TRUE(chaos_direct_blk_key);
++DECLARE_STATIC_KEY_TRUE(chaos_direct_blk_prime_key);
++DECLARE_STATIC_KEY_TRUE(chaos_direct_ipi5_key);
++DECLARE_STATIC_KEY_TRUE(chaos_direct_handoff_key);
++DECLARE_STATIC_KEY_TRUE(chaos_direct_net_key);
++
+ bool chaos_direct_scmi_fast_switch(unsigned int cpu, unsigned int target_freq_khz);
+ 
+ bool chaos_direct_blk_inplace_enabled(void);
+diff --git a/kernel/sched/chaos_direct.c b/kernel/sched/chaos_direct.c
+index 2b2e52d..4b1ed88 100644
+--- a/kernel/sched/chaos_direct.c
++++ b/kernel/sched/chaos_direct.c
+@@ -47,6 +47,23 @@ static u32 chaos_direct_handoff_en = 1;
+ static u32 chaos_direct_net_en = 1;
+ static u32 chaos_direct_blk_prime_en = 1;
+ 
++/* M31 Zero-Instruction Hot-Path Keys (NOP when enabled, live-patched on proc write). */
++DEFINE_STATIC_KEY_TRUE(chaos_direct_scmi_key);
++DEFINE_STATIC_KEY_TRUE(chaos_direct_blk_key);
++DEFINE_STATIC_KEY_TRUE(chaos_direct_blk_prime_key);
++DEFINE_STATIC_KEY_TRUE(chaos_direct_ipi5_key);
++DEFINE_STATIC_KEY_TRUE(chaos_direct_handoff_key);
++DEFINE_STATIC_KEY_TRUE(chaos_direct_net_key);
++
++static void chaos_direct_set_key(struct static_key_true *key, u32 *flag, u32 val)
++{
++	WRITE_ONCE(*flag, val);
++	if (val)
++		static_branch_enable(key);
++	else
++		static_branch_disable(key);
++}
++
+ /* Lockless telemetry counters. */
+ static atomic64_t cd_scmi_hits = ATOMIC64_INIT(0);
+ static atomic64_t cd_scmi_fallback = ATOMIC64_INIT(0);
+@@ -212,7 +229,7 @@ bool chaos_direct_scmi_fast_switch(unsigned int cpu, unsigned int target_freq_kh
+ 	int idx;
+ 	u32 lo, hi;
+ 
+-	if (unlikely(!READ_ONCE(chaos_direct_scmi_en) ||
++	if (unlikely(!static_branch_likely(&chaos_direct_scmi_key) ||
+ 		     cpu >= CHAOS_DIRECT_MAX_CPUS))
+ 		return false;
+ 
+@@ -250,7 +267,7 @@ bool chaos_direct_scmi_fast_switch(unsigned int cpu, unsigned int target_freq_kh
+ 
+ bool chaos_direct_blk_inplace_enabled(void)
+ {
+-	return READ_ONCE(chaos_direct_blk_en) != 0;
++	return static_branch_likely(&chaos_direct_blk_key);
+ }
+ 
+ void chaos_direct_record_blk_l2(void)
+@@ -265,7 +282,7 @@ void chaos_direct_record_blk_nohz(void)
+ 
+ bool chaos_direct_blk_prime_enabled(void)
+ {
+-	return READ_ONCE(chaos_direct_blk_prime_en) != 0;
++	return static_branch_likely(&chaos_direct_blk_prime_key);
+ }
+ 
+ void chaos_direct_record_blk_prime(void)
+@@ -275,7 +292,7 @@ void chaos_direct_record_blk_prime(void)
+ 
+ bool chaos_direct_net_inplace_enabled(void)
+ {
+-	return READ_ONCE(chaos_direct_net_en) != 0;
++	return static_branch_likely(&chaos_direct_net_key);
+ }
+ 
+ void chaos_direct_record_net_l2(void)
+@@ -290,7 +307,7 @@ void chaos_direct_record_net_nohz(void)
+ 
+ bool chaos_direct_ipi5_dedup_enabled(void)
+ {
+-	return READ_ONCE(chaos_direct_ipi5_en) != 0;
++	return static_branch_likely(&chaos_direct_ipi5_key);
+ }
+ 
+ void chaos_direct_record_ipi5_nohz(void)
+@@ -305,7 +322,7 @@ void chaos_direct_record_ipi5_soc(void)
+ 
+ bool chaos_direct_sync_handoff_enabled(void)
+ {
+-	return READ_ONCE(chaos_direct_handoff_en) != 0;
++	return static_branch_likely(&chaos_direct_handoff_key);
+ }
+ 
+ void chaos_direct_record_sync_set(bool from_futex)
+@@ -409,17 +426,17 @@ static ssize_t chaos_direct_proc_write(struct file *file,
+ 		val = val ? 1U : 0U;
+ 
+ 		if (!strcmp(tok, "scmi_direct"))
+-			WRITE_ONCE(chaos_direct_scmi_en, val);
++			chaos_direct_set_key(&chaos_direct_scmi_key, &chaos_direct_scmi_en, val);
+ 		else if (!strcmp(tok, "blk_inplace"))
+-			WRITE_ONCE(chaos_direct_blk_en, val);
++			chaos_direct_set_key(&chaos_direct_blk_key, &chaos_direct_blk_en, val);
+ 		else if (!strcmp(tok, "ipi5_dedup"))
+-			WRITE_ONCE(chaos_direct_ipi5_en, val);
++			chaos_direct_set_key(&chaos_direct_ipi5_key, &chaos_direct_ipi5_en, val);
+ 		else if (!strcmp(tok, "sync_handoff"))
+-			WRITE_ONCE(chaos_direct_handoff_en, val);
++			chaos_direct_set_key(&chaos_direct_handoff_key, &chaos_direct_handoff_en, val);
+ 		else if (!strcmp(tok, "net_inplace"))
+-			WRITE_ONCE(chaos_direct_net_en, val);
++			chaos_direct_set_key(&chaos_direct_net_key, &chaos_direct_net_en, val);
+ 		else if (!strcmp(tok, "blk_prime"))
+-			WRITE_ONCE(chaos_direct_blk_prime_en, val);
++			chaos_direct_set_key(&chaos_direct_blk_prime_key, &chaos_direct_blk_prime_en, val);
+ 		else
+ 			return -EINVAL;
+ 	}
+diff --git a/kernel/sched/chaos_amu.c b/kernel/sched/chaos_amu.c
+index 7b4069e..14365e8 100644
+--- a/kernel/sched/chaos_amu.c
++++ b/kernel/sched/chaos_amu.c
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include <linux/atomic.h>
++#include <linux/jump_label.h>
+ #include <linux/cpufreq.h>
+ #include <linux/init.h>
+ #include <linux/irqflags.h>
+@@ -63,6 +64,8 @@ static DEFINE_PER_CPU_ALIGNED(struct chaos_amu_cpu_state, chaos_amu_cpu);
+ /* Runtime tunables (calibrated to SM8750 Oryon-1 live silicon probe). */
+ static u32 chaos_amu_enable = 1;
+ static u32 chaos_amu_dvfs_clamp = 1;
++static DEFINE_STATIC_KEY_TRUE(chaos_amu_en_key);
++static DEFINE_STATIC_KEY_TRUE(chaos_amu_dvfs_key);
+ static u32 chaos_amu_interval_us = 1000;
+ static u32 chaos_amu_stall_pct = 28;
+ static u32 chaos_amu_ipc_x100 = 120;
+@@ -97,7 +100,7 @@ static void chaos_amu_sample_cpu_locked(int cpu)
+ 	u32 stall_th, ipc_th, exit_stall, exit_ipc, dwell;
+ 	u8 flags;
+ 
+-	if (unlikely(!READ_ONCE(chaos_amu_enable)))
++	if (!static_branch_likely(&chaos_amu_en_key))
+ 		return;
+ 	if (unlikely(!cpu_has_amu_feat(cpu)))
+ 		return;
+@@ -242,7 +245,7 @@ u64 chaos_amu_read_packed(int cpu)
+ 	unsigned long irq_flags;
+ 	u64 packed, ts, now;
+ 
+-	if (unlikely(!READ_ONCE(chaos_amu_enable)))
++	if (!static_branch_likely(&chaos_amu_en_key))
+ 		return 0;
+ 
+ 	local_irq_save(irq_flags);
+@@ -282,8 +285,8 @@ unsigned int chaos_amu_clamp_freq(struct cpufreq_policy *policy, int dom_cpu,
+ 
+ 	dom_st = per_cpu_ptr(&chaos_amu_cpu, dom_cpu);
+ 
+-	if (unlikely(!READ_ONCE(chaos_amu_enable) ||
+-		     !READ_ONCE(chaos_amu_dvfs_clamp)))
++	if (!static_branch_likely(&chaos_amu_en_key) ||
++	    !static_branch_likely(&chaos_amu_dvfs_key))
+ 		goto no_clamp;
+ 
+ 	if (util < READ_ONCE(chaos_amu_min_util))
+@@ -448,10 +451,23 @@ static ssize_t chaos_amu_proc_write(struct file *file, const char __user *ubuf,
+ 		if (kstrtou32(eq, 10, &val))
+ 			return -EINVAL;
+ 
+-		if (!strcmp(tok, "enable"))
+-			WRITE_ONCE(chaos_amu_enable, val ? 1U : 0U);
+-		else if (!strcmp(tok, "dvfs_clamp"))
+-			WRITE_ONCE(chaos_amu_dvfs_clamp, val ? 1U : 0U);
++		if (!strcmp(tok, "enable")) {
++			u32 on = val ? 1U : 0U;
++
++			WRITE_ONCE(chaos_amu_enable, on);
++			if (on)
++				static_branch_enable(&chaos_amu_en_key);
++			else
++				static_branch_disable(&chaos_amu_en_key);
++		} else if (!strcmp(tok, "dvfs_clamp")) {
++			u32 on = val ? 1U : 0U;
++
++			WRITE_ONCE(chaos_amu_dvfs_clamp, on);
++			if (on)
++				static_branch_enable(&chaos_amu_dvfs_key);
++			else
++				static_branch_disable(&chaos_amu_dvfs_key);
++		}
+ 		else if (!strcmp(tok, "interval_us"))
+ 			WRITE_ONCE(chaos_amu_interval_us, clamp_val(val, 500U, 10000U));
+ 		else if (!strcmp(tok, "stall_pct"))
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index 5aa295a..5d34773 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -17,6 +17,8 @@
+ #include <linux/cpu.h>
+ #include <linux/cpufreq.h>
+ 
++#include <linux/jump_label.h>
++DECLARE_STATIC_KEY_TRUE(chaos_direct_scmi_key);
+ extern bool chaos_direct_scmi_fast_switch(unsigned int cpu, unsigned int target_freq_khz);
+ #include <linux/cpufreq_times.h>
+ #include <linux/cpu_cooling.h>
+@@ -2238,7 +2240,8 @@ unsigned int cpufreq_driver_fast_switch(struct cpufreq_policy *policy,
+ 
+ 	target_freq = clamp_val(target_freq, policy->min, policy->max);
+ 	trace_android_vh_cpufreq_fast_switch(policy, &target_freq, old_target_freq);
+-	if (likely(chaos_direct_scmi_fast_switch(policy->cpu, target_freq)))
++	if (static_branch_likely(&chaos_direct_scmi_key) &&
++	    likely(chaos_direct_scmi_fast_switch(policy->cpu, target_freq)))
+ 		freq = target_freq;
+ 	else
+ 		freq = cpufreq_driver->fast_switch(policy, target_freq);
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index d2b613f..f1c35bb 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -24,10 +24,11 @@
+ #include <linux/sched/topology.h>
+ #include <linux/tick.h>
+ 
+-extern bool chaos_direct_blk_inplace_enabled(void);
++#include <linux/jump_label.h>
++DECLARE_STATIC_KEY_TRUE(chaos_direct_blk_key);
++DECLARE_STATIC_KEY_TRUE(chaos_direct_blk_prime_key);
+ extern void chaos_direct_record_blk_l2(void);
+ extern void chaos_direct_record_blk_nohz(void);
+-extern bool chaos_direct_blk_prime_enabled(void);
+ extern void chaos_direct_record_blk_prime(void);
+ #include <linux/sched/signal.h>
+ #include <linux/suspend.h>
+@@ -1317,7 +1318,7 @@ static inline bool blk_mq_complete_need_ipi(struct request *rq)
+ 	 * completions across shared-L2 siblings (even under rq_affinity=2) or
+ 	 * slamming isolated nohz_full Prime cores with remote IPI1 + BLOCK SoftIRQ.
+ 	 */
+-	if (rq->q->nr_hw_queues > 1 && chaos_direct_blk_inplace_enabled()) {
++	if (rq->q->nr_hw_queues > 1 && static_branch_likely(&chaos_direct_blk_key)) {
+ 		if (cpus_share_cache(cpu, rq->mq_ctx->cpu)) {
+ 			chaos_direct_record_blk_l2();
+ 			return false;
+@@ -2515,7 +2516,7 @@ void blk_mq_run_hw_queue(struct blk_mq_hw_ctx *hctx, bool async)
+ 			 * hardware poll queue mq/8), dispatch directly in-place instead
+ 			 * of bouncing the I/O to a remote kblockd kworker.
+ 			 */
+-			if (chaos_direct_blk_prime_enabled() &&
++			if (static_branch_likely(&chaos_direct_blk_prime_key) &&
+ 			    blk_mq_map_queue_type(hctx->queue, hctx->type, cpu) == hctx) {
+ 				chaos_direct_record_blk_prime();
+ 			} else {
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 6009edd..a3f55b3 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -80,7 +80,8 @@
+ #include <linux/sched/topology.h>
+ #include <linux/tick.h>
+ 
+-extern bool chaos_direct_net_inplace_enabled(void);
++#include <linux/jump_label.h>
++DECLARE_STATIC_KEY_TRUE(chaos_direct_net_key);
+ extern void chaos_direct_record_net_l2(void);
+ extern void chaos_direct_record_net_nohz(void);
+ #include <linux/sched/isolation.h>
+@@ -5316,7 +5317,7 @@ done:
+ 	 * Checking input_queue_head == input_queue_tail guarantees BOTH
+ 	 * input_pkt_queue AND spliced process_queue are fully drained.
+ 	 */
+-	if (cpu >= 0 && chaos_direct_net_inplace_enabled()) {
++	if (cpu >= 0 && static_branch_likely(&chaos_direct_net_key)) {
+ 		int cur_cpu = smp_processor_id();
+ 		bool target_nohz = tick_nohz_full_cpu(cpu);
+ 
+diff --git a/kernel/time/tick-sched.c b/kernel/time/tick-sched.c
+index 41b2dd0..e09d7b2 100644
+--- a/kernel/time/tick-sched.c
++++ b/kernel/time/tick-sched.c
+@@ -34,7 +34,8 @@
+ 
+ #include "tick-internal.h"
+ 
+-extern bool chaos_direct_ipi5_dedup_enabled(void);
++#include <linux/jump_label.h>
++DECLARE_STATIC_KEY_TRUE(chaos_direct_ipi5_key);
+ extern void chaos_direct_record_ipi5_nohz(void);
+ 
+ #include <trace/events/timer.h>
+@@ -538,7 +539,7 @@ void tick_nohz_dep_set_cpu(int cpu, enum tick_dep_bits bit)
+ 			 * setting ts->tick_dep_mask already prevents tick stop on
+ 			 * next IRQ/idle exit without firing a wasted self-IPI5.
+ 			 */
+-			if (!chaos_direct_ipi5_dedup_enabled() || in_nmi() ||
++			if (!static_branch_likely(&chaos_direct_ipi5_key) || in_nmi() ||
+ 			    tick_sched_flag_test(ts, TS_FLAG_STOPPED))
+ 				tick_nohz_full_kick();
+ 			else
+diff --git a/kernel/sched/ext.c b/kernel/sched/ext.c
+index f663c82..2ecbfd9 100644
+--- a/kernel/sched/ext.c
++++ b/kernel/sched/ext.c
+@@ -266,7 +266,7 @@ void scx_set_sync_handoff(struct task_struct *p, bool from_futex)
+ 	if (!static_branch_unlikely(&__scx_enabled) || !p || p == current ||
+ 	    in_interrupt())
+ 		return;
+-	if (!chaos_direct_sync_handoff_enabled())
++	if (!static_branch_likely(&chaos_direct_handoff_key))
+ 		return;
+ 	if (p->sched_class != &ext_sched_class)
+ 		return;
+@@ -2505,7 +2505,7 @@ static bool scx_try_direct_handoff(struct scx_sched *sch, struct rq *rq,
+ 	this_cpu_write(scx_handoff_hints.pid, 0);
+ 
+ 	if (is_sync) {
+-		if (!chaos_direct_sync_handoff_enabled() || rq->scx.local_dsq.nr)
++		if (!static_branch_likely(&chaos_direct_handoff_key) || rq->scx.local_dsq.nr)
+ 			return false;
+ 	} else if (!(READ_ONCE(chaos_soc_ctrl.enable_mask) & CHAOS_SOC_EN_HANDOFF)) {
+ 		return false;
+@@ -7458,7 +7458,7 @@ __bpf_kfunc void scx_bpf_chaos_soc_hint(u32 flags, u32 gpu_boost,
+ 			u64 last_k = READ_ONCE(chaos_dcvs_last_kick_ns);
+ 			u64 until = READ_ONCE(chaos_soc_ctrl.dcvs_gate_until_ns);
+ 			bool same_steady = (ddr_pct == prev) &&
+-				(chaos_direct_ipi5_dedup_enabled()
++				(static_branch_likely(&chaos_direct_ipi5_key)
+ 				 ? (last_k && now > last_k && (now - last_k) < 1500000000ULL)
+ 				 : (now + 100000000ULL < until));
+ 
+@@ -7521,7 +7521,7 @@ __bpf_kfunc void scx_bpf_chaos_soc_hint(u32 flags, u32 gpu_boost,
+ 		if (lvl > 2U)
+ 			lvl = 2U;
+ 		WRITE_ONCE(chaos_soc_ctrl.llcc_boost_level, lvl);
+-		if (chaos_direct_ipi5_dedup_enabled() &&
++		if (static_branch_likely(&chaos_direct_ipi5_key) &&
+ 		    lvl == READ_ONCE(chaos_llcc_last_lvl) &&
+ 		    last_k && now > last_k && (now - last_k) < 1000000000ULL) {
+ 			chaos_direct_record_ipi5_soc();

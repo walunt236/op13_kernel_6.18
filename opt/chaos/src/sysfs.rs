@@ -256,6 +256,52 @@ pub fn restore_oppo_conflicts() -> usize {
     restored
 }
 
+pub const CHAOS_NET_GRO_IFACES: &[&str] = &["wlan0", "rmnet_ipa0"];
+pub const CHAOS_NET_GRO_TIMEOUT_NS: &str = "20000";
+pub const CHAOS_NET_GRO_DEFER_IRQS: &str = "1";
+
+/// M31 adaptive hardware-paced GRO micro-coalescing (20us / 1 deferred hard IRQ).
+/// Returns number of sysfs knobs updated (skips unchanged values for zero churn).
+pub fn apply_net_gro_coalesce(enable: bool) -> usize {
+    let want_defer = if enable { CHAOS_NET_GRO_DEFER_IRQS } else { "0" };
+    let want_timeout = if enable { CHAOS_NET_GRO_TIMEOUT_NS } else { "0" };
+    let mut updated = 0usize;
+    for iface in CHAOS_NET_GRO_IFACES {
+        let base = format!("/sys/class/net/{iface}");
+        if !Path::new(&base).exists() {
+            continue;
+        }
+        let p_defer = format!("{base}/napi_defer_hard_irqs");
+        let p_timeout = format!("{base}/gro_flush_timeout");
+        if read_sysfs(&p_defer).is_ok_and(|cur| cur != want_defer)
+            && write_sysfs(&p_defer, want_defer).is_ok()
+        {
+            updated += 1;
+        }
+        if read_sysfs(&p_timeout).is_ok_and(|cur| cur != want_timeout)
+            && write_sysfs(&p_timeout, want_timeout).is_ok()
+        {
+            updated += 1;
+        }
+    }
+    updated
+}
+
+pub fn format_net_gro_status() -> Option<String> {
+    let mut parts = Vec::new();
+    for iface in CHAOS_NET_GRO_IFACES {
+        let base = format!("/sys/class/net/{iface}");
+        let Ok(d) = read_sysfs(&format!("{base}/napi_defer_hard_irqs")) else { continue };
+        let Ok(t) = read_sysfs(&format!("{base}/gro_flush_timeout")) else { continue };
+        parts.push(format!("{iface}:{d}/{t}ns"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 pub fn enforce_conflicts_once(gov: &str, gov_only: bool, per_knob: &mut [u64]) -> u64 {
     let mut fixed = 0u64;
     for (i, k) in CONFLICT_KNOBS.iter().enumerate() {
