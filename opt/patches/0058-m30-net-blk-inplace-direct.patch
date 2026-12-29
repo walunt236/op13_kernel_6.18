@@ -1,0 +1,241 @@
+diff --git a/kernel/sched/chaos_direct.h b/kernel/sched/chaos_direct.h
+index 746eacf..78c331f 100644
+--- a/kernel/sched/chaos_direct.h
++++ b/kernel/sched/chaos_direct.h
+@@ -29,6 +29,13 @@ bool chaos_direct_blk_inplace_enabled(void);
+ void chaos_direct_record_blk_l2(void);
+ void chaos_direct_record_blk_nohz(void);
+ 
++bool chaos_direct_blk_prime_enabled(void);
++void chaos_direct_record_blk_prime(void);
++
++bool chaos_direct_net_inplace_enabled(void);
++void chaos_direct_record_net_l2(void);
++void chaos_direct_record_net_nohz(void);
++
+ bool chaos_direct_ipi5_dedup_enabled(void);
+ void chaos_direct_record_ipi5_nohz(void);
+ void chaos_direct_record_ipi5_soc(void);
+diff --git a/kernel/sched/chaos_direct.c b/kernel/sched/chaos_direct.c
+index 1d387d6..2b2e52d 100644
+--- a/kernel/sched/chaos_direct.c
++++ b/kernel/sched/chaos_direct.c
+@@ -44,6 +44,8 @@ static u32 chaos_direct_scmi_en = 1;
+ static u32 chaos_direct_blk_en = 1;
+ static u32 chaos_direct_ipi5_en = 1;
+ static u32 chaos_direct_handoff_en = 1;
++static u32 chaos_direct_net_en = 1;
++static u32 chaos_direct_blk_prime_en = 1;
+ 
+ /* Lockless telemetry counters. */
+ static atomic64_t cd_scmi_hits = ATOMIC64_INIT(0);
+@@ -55,6 +57,9 @@ static atomic64_t cd_ipi5_soc = ATOMIC64_INIT(0);
+ static atomic64_t cd_sync_set = ATOMIC64_INIT(0);
+ static atomic64_t cd_futex_set = ATOMIC64_INIT(0);
+ static atomic64_t cd_sync_hits = ATOMIC64_INIT(0);
++static atomic64_t cd_net_l2 = ATOMIC64_INIT(0);
++static atomic64_t cd_net_nohz = ATOMIC64_INIT(0);
++static atomic64_t cd_blk_prime = ATOMIC64_INIT(0);
+ 
+ void chaos_direct_scmi_register_fc(u32 domain_id, void __iomem *set_addr,
+ 				   void __iomem *db_addr, int db_width,
+@@ -258,6 +263,31 @@ void chaos_direct_record_blk_nohz(void)
+ 	atomic64_inc(&cd_blk_nohz);
+ }
+ 
++bool chaos_direct_blk_prime_enabled(void)
++{
++	return READ_ONCE(chaos_direct_blk_prime_en) != 0;
++}
++
++void chaos_direct_record_blk_prime(void)
++{
++	atomic64_inc(&cd_blk_prime);
++}
++
++bool chaos_direct_net_inplace_enabled(void)
++{
++	return READ_ONCE(chaos_direct_net_en) != 0;
++}
++
++void chaos_direct_record_net_l2(void)
++{
++	atomic64_inc(&cd_net_l2);
++}
++
++void chaos_direct_record_net_nohz(void)
++{
++	atomic64_inc(&cd_net_nohz);
++}
++
+ bool chaos_direct_ipi5_dedup_enabled(void)
+ {
+ 	return READ_ONCE(chaos_direct_ipi5_en) != 0;
+@@ -306,7 +336,8 @@ static int chaos_direct_proc_show(struct seq_file *m, void *v)
+ 		   "scmi_direct=%u blk_inplace=%u ipi5_dedup=%u sync_handoff=%u "
+ 		   "scmi_doms=%u scmi_cpus=0x%02x scmi_hits=%lld scmi_fb=%lld "
+ 		   "blk_l2=%lld blk_nohz=%lld ipi5_nohz_saved=%lld ipi5_soc_saved=%lld "
+-		   "sync_set=%lld futex_set=%lld sync_hits=%lld\n",
++		   "sync_set=%lld futex_set=%lld sync_hits=%lld "
++		   "net_inplace=%u blk_prime=%u net_l2=%lld net_nohz=%lld blk_prime_hits=%lld\n",
+ 		   READ_ONCE(chaos_direct_scmi_en),
+ 		   READ_ONCE(chaos_direct_blk_en),
+ 		   READ_ONCE(chaos_direct_ipi5_en),
+@@ -320,7 +351,12 @@ static int chaos_direct_proc_show(struct seq_file *m, void *v)
+ 		   (long long)atomic64_read(&cd_ipi5_soc),
+ 		   (long long)atomic64_read(&cd_sync_set),
+ 		   (long long)atomic64_read(&cd_futex_set),
+-		   (long long)atomic64_read(&cd_sync_hits));
++		   (long long)atomic64_read(&cd_sync_hits),
++		   READ_ONCE(chaos_direct_net_en),
++		   READ_ONCE(chaos_direct_blk_prime_en),
++		   (long long)atomic64_read(&cd_net_l2),
++		   (long long)atomic64_read(&cd_net_nohz),
++		   (long long)atomic64_read(&cd_blk_prime));
+ 
+ 	for (i = 0; i < CHAOS_DIRECT_MAX_DOMAINS; i++) {
+ 		const struct chaos_scmi_fc_slot *s = &chaos_scmi_slots[i];
+@@ -380,6 +416,10 @@ static ssize_t chaos_direct_proc_write(struct file *file,
+ 			WRITE_ONCE(chaos_direct_ipi5_en, val);
+ 		else if (!strcmp(tok, "sync_handoff"))
+ 			WRITE_ONCE(chaos_direct_handoff_en, val);
++		else if (!strcmp(tok, "net_inplace"))
++			WRITE_ONCE(chaos_direct_net_en, val);
++		else if (!strcmp(tok, "blk_prime"))
++			WRITE_ONCE(chaos_direct_blk_prime_en, val);
+ 		else
+ 			return -EINVAL;
+ 	}
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 050a1fe..6009edd 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -77,6 +77,12 @@
+ #include <linux/hash.h>
+ #include <linux/slab.h>
+ #include <linux/sched.h>
++#include <linux/sched/topology.h>
++#include <linux/tick.h>
++
++extern bool chaos_direct_net_inplace_enabled(void);
++extern void chaos_direct_record_net_l2(void);
++extern void chaos_direct_record_net_nohz(void);
+ #include <linux/sched/isolation.h>
+ #include <linux/sched/mm.h>
+ #include <linux/smpboot.h>
+@@ -5212,6 +5218,7 @@ static int get_rps_cpu(struct net_device *dev, struct sk_buff *skb,
+ 	const struct rps_sock_flow_table *sock_flow_table;
+ 	struct netdev_rx_queue *rxqueue = dev->_rx;
+ 	struct rps_dev_flow_table *flow_table;
++	struct rps_dev_flow *matched_rflow = NULL;
+ 	struct rps_map *map;
+ 	int cpu = -1;
+ 	u32 tcpu;
+@@ -5284,6 +5291,7 @@ static int get_rps_cpu(struct net_device *dev, struct sk_buff *skb,
+ 
+ 		if (tcpu < nr_cpu_ids && cpu_online(tcpu)) {
+ 			*rflowp = rflow;
++			matched_rflow = rflow;
+ 			cpu = tcpu;
+ 			goto done;
+ 		}
+@@ -5300,6 +5308,50 @@ try_rps:
+ 	}
+ 
+ done:
++	/*
++	 * M30 In-Place Network RX: avoid shooting cross-core IPI1 + NET_RX
++	 * SoftIRQ across shared-L2 siblings (e.g. wlan0 rps_cpus=0x3c from
++	 * CPU0/1 -> CPU2-5) or into isolated nohz_full Prime cores (CPU6/7),
++	 * while strictly preserving per-flow in-order packet delivery.
++	 * Checking input_queue_head == input_queue_tail guarantees BOTH
++	 * input_pkt_queue AND spliced process_queue are fully drained.
++	 */
++	if (cpu >= 0 && chaos_direct_net_inplace_enabled()) {
++		int cur_cpu = smp_processor_id();
++		bool target_nohz = tick_nohz_full_cpu(cpu);
++
++		if (!tick_nohz_full_cpu(cur_cpu) &&
++		    (cpu == cur_cpu || target_nohz ||
++		     cpus_share_cache(cur_cpu, cpu))) {
++			struct softnet_data *local_sd = &per_cpu(softnet_data, cur_cpu);
++			struct softnet_data *target_sd = &per_cpu(softnet_data, cpu);
++			u32 local_head = READ_ONCE(local_sd->input_queue_head);
++
++			if (local_head == READ_ONCE(local_sd->input_queue_tail)) {
++				u32 target_head = READ_ONCE(target_sd->input_queue_head);
++				bool drained;
++
++				if (matched_rflow)
++					drained = ((int)(target_head -
++							 READ_ONCE(matched_rflow->last_qtail))) >= 0;
++				else
++					drained = (target_head == READ_ONCE(target_sd->input_queue_tail));
++
++				if (drained) {
++					if (matched_rflow) {
++						rps_input_queue_tail_save(&matched_rflow->last_qtail,
++									  local_head);
++						WRITE_ONCE(matched_rflow->cpu, cur_cpu);
++					}
++					if (target_nohz)
++						chaos_direct_record_net_nohz();
++					else
++						chaos_direct_record_net_l2();
++					cpu = -1;
++				}
++			}
++		}
++	}
+ 	return cpu;
+ }
+ 
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index 9958f5f..d2b613f 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -27,6 +27,8 @@
+ extern bool chaos_direct_blk_inplace_enabled(void);
+ extern void chaos_direct_record_blk_l2(void);
+ extern void chaos_direct_record_blk_nohz(void);
++extern bool chaos_direct_blk_prime_enabled(void);
++extern void chaos_direct_record_blk_prime(void);
+ #include <linux/sched/signal.h>
+ #include <linux/suspend.h>
+ #include <linux/delay.h>
+@@ -2495,11 +2497,34 @@ void blk_mq_run_hw_queue(struct blk_mq_hw_ctx *hctx, bool async)
+ 			return;
+ 	}
+ 
+-	if (async || !cpumask_test_cpu(raw_smp_processor_id(), hctx->cpumask)) {
++	if (async) {
+ 		blk_mq_delay_run_hw_queue(hctx, 0);
+ 		return;
+ 	}
+ 
++	{
++		unsigned int cpu = raw_smp_processor_id();
++
++		if (!cpumask_test_cpu(cpu, hctx->cpumask)) {
++			/*
++			 * M30 Prime-Core In-Place UFS MCQ Dispatch & Poll Queue Unlock:
++			 * hctx->cpumask excludes isolated/nohz_full CPUs (CPU6/7) only to
++			 * keep async kblockd kworkers off them. When a thread is already
++			 * running synchronously on an isolated CPU mapped to this hctx
++			 * (e.g. Prime CPU6/7 submitting to UFS MCQ mq/6, mq/7, or zero-IRQ
++			 * hardware poll queue mq/8), dispatch directly in-place instead
++			 * of bouncing the I/O to a remote kblockd kworker.
++			 */
++			if (chaos_direct_blk_prime_enabled() &&
++			    blk_mq_map_queue_type(hctx->queue, hctx->type, cpu) == hctx) {
++				chaos_direct_record_blk_prime();
++			} else {
++				blk_mq_delay_run_hw_queue(hctx, 0);
++				return;
++			}
++		}
++	}
++
+ 	blk_mq_run_dispatch_ops_serialized(hctx,
+ 				blk_mq_sched_dispatch_requests(hctx));
+ }

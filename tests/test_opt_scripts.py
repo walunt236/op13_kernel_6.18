@@ -557,6 +557,51 @@ class TestVendorFix(unittest.TestCase):
                 "static DEVICE_ATTR_RO(gpufault_procs);\n"
                 "\t&dev_attr_gpufault_procs.attr,\n"
             ),
+            "vendor/qcom/opensource/graphics-kernel/adreno_hwsched.c": (
+                "#include <linux/sched/clock.h>\n"
+                "static void adreno_hwsched_issuecmds(struct adreno_device *adreno_dev)\n"
+                "{\n"
+                "\tstruct adreno_hwsched *hwsched = &adreno_dev->hwsched;\n"
+                "\tstruct kgsl_device *device = KGSL_DEVICE(adreno_dev);\n\n"
+                "\tspin_lock(&device->submit_lock);\n"
+                "\t/* If GPU state is not ACTIVE, schedule the work for later */\n"
+                "\tif (device->skip_inline_submit) {\n"
+                "\t\tspin_unlock(&device->submit_lock);\n"
+                "\t\tgoto done;\n"
+                "\t}\n"
+                "\tdevice->submit_now++;\n"
+                "\tspin_unlock(&device->submit_lock);\n\n"
+                "\t/* If the dispatcher is busy then schedule the work for later */\n"
+                "\tif (!mutex_trylock(&hwsched->mutex)) {\n"
+                "\t\t_decrement_submit_now(device);\n"
+                "\t\tgoto done;\n"
+                "\t}\n\n"
+                "\tif (!adreno_gpu_fault(adreno_dev))\n"
+                "\t\thwsched_issuecmds(adreno_dev);\n\n"
+                "\tif (hwsched->inflight > 0) {\n"
+                "\t\tkgsl_mutex_lock(&device->mutex);\n"
+                "\t\tkgsl_pwrscale_update(device);\n"
+                "\t\tkgsl_start_idle_timer(device);\n"
+                "\t\tkgsl_mutex_unlock(&device->mutex);\n"
+                "\t}\n\n"
+                "\tmutex_unlock(&hwsched->mutex);\n"
+                "\t_decrement_submit_now(device);\n"
+                "\treturn;\n\n"
+                "done:\n"
+                "\tadreno_scheduler_queue(adreno_dev);\n"
+                "}\n"
+                "static ADRENO_SYSFS_BOOL(ft_long_ib_detect);\n"
+                "\t&adreno_attr_ft_long_ib_detect.attr.attr,\n"
+                "\tif (hwsched->inflight == 0) {\n"
+                "\t\thwsched_power_down(adreno_dev);\n"
+                "\t} else {\n"
+                "\t\tkgsl_mutex_lock(&device->mutex);\n"
+                "\t\tkgsl_pwrscale_update(device);\n"
+                "\t\tkgsl_start_idle_timer(device);\n"
+                "\t\tkgsl_mutex_unlock(&device->mutex);\n"
+                "\t}\n"
+                "\tsched_set_fifo(adreno_dev->scheduler_worker->task);\n"
+            ),
             "vendor/oplus/kernel/synchronize/sched_assist_locking.c": (
                 "#include <trace/hooks/sched.h>\n"
                 "static void update_locking_time(unsigned long time, bool in_cs)\n{\n\tstruct oplus_task_struct *ots;\n"
@@ -717,9 +762,12 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 63 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 69 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
+            hw_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_hwsched.c").read_text()
+            self.assertIn("chaos_hwsched_need_housekeep", hw_txt)
+            self.assertIn("op13 M30: pin RT kgsl_hwsched kthread", hw_txt)
             rpmh_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_rpmh.c").read_text()
             self.assertIn("chaos_uv_rebuild_acd_table", rpmh_txt)
             self.assertIn("chaos_gpu_pwrlevel_to_gmu_idx", rpmh_txt)

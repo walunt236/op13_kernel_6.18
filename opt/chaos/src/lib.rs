@@ -1111,6 +1111,11 @@ fn cmd_status() -> i32 {
             println!("direct={hdr}");
         }
     }
+    if let Ok(hw_txt) = fs::read_to_string("/sys/class/kgsl/kgsl-3d0/chaos_hwsched") {
+        if let Some(hdr) = hw_txt.lines().next() {
+            println!("gpu_hwsched={hdr}");
+        }
+    }
 
     let bfd = bpf_obj_get_path(CHAOS_PIN_BINDER);
     if bfd >= 0 {
@@ -1827,14 +1832,16 @@ fn cmd_audit() -> i32 {
         report("PASS", "m28_native_amu", "mode=pmuv3_fallback (pre-0056 kernel)");
     }
 
-    // 8. M29 Hardware Direct Passthrough & In-Place Execution health
+    // 8. M29/M30 Hardware Direct Passthrough & In-Place Execution health
     if let Ok(dir_txt) = fs::read_to_string("/proc/chaos_direct") {
         let hdr = dir_txt.lines().next().unwrap_or("");
         let scmi_on = hdr.contains("scmi_direct=1");
         let blk_on = hdr.contains("blk_inplace=1");
         let ipi5_on = hdr.contains("ipi5_dedup=1");
         let handoff_on = hdr.contains("sync_handoff=1");
-        let lvl = if scmi_on && blk_on && ipi5_on && handoff_on {
+        let m30_present = hdr.contains("net_inplace=");
+        let m30_ok = !m30_present || (hdr.contains("net_inplace=1") && hdr.contains("blk_prime=1"));
+        let lvl = if scmi_on && blk_on && ipi5_on && handoff_on && m30_ok {
             "PASS"
         } else {
             "WARN"
@@ -1842,6 +1849,16 @@ fn cmd_audit() -> i32 {
         report(lvl, "m29_hw_direct", hdr);
     } else {
         report("PASS", "m29_hw_direct", "absent (pre-0057 kernel)");
+    }
+
+    // 9. M30 Adreno 830 HWSCHED lock-free inline GMU submit health
+    if let Ok(hw_txt) = fs::read_to_string("/sys/class/kgsl/kgsl-3d0/chaos_hwsched") {
+        let hdr = hw_txt.lines().next().unwrap_or("");
+        let en = hdr.contains("enable=1");
+        let lvl = if en { "PASS" } else { "WARN" };
+        report(lvl, "m30_gpu_hwsched", hdr);
+    } else {
+        report("PASS", "m30_gpu_hwsched", "absent (pre-M30 kgsl module)");
     }
 
     println!("chaos audit: summary fails={fails} warns={warns}");
