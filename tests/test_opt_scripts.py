@@ -611,7 +611,79 @@ class TestVendorFix(unittest.TestCase):
             ),
             "vendor/oplus/kernel/synchronize/sched_assist_locking.c": (
                 "#include <trace/hooks/sched.h>\n"
-                "static void update_locking_time(unsigned long time, bool in_cs)\n{\n\tstruct oplus_task_struct *ots;\n"
+                "static void check_preempt_tick_locking(void *unused, struct cfs_rq *cfs_rq, struct sched_entity *curr)\n{\n"
+                "\tstruct task_struct *curr_task = entity_is_task(curr) ? task_of(curr) : NULL;\n"
+                "\tstruct oplus_task_struct *ots;\n}\n"
+                "static void update_locking_time(unsigned long time, bool in_cs)\n{\n\tstruct oplus_task_struct *ots;\n}\n"
+                "static int register_dstate_opt_vendor_hooks(void)\n{\n\tint ret = 0;\n\n"
+                "\tREGISTER_TRACE(android_vh_record_mutex_lock_starttime, record_mutex_lock_starttime_handler, NULL, out);\n"
+                "\tREGISTER_TRACE(android_vh_record_rtmutex_lock_starttime, record_rtmutex_lock_starttime_handler, NULL, out1);\n"
+                "\tREGISTER_TRACE(android_vh_record_rwsem_lock_starttime, record_rwsem_lock_starttime_handler, NULL, out2);\n\n"
+                "#ifdef CONFIG_PCPU_RWSEM_LOCKING_PROTECT\n"
+                "\tREGISTER_TRACE(android_vh_record_pcpu_rwsem_starttime, record_pcprwsem_starttime_handler, NULL, out3);\n"
+                "\tREGISTER_TRACE(android_vh_percpu_rwsem_wq_add, percpu_rwsem_wq_add_handler, NULL, out4);\n"
+                "#endif\n\n"
+                "\tREGISTER_TRACE(android_vh_alter_rwsem_list_add, android_vh_alter_rwsem_list_add_handler, NULL, out5);\n"
+                "\tREGISTER_TRACE(android_vh_mutex_wait_start, android_vh_mutex_wait_start_handler, NULL, out5);\n"
+                "\tREGISTER_TRACE(android_vh_rtmutex_wait_start, android_vh_rtmutex_wait_start_handler, NULL, out5);\n\n"
+                "#ifndef CONFIG_LOCKING_ENTITY_ELIGIBLE\n"
+                "\tREGISTER_TRACE(android_rvh_entity_tick, check_preempt_tick_locking, NULL, out6);\n"
+                "#endif\n\n"
+                "\treturn ret;\n\n"
+                "#ifndef CONFIG_LOCKING_ENTITY_ELIGIBLE\n"
+                "out6:\n"
+                "\tunregister_trace_android_vh_rtmutex_wait_start(\n"
+                "\t\t\t\tandroid_vh_rtmutex_wait_start_handler, NULL);\n"
+                "\tunregister_trace_android_vh_mutex_wait_start(\n"
+                "\t\t\t\t\tandroid_vh_mutex_wait_start_handler, NULL);\n"
+                "\tunregister_trace_android_vh_alter_rwsem_list_add(\n"
+                "\t\t\t\t\tandroid_vh_alter_rwsem_list_add_handler, NULL);\n"
+                "#endif\n"
+                "out5:\n"
+                "#ifdef CONFIG_PCPU_RWSEM_LOCKING_PROTECT\n"
+                "\tunregister_trace_android_vh_percpu_rwsem_wq_add(\n"
+                "\t\t\t\t\tpercpu_rwsem_wq_add_handler, NULL);\n"
+                "out4:\n"
+                "\tunregister_trace_android_vh_record_pcpu_rwsem_starttime(\n"
+                "\t\t\t\trecord_pcprwsem_starttime_handler, NULL);\n"
+                "out3:\n"
+                "#endif\n"
+                "\tunregister_trace_android_vh_record_rwsem_lock_starttime(\n"
+                "\t\t\t\trecord_rwsem_lock_starttime_handler, NULL);\n"
+                "out2:\n"
+                "\tunregister_trace_android_vh_record_rtmutex_lock_starttime(\n"
+                "\t\t\t\trecord_rtmutex_lock_starttime_handler, NULL);\n"
+                "out1:\n"
+                "\tunregister_trace_android_vh_record_mutex_lock_starttime(\n"
+                "\t\t\t\trecord_mutex_lock_starttime_handler, NULL);\n"
+                "out:\n"
+                "\treturn ret;\n}\n"
+                "int sched_assist_locking_init(void)\n{\n"
+                "\tret = register_dstate_opt_vendor_hooks();\n"
+                "\tif (ret != 0)\n"
+                "\t\treturn ret;\n\n"
+                "\tpr_info(\"%s succeed!\\n\", __func__);\n"
+                "\treturn 0;\n}\n\n"
+                "void sched_assist_locking_exit(void)\n{\n"
+                "\tunregister_dstate_opt_vendor_hooks();\n"
+                "\tpr_info(\"%s exit init succeed!\\n\", __func__);\n}\n"
+            ),
+            "vendor/qcom/opensource/mm-drivers/config/kalamammdrivers.conf": (
+                "export CONFIG_QTI_HW_FENCE=y\nexport CONFIG_QTI_HFI_CORE=y\n"
+            ),
+            "vendor/qcom/opensource/mm-drivers/config/kalamammdriversconf.h": (
+                "#define CONFIG_QTI_HW_FENCE 1\n#define CONFIG_QTI_HFI_CORE 1\n"
+            ),
+            "vendor/qcom/opensource/mm-drivers/hw_fence/Kbuild": (
+                "msm_hw_fence-$(CONFIG_DEBUG_FS) += src/hw_fence_ioctl.o\n"
+            ),
+            "vendor/qcom/opensource/synx-kernel/msm/Kbuild": (
+                "ifeq ($(CONFIG_ARCH_SUN), y)\n"
+                "$(info within KBUILD file CONFIG_ARCH_PINEAPPLE = $(CONFIG_ARCH_SUN))\n"
+                "# include $(SYNX_ROOT)/config/sun.mk\n"
+                "KBUILD_CPPFLAGS += -DCONFIG_SYNX_SUN=1\n"
+                "ccflags-y += -DCONFIG_SYNX_SUN=1\n"
+                "endif\n"
             ),
             "vendor/oplus/kernel/mm/mm_osvelte/lowmem-dbg.c": (
                 "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n{\n"
@@ -769,9 +841,16 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 69 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 76 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
+            self.assertIn("CONFIG_QTI_HW_FENCE_USE_SYNX=y", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdrivers.conf").read_text())
+            self.assertIn("CONFIG_QTI_HW_FENCE_USE_SYNX 1", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdriversconf.h").read_text())
+            self.assertIn("msm_hw_fence_synx_translation.o", (root / "vendor/qcom/opensource/mm-drivers/hw_fence/Kbuild").read_text())
+            self.assertIn("-DCONFIG_QTI_HW_FENCE=1", (root / "vendor/qcom/opensource/synx-kernel/msm/Kbuild").read_text())
+            lock_txt = (root / "vendor/oplus/kernel/synchronize/sched_assist_locking.c").read_text()
+            self.assertIn("chaos_dstate_hooks_work_fn", lock_txt)
+            self.assertIn("chaos-gate: sched_assist_locking tick", lock_txt)
             hw_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_hwsched.c").read_text()
             self.assertIn("chaos_hwsched_need_housekeep", hw_txt)
             self.assertIn("op13 M30: pin RT kgsl_hwsched kthread", hw_txt)
@@ -791,8 +870,8 @@ class TestVendorFix(unittest.TestCase):
             root_skip = pathlib.Path(td_skip)
             self._fixture(root_skip)
             hfi_before = (root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text()
-            r_skip = run_opt("vendor_fix.py", "--skip", "graphics-kernel", root_skip)
-            self.assertIn("vendor_fix: 40 fixes applied", r_skip.stdout)
+            r_skip = run_opt("vendor_fix.py", "--skip", "graphics-kernel", "--skip", "mm-drivers", "--skip", "synx-kernel", root_skip)
+            self.assertIn("vendor_fix: 43 fixes applied", r_skip.stdout)
             self.assertEqual((root_skip / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hfi.c").read_text(), hfi_before)
 
         with tempfile.TemporaryDirectory() as empty:

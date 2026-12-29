@@ -38,6 +38,10 @@ _MSM_DRV = "**/display-drivers/msm/msm_drv.c"
 _SDE_CRTC = "**/display-drivers/msm/sde/sde_crtc.c"
 _SDE_FENCE = "**/display-drivers/msm/sde/sde_fence.c"
 _CAM_TRACE = "**/camera-kernel/drivers/oplus/cam_sensor_module/cam_module_utils/cam_trace_custom.c"
+_HWF_KBUILD = "**/mm-drivers/hw_fence/Kbuild"
+_HWF_CONF = "**/mm-drivers/config/kalamammdrivers.conf"
+_HWF_CONF_H = "**/mm-drivers/config/kalamammdriversconf.h"
+_SYNX_KBUILD = "**/synx-kernel/msm/Kbuild"
 
 _KGSL_COND = (
     "static_branch_unlikely(&__scx_enabled) &&\n"
@@ -252,15 +256,170 @@ FIXES = [
          "chaos-soc kgsl lookahead+hold v2"),
     # sched_assist_locking
     _ins(_LOCK, "#include <trace/hooks/sched.h>\n", "",
-         "#include <linux/static_key.h>\n\n"
+         "#include <linux/static_key.h>\n#include <linux/workqueue.h>\n\n"
          "/* op13 fork: chaos-gate: sched_assist_locking header (opt/vendor_fix.py) */\n"
          "extern struct static_key_false __scx_enabled;\n",
          "chaos-gate: sched_assist_locking header"),
+    _ins(_LOCK,
+         "static void check_preempt_tick_locking(void *unused, struct cfs_rq *cfs_rq, struct sched_entity *curr)\n{\n"
+         "\tstruct task_struct *curr_task = entity_is_task(curr) ? task_of(curr) : NULL;\n"
+         "\tstruct oplus_task_struct *ots;\n", "",
+         "\n\t/* op13 M32: chaos-gate: sched_assist_locking tick (opt/vendor_fix.py) */\n"
+         "\tif (static_branch_unlikely(&__scx_enabled))\n\t\treturn;\n",
+         "chaos-gate: sched_assist_locking tick"),
     _ins(_LOCK,
          "static void update_locking_time(unsigned long time, bool in_cs)\n{\n\tstruct oplus_task_struct *ots;\n", "",
          "\n\t/* op13 fork: chaos-gate: sched_assist_locking time (opt/vendor_fix.py) */\n"
          "\tif (static_branch_unlikely(&__scx_enabled))\n\t\treturn;\n",
          "chaos-gate: sched_assist_locking time"),
+    (_LOCK,
+     "static int register_dstate_opt_vendor_hooks(void)\n{\n\tint ret = 0;\n\n"
+     "\tREGISTER_TRACE(android_vh_record_mutex_lock_starttime, record_mutex_lock_starttime_handler, NULL, out);\n"
+     "\tREGISTER_TRACE(android_vh_record_rtmutex_lock_starttime, record_rtmutex_lock_starttime_handler, NULL, out1);\n"
+     "\tREGISTER_TRACE(android_vh_record_rwsem_lock_starttime, record_rwsem_lock_starttime_handler, NULL, out2);\n\n"
+     "#ifdef CONFIG_PCPU_RWSEM_LOCKING_PROTECT\n"
+     "\tREGISTER_TRACE(android_vh_record_pcpu_rwsem_starttime, record_pcprwsem_starttime_handler, NULL, out3);\n"
+     "\tREGISTER_TRACE(android_vh_percpu_rwsem_wq_add, percpu_rwsem_wq_add_handler, NULL, out4);\n"
+     "#endif\n\n"
+     "\tREGISTER_TRACE(android_vh_alter_rwsem_list_add, android_vh_alter_rwsem_list_add_handler, NULL, out5);\n"
+     "\tREGISTER_TRACE(android_vh_mutex_wait_start, android_vh_mutex_wait_start_handler, NULL, out5);\n"
+     "\tREGISTER_TRACE(android_vh_rtmutex_wait_start, android_vh_rtmutex_wait_start_handler, NULL, out5);\n\n"
+     "#ifndef CONFIG_LOCKING_ENTITY_ELIGIBLE\n"
+     "\tREGISTER_TRACE(android_rvh_entity_tick, check_preempt_tick_locking, NULL, out6);\n"
+     "#endif\n\n"
+     "\treturn ret;\n\n"
+     "#ifndef CONFIG_LOCKING_ENTITY_ELIGIBLE\n"
+     "out6:\n"
+     "\tunregister_trace_android_vh_rtmutex_wait_start(\n"
+     "\t\t\t\tandroid_vh_rtmutex_wait_start_handler, NULL);\n"
+     "\tunregister_trace_android_vh_mutex_wait_start(\n"
+     "\t\t\t\t\tandroid_vh_mutex_wait_start_handler, NULL);\n"
+     "\tunregister_trace_android_vh_alter_rwsem_list_add(\n"
+     "\t\t\t\t\tandroid_vh_alter_rwsem_list_add_handler, NULL);\n"
+     "#endif\n"
+     "out5:\n"
+     "#ifdef CONFIG_PCPU_RWSEM_LOCKING_PROTECT\n"
+     "\tunregister_trace_android_vh_percpu_rwsem_wq_add(\n"
+     "\t\t\t\t\tpercpu_rwsem_wq_add_handler, NULL);\n"
+     "out4:\n"
+     "\tunregister_trace_android_vh_record_pcpu_rwsem_starttime(\n"
+     "\t\t\t\trecord_pcprwsem_starttime_handler, NULL);\n"
+     "out3:\n"
+     "#endif\n"
+     "\tunregister_trace_android_vh_record_rwsem_lock_starttime(\n"
+     "\t\t\t\trecord_rwsem_lock_starttime_handler, NULL);\n"
+     "out2:\n"
+     "\tunregister_trace_android_vh_record_rtmutex_lock_starttime(\n"
+     "\t\t\t\trecord_rtmutex_lock_starttime_handler, NULL);\n"
+     "out1:\n"
+     "\tunregister_trace_android_vh_record_mutex_lock_starttime(\n"
+     "\t\t\t\trecord_mutex_lock_starttime_handler, NULL);\n"
+     "out:\n"
+     "\treturn ret;\n}\n",
+     "/* op13 M32: chaos-gate: sched_assist_locking scx dyn-unreg (opt/vendor_fix.py) */\n"
+     "static void unregister_dstate_opt_vendor_hooks(void);\n\n"
+     "static int chaos_register_dstate_vh(void)\n{\n\tint ret = 0;\n\n"
+     "\tREGISTER_TRACE(android_vh_record_mutex_lock_starttime, record_mutex_lock_starttime_handler, NULL, out);\n"
+     "\tREGISTER_TRACE(android_vh_record_rtmutex_lock_starttime, record_rtmutex_lock_starttime_handler, NULL, out1);\n"
+     "\tREGISTER_TRACE(android_vh_record_rwsem_lock_starttime, record_rwsem_lock_starttime_handler, NULL, out2);\n\n"
+     "#ifdef CONFIG_PCPU_RWSEM_LOCKING_PROTECT\n"
+     "\tREGISTER_TRACE(android_vh_record_pcpu_rwsem_starttime, record_pcprwsem_starttime_handler, NULL, out3);\n"
+     "\tREGISTER_TRACE(android_vh_percpu_rwsem_wq_add, percpu_rwsem_wq_add_handler, NULL, out4);\n"
+     "#endif\n\n"
+     "\tREGISTER_TRACE(android_vh_alter_rwsem_list_add, android_vh_alter_rwsem_list_add_handler, NULL, out5);\n"
+     "\tREGISTER_TRACE(android_vh_mutex_wait_start, android_vh_mutex_wait_start_handler, NULL, out_rwsem);\n"
+     "\tREGISTER_TRACE(android_vh_rtmutex_wait_start, android_vh_rtmutex_wait_start_handler, NULL, out_mutex);\n\n"
+     "\treturn 0;\n\n"
+     "out_mutex:\n"
+     "\tunregister_trace_android_vh_mutex_wait_start(\n"
+     "\t\t\t\t\tandroid_vh_mutex_wait_start_handler, NULL);\n"
+     "out_rwsem:\n"
+     "\tunregister_trace_android_vh_alter_rwsem_list_add(\n"
+     "\t\t\t\t\tandroid_vh_alter_rwsem_list_add_handler, NULL);\n"
+     "out5:\n"
+     "#ifdef CONFIG_PCPU_RWSEM_LOCKING_PROTECT\n"
+     "\tunregister_trace_android_vh_percpu_rwsem_wq_add(\n"
+     "\t\t\t\t\tpercpu_rwsem_wq_add_handler, NULL);\n"
+     "out4:\n"
+     "\tunregister_trace_android_vh_record_pcpu_rwsem_starttime(\n"
+     "\t\t\t\trecord_pcprwsem_starttime_handler, NULL);\n"
+     "out3:\n"
+     "#endif\n"
+     "\tunregister_trace_android_vh_record_rwsem_lock_starttime(\n"
+     "\t\t\t\trecord_rwsem_lock_starttime_handler, NULL);\n"
+     "out2:\n"
+     "\tunregister_trace_android_vh_record_rtmutex_lock_starttime(\n"
+     "\t\t\t\trecord_rtmutex_lock_starttime_handler, NULL);\n"
+     "out1:\n"
+     "\tunregister_trace_android_vh_record_mutex_lock_starttime(\n"
+     "\t\t\t\trecord_mutex_lock_starttime_handler, NULL);\n"
+     "out:\n"
+     "\treturn ret;\n}\n\n"
+     "static DEFINE_MUTEX(chaos_dstate_hooks_lock);\n"
+     "static bool chaos_dstate_hooks_active;\n\n"
+     "static void chaos_dstate_hooks_work_fn(struct work_struct *work)\n{\n"
+     "\tmutex_lock(&chaos_dstate_hooks_lock);\n"
+     "\tfor (;;) {\n"
+     "\t\tbool want = !static_branch_unlikely(&__scx_enabled);\n\n"
+     "\t\tif (want == chaos_dstate_hooks_active)\n"
+     "\t\t\tbreak;\n"
+     "\t\tif (want) {\n"
+     "\t\t\tif (chaos_register_dstate_vh() != 0)\n"
+     "\t\t\t\tbreak;\n"
+     "\t\t\tchaos_dstate_hooks_active = true;\n"
+     "\t\t} else {\n"
+     "\t\t\tunregister_dstate_opt_vendor_hooks();\n"
+     "\t\t\tchaos_dstate_hooks_active = false;\n"
+     "\t\t}\n"
+     "\t}\n"
+     "\tmutex_unlock(&chaos_dstate_hooks_lock);\n}\n"
+     "static DECLARE_WORK(chaos_dstate_hooks_work, chaos_dstate_hooks_work_fn);\n\n"
+     "static void chaos_locking_scx_cb(void *unused, int enabled)\n{\n"
+     "\tschedule_work(&chaos_dstate_hooks_work);\n}\n\n"
+     "static int register_dstate_opt_vendor_hooks(void)\n{\n"
+     "\tint ret = chaos_register_dstate_vh();\n\n"
+     "\tif (ret)\n"
+     "\t\treturn ret;\n\n"
+     "#ifndef CONFIG_LOCKING_ENTITY_ELIGIBLE\n"
+     "\tREGISTER_TRACE(android_rvh_entity_tick, check_preempt_tick_locking, NULL, out6);\n"
+     "#endif\n"
+     "\treturn 0;\n\n"
+     "#ifndef CONFIG_LOCKING_ENTITY_ELIGIBLE\n"
+     "out6:\n"
+     "\tunregister_dstate_opt_vendor_hooks();\n"
+     "\treturn ret;\n"
+     "#endif\n}\n",
+     "chaos-gate: sched_assist_locking scx dyn-unreg"),
+    (_LOCK,
+     "\tret = register_dstate_opt_vendor_hooks();\n"
+     "\tif (ret != 0)\n"
+     "\t\treturn ret;\n\n"
+     "\tpr_info(\"%s succeed!\\n\", __func__);\n"
+     "\treturn 0;\n}\n\n"
+     "void sched_assist_locking_exit(void)\n{\n"
+     "\tunregister_dstate_opt_vendor_hooks();\n"
+     "\tpr_info(\"%s exit init succeed!\\n\", __func__);\n}\n",
+     "\tret = register_dstate_opt_vendor_hooks();\n"
+     "\tif (ret != 0)\n"
+     "\t\treturn ret;\n"
+     "\t/* op13 M32: chaos-gate: sched_assist_locking scx init/exit (opt/vendor_fix.py) */\n"
+     "\tchaos_dstate_hooks_active = true;\n"
+     "\tregister_trace_android_vh_scx_enabled(chaos_locking_scx_cb, NULL);\n"
+     "\tif (static_branch_unlikely(&__scx_enabled))\n"
+     "\t\tschedule_work(&chaos_dstate_hooks_work);\n\n"
+     "\tpr_info(\"%s succeed!\\n\", __func__);\n"
+     "\treturn 0;\n}\n\n"
+     "void sched_assist_locking_exit(void)\n{\n"
+     "\tunregister_trace_android_vh_scx_enabled(chaos_locking_scx_cb, NULL);\n"
+     "\tcancel_work_sync(&chaos_dstate_hooks_work);\n"
+     "\tmutex_lock(&chaos_dstate_hooks_lock);\n"
+     "\tif (chaos_dstate_hooks_active) {\n"
+     "\t\tunregister_dstate_opt_vendor_hooks();\n"
+     "\t\tchaos_dstate_hooks_active = false;\n"
+     "\t}\n"
+     "\tmutex_unlock(&chaos_dstate_hooks_lock);\n"
+     "\tpr_info(\"%s exit init succeed!\\n\", __func__);\n}\n",
+     "chaos-gate: sched_assist_locking scx init/exit"),
     # 6.18 Rust ashmem private_data guard
     ("**/mm_osvelte/lowmem-dbg.c",
      "static int iter_ashmem(const void *p, struct file *file, unsigned fd)\n{\n"
@@ -1464,6 +1623,33 @@ FIXES = [
      "/* op13 M24: export full tracepoint + static_call trampoline (opt/vendor_fix.py) */\n"
      "EXPORT_TRACEPOINT_SYMBOL(cam_tracing_mark_write);\n",
      "EXPORT_TRACEPOINT_SYMBOL(cam_tracing_mark_write)"),
+    # M32-1: unlock GPU <-> Display DPU Hardware Fence (msm_hw_fence <-> synx-driver)
+    # Deliberately keeps CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT off (default msm_hw_fence.enable=N)
+    # so flashed boot.img stays 100% boot-safe while fastboot boot msm_hw_fence.enable=1 unlocks SOCCP hw-fences.
+    _ins(_HWF_CONF, "export CONFIG_QTI_HW_FENCE=y\n", "",
+         "# op13 M32: enable hw_fence synx translation/interop (opt/vendor_fix.py)\n"
+         "export CONFIG_QTI_HW_FENCE_USE_SYNX=y\n",
+         "CONFIG_QTI_HW_FENCE_USE_SYNX=y"),
+    _ins(_HWF_CONF_H, "#define CONFIG_QTI_HW_FENCE 1\n", "",
+         "/* op13 M32: enable hw_fence synx translation/interop (opt/vendor_fix.py) */\n"
+         "#define CONFIG_QTI_HW_FENCE_USE_SYNX 1\n",
+         "CONFIG_QTI_HW_FENCE_USE_SYNX 1"),
+    _ins(_HWF_KBUILD, "msm_hw_fence-$(CONFIG_DEBUG_FS) += src/hw_fence_ioctl.o\n", "",
+         "# op13 M32: build hw_fence <-> synx translation & interop objects (opt/vendor_fix.py)\n"
+         "msm_hw_fence-$(CONFIG_QTI_HW_FENCE_USE_SYNX) += src/msm_hw_fence_synx_translation.o \\\n"
+         "\t\tsrc/hw_fence_drv_interop.o\n",
+         "msm_hw_fence_synx_translation.o"),
+    _ins(_SYNX_KBUILD,
+         "ifeq ($(CONFIG_ARCH_SUN), y)\n"
+         "$(info within KBUILD file CONFIG_ARCH_PINEAPPLE = $(CONFIG_ARCH_SUN))\n"
+         "# include $(SYNX_ROOT)/config/sun.mk\n"
+         "KBUILD_CPPFLAGS += -DCONFIG_SYNX_SUN=1\n"
+         "ccflags-y += -DCONFIG_SYNX_SUN=1\n",
+         "endif\n",
+         "# op13 M32: wire synx-driver to msm_hw_fence synx ops & interop (opt/vendor_fix.py)\n"
+         "KBUILD_CPPFLAGS += -DCONFIG_QTI_HW_FENCE=1\n"
+         "ccflags-y += -DCONFIG_QTI_HW_FENCE=1\n",
+         "DCONFIG_QTI_HW_FENCE=1"),
 ]
 
 

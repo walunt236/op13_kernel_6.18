@@ -255,7 +255,13 @@ _OP13_FIX_CHECKS = "\n".join(
          tuple(f"chaos-gate: sa_fair {k}" for k in ("replace_next", "check_preempt", "can_migrate"))),
         (_VO + "cpu/sched/sched_assist/sched_assist.c", ("chaos-sensor: sched_assist task hint", "chaos-sensor: sched_assist register")),
         (_VO + "cpu/sched/frame_boost/frame_group.c", ("chaos-sensor: frame_group hint", "chaos-sensor: frame_group register", "op13 M18: guard unlocked/remote rq")),
-        (_VO + "synchronize/sched_assist_locking.c", ("chaos-gate: sched_assist_locking header", "chaos-gate: sched_assist_locking time")),
+        (_VO + "synchronize/sched_assist_locking.c", (
+            "chaos-gate: sched_assist_locking header",
+            "chaos-gate: sched_assist_locking tick",
+            "chaos-gate: sched_assist_locking time",
+            "chaos-gate: sched_assist_locking scx dyn-unreg",
+            "chaos-gate: sched_assist_locking scx init/exit",
+        )),
         (_VO + "synchronize/futex.c", ("op13 M17: CONFIG_SCHEDSTATS=n", "op13 M17: skip sched_statistics sleep_start")),
         (_VQ + "wlan/qcacld-3.0/core/hdd/inc/wlan_hdd_main.h", ("wdev->wiphy fallback",)),
         (_VQ + "dataipa/drivers/platform/msm/gsi/gsi.c", ("error instead of BUG",)),
@@ -265,7 +271,7 @@ _OP13_FIX_CHECKS = "\n".join(
 )
 
 VENDOR_CACHE_TAIL = (
-    '\tpython3 -I "$ROOT/opt/vendor_fix.py" --skip graphics-kernel "$P1/tree"\n'
+    '\tpython3 -I "$ROOT/opt/vendor_fix.py" --skip graphics-kernel --skip mm-drivers --skip synx-kernel "$P1/tree"\n'
     '\tif [ -n "$VK1" ]; then\n\t\tvp_save "$P1" "op13-$VK1"\n\tfi\nfi\nop13_fix_ok=1\n'
     "while IFS='|' read -r _rel _want; do\n"
     '\t[ -n "$_rel" ] || continue\n\t_f=$P1/tree/$_rel\n\tif [ ! -f "$_f" ]; then\n'
@@ -648,6 +654,29 @@ def patch_build_tp():
                 'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n',
                 "--only graphics-kernel", "[opt] build_tp.sh: tp_op13_fix.py anchor count != 1",
                 "[opt] build_tp.sh: 注入 KGSL Zero-TZ/M16 GPU UV + smcinvoke 日志降噪")
+    sm = 'python3 -I "$ROOT/opt/vendor_fix.py" --if-present --only smcinvoke "$TP"\n'
+    inject_once("scripts/build_tp.sh", sm, sm +
+                'python3 -I "$ROOT/opt/vendor_fix.py" --only mm-drivers "$TP"\n'
+                'python3 -I "$ROOT/opt/vendor_fix.py" --only synx-kernel "$TP"\n',
+                "--only mm-drivers", "[opt] build_tp.sh: smcinvoke vendor_fix anchor count != 1",
+                "[opt] build_tp.sh: 注入 M32 hw_fence <-> synx 硬件围栏桥接")
+    old_repos = (
+        '\t"synx|synx-kernel|SYNX_ROOT=%D|"\n'
+        '\t"sync_fence|mm-drivers/sync_fence|SYNC_FENCE_ROOT=%P/|"\n'
+        '\t"msm_ext_display|mm-drivers/msm_ext_display|MSM_EXT_DISPLAY_ROOT=%P/|"\n'
+        '\t"hw_fence|mm-drivers/hw_fence|MSM_HW_FENCE_ROOT=%P/|%T/synx-kernel/msm/synx %T/synx-kernel/include %T/synx-kernel/include/uapi %T/synx-kernel/include/uapi/synx/media"\n'
+    )
+    new_repos = (
+        '\t# op13 M32: build hw_fence before synx so synx links synx_hwfence_* ops (opt/apply_inject.py)\n'
+        '\t"hw_fence|mm-drivers/hw_fence|MSM_HW_FENCE_ROOT=%P/|%T/synx-kernel/msm/synx %T/synx-kernel/include %T/synx-kernel/include/uapi %T/synx-kernel/include/uapi/synx/media"\n'
+        '\t"synx|synx-kernel|SYNX_ROOT=%D|"\n'
+        '\t"sync_fence|mm-drivers/sync_fence|SYNC_FENCE_ROOT=%P/|"\n'
+        '\t"msm_ext_display|mm-drivers/msm_ext_display|MSM_EXT_DISPLAY_ROOT=%P/|"\n'
+    )
+    inject_once("scripts/build_tp.sh", old_repos, new_repos,
+                "op13 M32: build hw_fence before synx",
+                "[opt] build_tp.sh: REPOS synx/hw_fence order anchor count != 1",
+                "[opt] build_tp.sh: 调整 hw_fence 在 synx 之前构建以传递 synx_hwfence_* 符号")
 
 
 def patch_build_soc():
