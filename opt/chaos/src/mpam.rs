@@ -46,6 +46,85 @@ const NOC_VHIGH: u8 = 4;
 /// Sentinel forcing hardware reconciliation on first step when initial configfs read failed.
 const GEAR_UNKNOWN: u8 = 0xff;
 
+/// SM8750 QTimer frequency (19.2 MHz) used by `slc/monitors_data` timestamps.
+const QTIMER_KHZ: u128 = 19_200;
+
+/// M33-3 real silicon SLC contention thresholds:
+/// GPU holds >= 2.5 MiB while CPU is squeezed < 2.0 MiB and suffers >= 1.5M/s (~96 MB/s) read misses.
+const SLC_THRASH_GPU_KB: u32 = 2560;
+const SLC_THRASH_CPU_KB_MAX: u32 = 2048;
+const SLC_THRASH_MISS_KPS: u32 = 1500;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlcMonitorSample {
+    pub timestamp: u64,
+    pub cpu_cap_lines: u32,
+    pub cpu_miss_cnt: u64,
+    pub gpu_cap_lines: u32,
+    pub gpu_miss_cnt: u64,
+}
+
+/// Parse `/config/platform_mpam/slc/monitors_data` passive shared-memory snapshot.
+pub fn parse_slc_monitors_data(s: &str) -> Option<SlcMonitorSample> {
+    let mut out = SlcMonitorSample::default();
+    let mut section = 0u8; // 1 = apps part 0, 2 = gpu
+    for raw in s.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(ts) = line.strip_prefix("timestamp=") {
+            if let Ok(v) = ts.trim().parse::<u64>() {
+                out.timestamp = v;
+            }
+            continue;
+        }
+        if line.starts_with("apps part 0") {
+            section = 1;
+            continue;
+        }
+        if line.starts_with("gpu:") {
+            section = 2;
+            continue;
+        }
+        if line.ends_with(':') {
+            section = 0;
+            continue;
+        }
+        for tok in line.split(',') {
+            let tok = tok.trim();
+            if let Some(v) = tok.strip_prefix("cap_cnt=") {
+                if let Ok(n) = v.parse::<u32>() {
+                    match section {
+                        1 => out.cpu_cap_lines = n,
+                        2 => out.gpu_cap_lines = n,
+                        _ => {}
+                    }
+                }
+            } else if let Some(v) = tok.strip_prefix("miss_cnt=") {
+                if let Ok(n) = v.parse::<u64>() {
+                    match section {
+                        1 => out.cpu_miss_cnt = n,
+                        2 => out.gpu_miss_cnt = n,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    if out.timestamp > 0 { Some(out) } else { None }
+}
+
+/// Compute hardware read-miss rate (kilo-misses/sec) between two 19.2 MHz QTimer snapshots.
+pub fn compute_miss_rate_kps(prev: SlcMonitorSample, cur: SlcMonitorSample) -> u32 {
+    if cur.timestamp <= prev.timestamp || cur.cpu_miss_cnt < prev.cpu_miss_cnt {
+        return 0;
+    }
+    let dt_ticks = (cur.timestamp - prev.timestamp) as u128;
+    let d_miss = (cur.cpu_miss_cnt - prev.cpu_miss_cnt) as u128;
+    ((d_miss * QTIMER_KHZ) / dt_ticks).min(u32::MAX as u128) as u32
+}
+
 const DWELL_NS: u64 = 3_000_000_000;
 const BG_SCAN_INTERVAL_NS: u64 = 2_000_000_000;
 const CPU_MPAM_RETRY_NS: u64 = 10_000_000_000;
@@ -142,6 +221,7 @@ pub fn compute_mpam_policy(
     frame_active: bool,
     bottleneck: Bottleneck,
     amu_memwall_cpus: u8,
+    slc_gpu_thrash: bool,
 ) -> MpamPolicy {
     if !screen_on {
         return MpamPolicy {
@@ -159,6 +239,12 @@ pub fn compute_mpam_policy(
         && !touch_active
         && !(frame_active && bottleneck == Bottleneck::Gpu);
 
+    let slc_thrash_shield = slc_gpu_thrash
+        && gpu_busy_pct < 40
+        && !touch_active
+        && regime != REGIME_GAME
+        && !(frame_active && bottleneck == Bottleneck::Gpu);
+
     let slc_gpu = if ((regime == REGIME_MEMWALL || regime == REGIME_COMPUTE)
         && gpu_busy_pct < 5
         && !touch_active
@@ -166,12 +252,15 @@ pub fn compute_mpam_policy(
         || amu_memwall_burst
     {
         SLC_GEAR_BYPASS
+    } else if slc_thrash_shield {
+        SLC_GEAR_LOW
     } else {
         SLC_GEAR_HIGH
     };
 
     let slc_nsp = if matches!(regime, REGIME_GAME | REGIME_MEMWALL | REGIME_COMPUTE)
         || amu_memwall_burst
+        || slc_thrash_shield
     {
         SLC_GEAR_LOW
     } else {
@@ -191,7 +280,7 @@ pub fn compute_mpam_policy(
         REGIME_MEMWALL => (NOC_HIGH, NOC_VHIGH, NOC_LOW, NOC_LOW),
         REGIME_COMPUTE => (NOC_HIGH, NOC_HIGH, NOC_LOW, NOC_LOW),
         REGIME_IDLE | REGIME_UI | REGIME_MIXED | REGIME_THERMAL | _ => {
-            if amu_memwall_burst {
+            if amu_memwall_burst || slc_thrash_shield {
                 (NOC_HIGH, NOC_VHIGH, NOC_LOW, NOC_LOW)
             } else {
                 (NOC_LOW, NOC_LOW, NOC_LOW, NOC_LOW)
@@ -317,6 +406,15 @@ pub struct MpamController {
     noc_c1_path: Option<PathBuf>,
     noc_gpu_path: Option<PathBuf>,
     noc_nsp_path: Option<PathBuf>,
+    slc_mon_data_path: Option<PathBuf>,
+    slc_mon_cpu_cfg: Option<PathBuf>,
+    slc_mon_gpu_cfg: Option<PathBuf>,
+    slc_mon_enabled: bool,
+    slc_prev_sample: Option<SlcMonitorSample>,
+    slc_cpu_kb: u32,
+    slc_gpu_kb: u32,
+    slc_cpu_miss_kps: u32,
+    slc_gpu_thrash: bool,
     cpu_mpam_ready: bool,
     cpu_bully_tasks: PathBuf,
     cpu_default_tasks: PathBuf,
@@ -346,6 +444,9 @@ impl MpamController {
         let noc_c1_path = opt("noc_bw/cpu_cluster1/schemata");
         let noc_gpu_path = opt("noc_bw/gpu/schemata");
         let noc_nsp_path = opt("noc_bw/nsp/schemata");
+        let slc_mon_data_path = opt("slc/monitors_data");
+        let slc_mon_cpu_cfg = opt("slc/apps/partid0/monitor_schemata");
+        let slc_mon_gpu_cfg = opt("slc/gpu/monitor_schemata");
 
         // Sync initial cache from actual hardware configfs gears so a crash/SIGKILL restart
         // never leaves GPU stuck in SLC_GEAR_BYPASS or stale NoC gears.
@@ -365,6 +466,15 @@ impl MpamController {
             noc_c1_path,
             noc_gpu_path,
             noc_nsp_path,
+            slc_mon_data_path,
+            slc_mon_cpu_cfg,
+            slc_mon_gpu_cfg,
+            slc_mon_enabled: false,
+            slc_prev_sample: None,
+            slc_cpu_kb: 0,
+            slc_gpu_kb: 0,
+            slc_cpu_miss_kps: 0,
+            slc_gpu_thrash: false,
             cpu_mpam_ready: false,
             cpu_bully_tasks: Path::new(CPU_MPAM_ROOT).join("bg_bully/tasks"),
             cpu_default_tasks: Path::new(CPU_MPAM_ROOT).join("default/tasks"),
@@ -382,8 +492,60 @@ impl MpamController {
             last_amu_mw: 0,
         };
         ctl.try_init_cpu_mpam();
+        ctl.set_slc_monitors(true);
+        ctl.poll_slc_monitors();
         ctl.write_status(0);
         ctl
+    }
+
+    fn set_slc_monitors(&mut self, enable: bool) {
+        if self.slc_mon_enabled == enable {
+            return;
+        }
+        let val = if enable { "cap=1,miss=1\n" } else { "cap=0,miss=0\n" };
+        let mut any_ok = false;
+        if let Some(p) = &self.slc_mon_cpu_cfg {
+            if fs::write(p, val).is_ok() {
+                any_ok = true;
+            }
+        }
+        if let Some(p) = &self.slc_mon_gpu_cfg {
+            if fs::write(p, val).is_ok() {
+                any_ok = true;
+            }
+        }
+        if enable {
+            self.slc_mon_enabled = any_ok;
+        } else {
+            self.slc_mon_enabled = false;
+            self.slc_prev_sample = None;
+            self.slc_gpu_thrash = false;
+        }
+    }
+
+    fn poll_slc_monitors(&mut self) {
+        if !self.slc_mon_enabled {
+            return;
+        }
+        let Some(p) = &self.slc_mon_data_path else {
+            return;
+        };
+        let Ok(raw) = fs::read_to_string(p) else {
+            return;
+        };
+        let Some(sample) = parse_slc_monitors_data(&raw) else {
+            return;
+        };
+        // 64B cache lines -> KiB = lines >> 4
+        self.slc_cpu_kb = sample.cpu_cap_lines >> 4;
+        self.slc_gpu_kb = sample.gpu_cap_lines >> 4;
+        if let Some(prev) = self.slc_prev_sample {
+            self.slc_cpu_miss_kps = compute_miss_rate_kps(prev, sample);
+            self.slc_gpu_thrash = self.slc_gpu_kb >= SLC_THRASH_GPU_KB
+                && self.slc_cpu_kb < SLC_THRASH_CPU_KB_MAX
+                && self.slc_cpu_miss_kps >= SLC_THRASH_MISS_KPS;
+        }
+        self.slc_prev_sample = Some(sample);
     }
 
     pub fn is_available(&self) -> bool {
@@ -556,6 +718,7 @@ impl MpamController {
 
     pub fn restore_all(&mut self) {
         self.apply_policy(MpamPolicy::stock());
+        self.set_slc_monitors(false);
         if self.cpu_mpam_ready {
             let pids: Vec<u32> = self.tagged_bg_pids.drain().map(|(pid, _)| pid).collect();
             for pid in pids {
@@ -598,6 +761,11 @@ impl MpamController {
         if self.paused {
             self.paused = false;
             self.last_gear_ns = 0;
+            self.set_slc_monitors(true);
+        }
+
+        if now_ns.saturating_sub(self.last_status_ns) >= STATUS_INTERVAL_NS {
+            self.poll_slc_monitors();
         }
 
         let target = compute_mpam_policy(
@@ -608,6 +776,7 @@ impl MpamController {
             frame_active,
             bottleneck,
             amu_memwall_cpus,
+            self.slc_gpu_thrash,
         );
         // Immediate promotion when restoring GPU LLCC from BYPASS/LOW -> HIGH or initial reconcile;
         // apply 3.0s dwell on all other SLC/NoC transitions to avoid SCMI churn.
@@ -630,7 +799,7 @@ impl MpamController {
     fn write_status(&mut self, now_ns: u64) {
         self.last_status_ns = now_ns;
         let line = format!(
-            "m27={} paused={} plat={} cpu_mpam={} slc_gpu={} slc_nsp={} noc={}/{}/{}/{} bg_pids={} bg_tags={} amu_mw={} writes={}",
+            "m27={} paused={} plat={} cpu_mpam={} slc_gpu={} slc_nsp={} noc={}/{}/{}/{} slc_mon={} slc_kb={}/{} miss_kps={} thrash={} bg_pids={} bg_tags={} amu_mw={} writes={}",
             self.is_available(),
             self.paused,
             self.slc_gpu_path.is_some() || self.noc_c0_path.is_some(),
@@ -641,6 +810,11 @@ impl MpamController {
             self.cur.noc_c1,
             self.cur.noc_gpu,
             self.cur.noc_nsp,
+            self.slc_mon_enabled,
+            self.slc_cpu_kb,
+            self.slc_gpu_kb,
+            self.slc_cpu_miss_kps,
+            self.slc_gpu_thrash as u8,
             self.tagged_bg_pids.len(),
             self.bg_tags,
             self.last_amu_mw,
@@ -664,24 +838,24 @@ mod tests {
 
     #[test]
     fn test_mpam_policy_regimes() {
-        let off = compute_mpam_policy(REGIME_IDLE, false, 0, false, false, Bottleneck::None, 0);
+        let off = compute_mpam_policy(REGIME_IDLE, false, 0, false, false, Bottleneck::None, 0, false);
         assert_eq!(off.slc_gpu, SLC_GEAR_BYPASS);
         assert_eq!(off.slc_nsp, SLC_GEAR_LOW);
         assert_eq!((off.noc_c0, off.noc_c1, off.noc_gpu), (NOC_LOW, NOC_LOW, NOC_LOW));
 
         // Screen-on IDLE and UI MUST match identical calm stock gears (zero IDLE<->UI SCMI churn).
-        let idle_on = compute_mpam_policy(REGIME_IDLE, true, 0, false, false, Bottleneck::None, 0);
-        let ui_touch = compute_mpam_policy(REGIME_UI, true, 18, true, true, Bottleneck::Cpu, 0);
+        let idle_on = compute_mpam_policy(REGIME_IDLE, true, 0, false, false, Bottleneck::None, 0, false);
+        let ui_touch = compute_mpam_policy(REGIME_UI, true, 18, true, true, Bottleneck::Cpu, 0, false);
         assert_eq!(idle_on, MpamPolicy::stock());
         assert_eq!(ui_touch, MpamPolicy::stock());
 
-        let game_gpu = compute_mpam_policy(REGIME_GAME, true, 82, false, true, Bottleneck::Gpu, 0);
+        let game_gpu = compute_mpam_policy(REGIME_GAME, true, 82, false, true, Bottleneck::Gpu, 0, true);
         assert_eq!(game_gpu.slc_gpu, SLC_GEAR_HIGH);
         assert_eq!(game_gpu.slc_nsp, SLC_GEAR_LOW);
         assert_eq!(game_gpu.noc_gpu, NOC_VHIGH);
         assert_eq!(game_gpu.noc_c1, NOC_HIGH);
 
-        let memwall = compute_mpam_policy(REGIME_MEMWALL, true, 2, false, false, Bottleneck::Mem, 0);
+        let memwall = compute_mpam_policy(REGIME_MEMWALL, true, 2, false, false, Bottleneck::Mem, 0, false);
         assert_eq!(memwall.slc_gpu, SLC_GEAR_BYPASS);
         assert_eq!(memwall.noc_c1, NOC_VHIGH);
         assert_eq!(memwall.noc_c0, NOC_HIGH);
@@ -689,13 +863,36 @@ mod tests {
 
         // M28 AMU hardware memory-wall burst promotes SLC/NoC even in MIXED regime,
         // while staying calm if touch is active or GPU is busy.
-        let amu_mw = compute_mpam_policy(REGIME_MIXED, true, 1, false, false, Bottleneck::None, 2);
+        let amu_mw = compute_mpam_policy(REGIME_MIXED, true, 1, false, false, Bottleneck::None, 2, false);
         assert_eq!(amu_mw.slc_gpu, SLC_GEAR_BYPASS);
         assert_eq!(amu_mw.slc_nsp, SLC_GEAR_LOW);
         assert_eq!((amu_mw.noc_c0, amu_mw.noc_c1), (NOC_HIGH, NOC_VHIGH));
 
-        let amu_touch_safe = compute_mpam_policy(REGIME_MIXED, true, 1, true, false, Bottleneck::None, 3);
+        let amu_touch_safe = compute_mpam_policy(REGIME_MIXED, true, 1, true, false, Bottleneck::None, 3, false);
         assert_eq!(amu_touch_safe, MpamPolicy::stock());
+
+        // M33-3 real silicon SLC contention shields CPU with gentle SLC_GEAR_LOW + NoC boost
+        // while never throttling busy/gaming/touch-active GPU.
+        let slc_shield = compute_mpam_policy(REGIME_MIXED, true, 18, false, false, Bottleneck::Cpu, 0, true);
+        assert_eq!(slc_shield.slc_gpu, SLC_GEAR_LOW);
+        assert_eq!(slc_shield.slc_nsp, SLC_GEAR_LOW);
+        assert_eq!((slc_shield.noc_c0, slc_shield.noc_c1), (NOC_HIGH, NOC_VHIGH));
+
+        let slc_gpu_busy_safe = compute_mpam_policy(REGIME_MIXED, true, 55, false, true, Bottleneck::Gpu, 0, true);
+        assert_eq!(slc_gpu_busy_safe, MpamPolicy::stock());
+    }
+
+    #[test]
+    fn test_slc_monitors_data_parser_and_miss_rate() {
+        let s1 = "timestamp=371968486175\napps part 0:\ncap_cnt=115193,miss_cnt=4059232\ngpu:\ncap_cnt=49152,miss_cnt=100\nnsp:\ncap_cnt=0\n";
+        let s2 = "timestamp=371987686175\napps part 0:\ncap_cnt=24576,miss_cnt=6559232\ngpu:\ncap_cnt=49152,miss_cnt=200\nnsp:\ncap_cnt=0\n";
+        let p1 = parse_slc_monitors_data(s1).expect("parse s1");
+        let p2 = parse_slc_monitors_data(s2).expect("parse s2");
+        assert_eq!(p1.cpu_cap_lines >> 4, 7199);
+        assert_eq!(p1.gpu_cap_lines >> 4, 3072);
+        // dt = 19_200_000 ticks = exactly 1.0s; d_miss = 2_500_000 -> 2500 kps
+        assert_eq!(compute_miss_rate_kps(p1, p2), 2500);
+        assert_eq!(compute_miss_rate_kps(p2, p1), 0);
     }
 
     #[test]

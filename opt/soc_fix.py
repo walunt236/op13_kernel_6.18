@@ -454,6 +454,24 @@ for _edit in (
      "\tif (delta_ns < ms_to_ktime(memlat_data->sample_ms))\n",
      "\tif (delta_ns < ms_to_ktime(chaos_memlat_eff_sample_ms(memlat_data->sample_ms)))\n",
      "delta_ns < ms_to_ktime(chaos_memlat_eff_sample_ms"),
+    # M33-2: SM8750 LLCC v6 replacement upgrade (SM8850 canoe parity: stale_en + mru_uncap_en + vict_prio)
+    # plus 256 KiB hard-reserved CPUSS way 31 (0x80000000, 100% disjoint from LLCC_ISLAND1's 0x7FFFFFFF).
+    ("drivers/soc/qcom/llcc-qcom.c",
+     "static const struct llcc_slice_config sun_data[] = {\n"
+     "\t{LLCC_CPUSS,     1, 5120, 1, 0, 0xFFFFFFFF, 0, 0, 0, 0, 0, 1,\n"
+     "\t\t\t\t\t\t1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},\n",
+     "static const struct llcc_slice_config sun_data[] = {\n"
+     "\t/* op13 M33: LLCC v6 way-31 (256KB) CPUSS hard-lock + stale/mru_uncap/vict_prio (opt/soc_fix.py) */\n"
+     "\t{LLCC_CPUSS,     1, 5120, 1, 0, 0x7FFFFFFF, 0x80000000, 0, 0, 0, 0, 1,\n"
+     "\t\t\t\t\t\t1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0},\n",
+     "op13 M33: LLCC v6 way-31 (256KB) CPUSS hard-lock"),
+    ("drivers/soc/qcom/llcc-qcom.c",
+     "\t{LLCC_MMUHWT,   18,  768, 1, 1, 0xFFFFFFFF, 0, 0, 0, 0, 0, 1,\n"
+     "\t\t\t\t\t\t0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},\n",
+     "\t/* op13 M33: LLCC v6 MMUHWT mru_uncap + vict_prio (opt/soc_fix.py) */\n"
+     "\t{LLCC_MMUHWT,   18,  768, 1, 1, 0xFFFFFFFF, 0, 0, 0, 0, 0, 1,\n"
+     "\t\t\t\t\t\t0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0},\n",
+     "op13 M33: LLCC v6 MMUHWT mru_uncap + vict_prio"),
     ("drivers/soc/qcom/llcc_heuristics.c", "#include <linux/of.h>\n",
      "#include <linux/of.h>\n#include <linux/mutex.h>\n#include <linux/workqueue.h>\n#include <linux/jiffies.h>\n#include <linux/ktime.h>\n#include <linux/chaos_soc.h>\n",
      "#include <linux/chaos_soc.h>"),

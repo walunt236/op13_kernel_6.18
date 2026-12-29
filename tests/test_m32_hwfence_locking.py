@@ -35,6 +35,12 @@ class TestM32HwFenceAndLocking(unittest.TestCase):
                     "msm_hw_fence-y := src/msm_hw_fence.o\n"
                     "msm_hw_fence-$(CONFIG_DEBUG_FS) += src/hw_fence_ioctl.o\n"
                 ),
+                "mm-drivers/hw_fence/src/hw_fence_drv_utils.c": (
+                    "\twhile (drv_data->has_soccp) {\n"
+                    "\t\twait_event(drv_data->soccp_wait_queue,\n"
+                    "\t\t\tatomic_read(&drv_data->signaled_clients_mask) != 0);\n"
+                    "\t}\n"
+                ),
                 "synx-kernel/msm/Kbuild": (
                     "ifeq ($(CONFIG_ARCH_SUN), y)\n"
                     "$(info within KBUILD file CONFIG_ARCH_PINEAPPLE = $(CONFIG_ARCH_SUN))\n"
@@ -50,7 +56,7 @@ class TestM32HwFenceAndLocking(unittest.TestCase):
                 p.write_text(body, encoding="utf-8", newline="\n")
 
             r_mm = run_py("vendor_fix.py", "--only", "mm-drivers", root)
-            self.assertIn("3 fixes applied", r_mm.stdout)
+            self.assertIn("4 fixes applied", r_mm.stdout)
             r_mm2 = run_py("vendor_fix.py", "--only", "mm-drivers", root)
             self.assertIn("0 fixes applied", r_mm2.stdout)
 
@@ -62,13 +68,15 @@ class TestM32HwFenceAndLocking(unittest.TestCase):
             conf = (root / "mm-drivers/config/kalamammdrivers.conf").read_text()
             conf_h = (root / "mm-drivers/config/kalamammdriversconf.h").read_text()
             kb = (root / "mm-drivers/hw_fence/Kbuild").read_text()
+            ut = (root / "mm-drivers/hw_fence/src/hw_fence_drv_utils.c").read_text()
             sx = (root / "synx-kernel/msm/Kbuild").read_text()
 
-            # Translation + interop enabled, default runtime toggle stays OFF (boot-safe)
+            # Translation + interop + M33 default-ON + TASK_IDLE hung_task fix
             self.assertIn("export CONFIG_QTI_HW_FENCE_USE_SYNX=y", conf)
+            self.assertIn("export CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT=y", conf)
             self.assertIn("#define CONFIG_QTI_HW_FENCE_USE_SYNX 1", conf_h)
-            self.assertNotIn("CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT", conf)
-            self.assertNotIn("CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT", conf_h)
+            self.assertIn("#define CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT 1", conf_h)
+            self.assertIn("wait_event_idle(drv_data->soccp_wait_queue", ut)
             self.assertIn("src/msm_hw_fence_synx_translation.o", kb)
             self.assertIn("src/hw_fence_drv_interop.o", kb)
             self.assertIn("-DCONFIG_QTI_HW_FENCE=1", sx)

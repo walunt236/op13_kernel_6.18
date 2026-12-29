@@ -41,6 +41,7 @@ _CAM_TRACE = "**/camera-kernel/drivers/oplus/cam_sensor_module/cam_module_utils/
 _HWF_KBUILD = "**/mm-drivers/hw_fence/Kbuild"
 _HWF_CONF = "**/mm-drivers/config/kalamammdrivers.conf"
 _HWF_CONF_H = "**/mm-drivers/config/kalamammdriversconf.h"
+_HWF_UTILS = "**/mm-drivers/hw_fence/src/hw_fence_drv_utils.c"
 _SYNX_KBUILD = "**/synx-kernel/msm/Kbuild"
 
 _KGSL_COND = (
@@ -1623,22 +1624,34 @@ FIXES = [
      "/* op13 M24: export full tracepoint + static_call trampoline (opt/vendor_fix.py) */\n"
      "EXPORT_TRACEPOINT_SYMBOL(cam_tracing_mark_write);\n",
      "EXPORT_TRACEPOINT_SYMBOL(cam_tracing_mark_write)"),
-    # M32-1: unlock GPU <-> Display DPU Hardware Fence (msm_hw_fence <-> synx-driver)
-    # Deliberately keeps CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT off (default msm_hw_fence.enable=N)
-    # so flashed boot.img stays 100% boot-safe while fastboot boot msm_hw_fence.enable=1 unlocks SOCCP hw-fences.
+    # M32-1 + M33-1: unlock GPU <-> Display DPU Hardware Fence (msm_hw_fence <-> synx-driver)
+    # Live-verified on OP13 (SOCCP 97.5us handshake, >1400 live err:0 fences, zero regressions);
+    # default-enabled via CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT (still overridable via msm_hw_fence.enable=0).
     _ins(_HWF_CONF, "export CONFIG_QTI_HW_FENCE=y\n", "",
-         "# op13 M32: enable hw_fence synx translation/interop (opt/vendor_fix.py)\n"
-         "export CONFIG_QTI_HW_FENCE_USE_SYNX=y\n",
-         "CONFIG_QTI_HW_FENCE_USE_SYNX=y"),
+         "# op13 M32/M33: enable hw_fence synx translation/interop + default-ON (opt/vendor_fix.py)\n"
+         "export CONFIG_QTI_HW_FENCE_USE_SYNX=y\n"
+         "export CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT=y\n",
+         "CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT=y"),
     _ins(_HWF_CONF_H, "#define CONFIG_QTI_HW_FENCE 1\n", "",
-         "/* op13 M32: enable hw_fence synx translation/interop (opt/vendor_fix.py) */\n"
-         "#define CONFIG_QTI_HW_FENCE_USE_SYNX 1\n",
-         "CONFIG_QTI_HW_FENCE_USE_SYNX 1"),
+         "/* op13 M32/M33: enable hw_fence synx translation/interop + default-ON (opt/vendor_fix.py) */\n"
+         "#define CONFIG_QTI_HW_FENCE_USE_SYNX 1\n"
+         "#define CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT 1\n",
+         "CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT 1"),
     _ins(_HWF_KBUILD, "msm_hw_fence-$(CONFIG_DEBUG_FS) += src/hw_fence_ioctl.o\n", "",
          "# op13 M32: build hw_fence <-> synx translation & interop objects (opt/vendor_fix.py)\n"
          "msm_hw_fence-$(CONFIG_QTI_HW_FENCE_USE_SYNX) += src/msm_hw_fence_synx_translation.o \\\n"
          "\t\tsrc/hw_fence_drv_interop.o\n",
          "msm_hw_fence_synx_translation.o"),
+    # M33-1: fix upstream hung_task / +1.00 loadavg bug in hw_fence_soccp_listener (TASK_UNINTERRUPTIBLE -> TASK_IDLE)
+    (_HWF_UTILS,
+     "\twhile (drv_data->has_soccp) {\n"
+     "\t\twait_event(drv_data->soccp_wait_queue,\n"
+     "\t\t\tatomic_read(&drv_data->signaled_clients_mask) != 0);\n",
+     "\twhile (drv_data->has_soccp) {\n"
+     "\t\t/* op13 M33: sleep in TASK_IDLE (no hung_task dumps or +1 loadavg) (opt/vendor_fix.py) */\n"
+     "\t\twait_event_idle(drv_data->soccp_wait_queue,\n"
+     "\t\t\tatomic_read(&drv_data->signaled_clients_mask) != 0);\n",
+     "wait_event_idle(drv_data->soccp_wait_queue"),
     _ins(_SYNX_KBUILD,
          "ifeq ($(CONFIG_ARCH_SUN), y)\n"
          "$(info within KBUILD file CONFIG_ARCH_PINEAPPLE = $(CONFIG_ARCH_SUN))\n"

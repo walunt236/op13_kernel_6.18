@@ -208,6 +208,14 @@ class TestSocFix(unittest.TestCase):
                 "\tif (delta_ns > ms_to_ktime(memlat_data->sample_ms)) {\n"
                 "\tif (delta_ns < ms_to_ktime(memlat_data->sample_ms))\n"
             ),
+            "drivers/soc/qcom/llcc-qcom.c": (
+                "static const struct llcc_slice_config sun_data[] = {\n"
+                "\t{LLCC_CPUSS,     1, 5120, 1, 0, 0xFFFFFFFF, 0, 0, 0, 0, 0, 1,\n"
+                "\t\t\t\t\t\t1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},\n"
+                "\t{LLCC_MMUHWT,   18,  768, 1, 1, 0xFFFFFFFF, 0, 0, 0, 0, 0, 1,\n"
+                "\t\t\t\t\t\t0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},\n"
+                "};\n"
+            ),
             "drivers/hwtracing/coresight/coresight-funnel.c": (
                 "\tdrvdata->pclk = coresight_get_enable_apb_pclk(dev);\n"
                 "\tif (IS_ERR(drvdata->pclk))\n"
@@ -272,7 +280,10 @@ class TestSocFix(unittest.TestCase):
                 root = pathlib.Path(td)
                 self._fixture(root, v1_legacy=legacy)
                 r1 = run_opt("soc_fix.py", root)
-                self.assertIn("soc_fix: 27 edits applied", r1.stdout)
+                self.assertIn("soc_fix: 29 edits applied", r1.stdout)
+                llcc_txt = (root / "drivers/soc/qcom/llcc-qcom.c").read_text()
+                self.assertIn("0x7FFFFFFF, 0x80000000", llcc_txt)
+                self.assertIn("op13 M33: LLCC v6 MMUHWT mru_uncap + vict_prio", llcc_txt)
                 memlat_txt = (root / "drivers/soc/qcom/dcvs/memlat.c").read_text()
                 self.assertIn("chaos_memlat_eff_sample_ms", memlat_txt)
                 self.assertIn("6.18 shmem max_msg_size=104", (root / "drivers/firmware/arm_scmi/qcom_scmi_vendor.c").read_text())
@@ -677,6 +688,12 @@ class TestVendorFix(unittest.TestCase):
             "vendor/qcom/opensource/mm-drivers/hw_fence/Kbuild": (
                 "msm_hw_fence-$(CONFIG_DEBUG_FS) += src/hw_fence_ioctl.o\n"
             ),
+            "vendor/qcom/opensource/mm-drivers/hw_fence/src/hw_fence_drv_utils.c": (
+                "\twhile (drv_data->has_soccp) {\n"
+                "\t\twait_event(drv_data->soccp_wait_queue,\n"
+                "\t\t\tatomic_read(&drv_data->signaled_clients_mask) != 0);\n"
+                "\t}\n"
+            ),
             "vendor/qcom/opensource/synx-kernel/msm/Kbuild": (
                 "ifeq ($(CONFIG_ARCH_SUN), y)\n"
                 "$(info within KBUILD file CONFIG_ARCH_PINEAPPLE = $(CONFIG_ARCH_SUN))\n"
@@ -841,11 +858,14 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 76 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 77 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
             self.assertIn("CONFIG_QTI_HW_FENCE_USE_SYNX=y", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdrivers.conf").read_text())
+            self.assertIn("CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT=y", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdrivers.conf").read_text())
             self.assertIn("CONFIG_QTI_HW_FENCE_USE_SYNX 1", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdriversconf.h").read_text())
+            self.assertIn("CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT 1", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdriversconf.h").read_text())
+            self.assertIn("wait_event_idle(drv_data->soccp_wait_queue", (root / "vendor/qcom/opensource/mm-drivers/hw_fence/src/hw_fence_drv_utils.c").read_text())
             self.assertIn("msm_hw_fence_synx_translation.o", (root / "vendor/qcom/opensource/mm-drivers/hw_fence/Kbuild").read_text())
             self.assertIn("-DCONFIG_QTI_HW_FENCE=1", (root / "vendor/qcom/opensource/synx-kernel/msm/Kbuild").read_text())
             lock_txt = (root / "vendor/oplus/kernel/synchronize/sched_assist_locking.c").read_text()
