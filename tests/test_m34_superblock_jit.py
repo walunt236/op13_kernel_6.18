@@ -52,11 +52,14 @@ class TestM34SuperblockPatch(unittest.TestCase):
         self.assertIn("csb_self_test(", self.text)
         self.assertIn("csir_interpret_ref(", self.text)
         self.assertIn("void chaos_sb_invalidate_sync(", self.text)
-        pub_sec = self.text.rsplit("int chaos_sb_publish(", 1)[1][:4500]
+        pub_sec = self.text.rsplit("int chaos_sb_publish(", 1)[1][:5500]
         self.assertLess(
-            pub_sec.index("atomic64_or(new_bloom, &sb->tracked_bloom)"),
+            pub_sec.index("atomic64_or(new_bloom[i], &sb->tracked_bloom[i])"),
             pub_sec.index("rcu_read_lock();"),
         )
+        self.assertIn("CHAOS_SB_BLOOM_WORDS", self.text)
+        self.assertIn("READ_ONCE(sb->tracked_ptrs[b][i]) == ptr", self.text)
+        self.assertIn("#define CHAOS_SB_MAX_TRACES\t32U", self.text)
         self.assertLess(
             pub_sec.index("valid = validate_cb(validate_ctx);"),
             pub_sec.index("tested = csb_self_test(bank_addr, prog, tests, nr_tests);"),
@@ -84,7 +87,11 @@ class TestM34SuperblockPatch(unittest.TestCase):
             "mmput(cands[i].mm)",
             "vma_sb_validate",
             "BUILD_BUG_ON(sizeof(struct mm_struct) > U16_MAX)",
+            "BUILD_BUG_ON(offsetof(struct vm_area_struct, vm_refcnt.refs.counter) & 3)",
             "BUILD_BUG_ON(offsetof(struct mm_struct, mm_lock_seq.sequence) & 3)",
+            "bool tried_sb = false;",
+            "offsetof(struct vm_area_struct, vm_refcnt.refs.counter)",
+            "#define VMA_SB_MAX_TRACES\t24U",
         ):
             self.assertIn(sym, self.text)
 
@@ -114,6 +121,9 @@ class TestM34SuperblockPatch(unittest.TestCase):
             "se_sb_bench_inode",
             "se_sb_bench_isec",
             ".bench_safe = true",
+            "avc_has_perm_noaudit(cur.sid, cur.isid,",
+            "(perms & ~avd.allowed) == 0",
+            "avc_audit_required(perms, &avd, 0,",
         ):
             self.assertIn(sym, self.text)
 
