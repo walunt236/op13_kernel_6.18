@@ -52,7 +52,7 @@ w() {
 apply_overlays() {
   local nm="/data/adb/modules/nomount/bin/nm"
   [ -x "$nm" ] && [ -f "$MODDIR/post-fs-data.sh" ] || return 0
-  if ! "$nm" rule list 2>/dev/null | grep -q "$MODDIR/overlays/my_product/etc/DexConfig/android_dexopt_config.xml"; then
+  if ! "$nm" rule list 2>/dev/null | grep -q "$MODDIR/overlays/odm/etc/temperature_profile/sys_thermal_control_config.xml"; then
     sh "$MODDIR/post-fs-data.sh"
   fi
 }
@@ -114,6 +114,12 @@ apply_gpu() {
   # Disable msm_drm sde_evtlog_log (0.62% of all kernel CPU cycles on every 120Hz frame).
   dbfs=$(sed -n 's/^[^ ]* \([^ ]*\) debugfs .*/\1/p' /proc/mounts | head -n 1)
   [ -n "$dbfs" ] && [ -e "$dbfs/dri/0/debug/enable" ] && w "$dbfs/dri/0/debug/enable" 0
+  # Align QTI memlat DDR/LLCC sampling with 120Hz frame cadence (8.33ms -> 8ms) and unlock
+  # hardware LLCC bwmon max_freq from artificial 806MHz cap to native 1211MHz (ABBA: +2.4-3.3% C1 BW, 0 idle cost).
+  w /sys/devices/system/cpu/bus_dcvs/memlat_settings/sample_ms 8
+  for llcc_max in /sys/devices/system/cpu/bus_dcvs/LLCC/*bwmon-llcc-*/max_freq; do
+    [ -e "$llcc_max" ] && w "$llcc_max" 1211000
+  done
 }
 
 apply_sched() {

@@ -11,6 +11,8 @@ VRS_H = ROOT / "opt" / "chaos_vrs" / "chaos_vrs_shm.h"
 VRS_SH = ROOT / "opt" / "chaos_vrs" / "build.sh"
 CACHE_EXTD_C = ROOT / "opt" / "cache_ext" / "cache_extd.c"
 RUNTIME_SH = ROOT / "opt" / "chaos_runtime" / "service.sh"
+POST_FS_SH = ROOT / "opt" / "chaos_runtime" / "post-fs-data.sh"
+OV_ROOT = ROOT / "opt" / "chaos_runtime" / "overlays"
 
 
 class TestRuntimeLibsV2(unittest.TestCase):
@@ -81,8 +83,49 @@ class TestRuntimeLibsV2(unittest.TestCase):
         ):
             self.assertIn(sym, rt_txt)
 
-    def test_07_pure_lf(self):
-        for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_H, VRS_SH, CACHE_EXTD_C, RUNTIME_SH):
+    def test_07_bus_dcvs_and_coloros_partition_overlays(self):
+        import xml.etree.ElementTree as ET
+
+        rt_txt = RUNTIME_SH.read_text(encoding="utf-8")
+        pf_txt = POST_FS_SH.read_text(encoding="utf-8")
+        self.assertIn("w /sys/devices/system/cpu/bus_dcvs/memlat_settings/sample_ms 8", rt_txt)
+        self.assertIn("bwmon-llcc-*/max_freq", rt_txt)
+        self.assertIn("1211000", rt_txt)
+        self.assertIn("dri/0/debug/enable", rt_txt)
+
+        overlays = [
+            "my_product/etc/sys_touch_preload_config.xml",
+            "my_product/etc/extension/sys_custom_memory_nirvana_config.xml",
+            "my_stock/etc/extension/sys_memory_nirvana_config.xml",
+            "odm/etc/temperature_profile/sys_thermal_control_config.xml",
+        ]
+        for rel in overlays:
+            self.assertIn(rel, pf_txt)
+            p = OV_ROOT / rel
+            raw = p.read_bytes()
+            self.assertNotIn(b"\r", raw, f"CRLF in {p}")
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"BOM in {p}")
+            ET.fromstring(raw.decode("utf-8"))
+
+        tp = (OV_ROOT / overlays[0]).read_text(encoding="utf-8")
+        self.assertIn('<isBoost timeout="300">1</isBoost>', tp)
+        self.assertIn('pkgName="com.tencent.mm"', tp)
+        self.assertIn('pkgName="com.kurogame.mingchao"', tp)
+
+        cn = (OV_ROOT / overlays[1]).read_text(encoding="utf-8")
+        self.assertIn('name="ThermalStrategyThreshold" type="int" value="46000"', cn)
+
+        mn = (OV_ROOT / overlays[2]).read_text(encoding="utf-8")
+        self.assertIn('name="ThermalEnterThres" type="int" value="46000"', mn)
+        self.assertIn('value="8-12|12-16|16-24|24-32"', mn)
+
+        tc = (OV_ROOT / overlays[3]).read_text(encoding="utf-8")
+        self.assertIn('<aging_thermal_control_enable_item booleanVal="false" />', tc)
+        self.assertIn('maxCpuFreq="3532800,4089600"', tc)
+        self.assertIn('maxGpuFreq="980000000"', tc)
+
+    def test_08_pure_lf(self):
+        for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_H, VRS_SH, CACHE_EXTD_C, RUNTIME_SH, POST_FS_SH):
             self.assertNotIn(b"\r", p.read_bytes(), f"CRLF found in {p}")
 
 

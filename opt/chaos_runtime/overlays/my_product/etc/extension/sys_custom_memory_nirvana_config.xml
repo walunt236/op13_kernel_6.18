@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<filter-conf>
+    <version>2026092801</version>
+    <filter-name>sys_custom_memory_nirvana_config</filter-name>
+
+    <config name="baseConfig" type="bundle">
+        <item name="SkipFreezeCgroupWhenFreezeBinderFailed" type="bool" value="true"/>
+    </config>
+
+    <config name="memoryReleasePolicyConfig" type="bundle">
+        <item name="ThermalStrategyThreshold" type="int" value="46000"/>
+    </config>
+
+</filter-conf>
