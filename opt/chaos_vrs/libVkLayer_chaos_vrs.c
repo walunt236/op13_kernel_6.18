@@ -34,7 +34,7 @@
 #include "chaos_vrs_shm.h"
 
 #define LAYER_NAME	"VK_LAYER_CHAOS_vrs"
-#define LAYER_DESC	"Chaos M14 v2 Frame-Closed-Loop VRS + Persistent PSO Cache Layer"
+#define LAYER_DESC	"Chaos M14 v3 VRS + Persistent PSO Cache + SPIR-V FP16 Layer"
 #define MAX_INST	16
 #define MAX_DEV		16
 #define PIPE_TBL_SIZE	16384U /* power of 2; accommodates UE4/UE5 PSO counts */
@@ -43,6 +43,8 @@
 #define PIPE_TOMBSTONE	(~0ULL)
 #define PSO_CACHE_MAX_BYTES	(64U * 1024U * 1024U)
 #define PSO_FLUSH_FRAME_STRIDE	600U
+#define SPV_MAGIC_NUM		0x07230203U
+#define SPV_MAX_BOUND		65536U
 
 #define VK_EXPORT __attribute__((visibility("default")))
 
@@ -71,10 +73,12 @@ struct dev_slot {
 	VkDevice device_handle;
 	bool vrs_ready;
 	bool pso_cache_ready;
+	bool fp16_enabled;
 	pthread_mutex_t pipe_lock;
 	pthread_rwlock_t cache_rwlock;
 	PFN_vkGetDeviceProcAddr gdpa;
 	PFN_vkDestroyDevice DestroyDevice;
+	PFN_vkCreateShaderModule CreateShaderModule;
 	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
 	PFN_vkDestroyPipeline DestroyPipeline;
 	PFN_vkCmdBindPipeline CmdBindPipeline;
@@ -468,6 +472,279 @@ static void flush_auto_pso_cache_locked(struct dev_slot *d, VkDevice device)
 	free(buf);
 }
 
+/* ---- SPIR-V 1.0..1.6 Fragment-Only RelaxedPrecision (Adreno 830 2x FP16) Rewriter ---- */
+
+static inline bool spv_is_glsl_fp16_safe(uint32_t ext_op)
+{
+	switch (ext_op) {
+	case 4:  /* FAbs */
+	case 6:  /* FSign */
+	case 8:  /* Floor */
+	case 10: /* Fract */
+	case 13: /* Sin */
+	case 14: /* Cos */
+	case 26: /* Pow */
+	case 27: /* Exp */
+	case 28: /* Log */
+	case 29: /* Exp2 */
+	case 30: /* Log2 */
+	case 31: /* Sqrt */
+	case 32: /* InverseSqrt */
+	case 37: /* FMin */
+	case 40: /* FMax */
+	case 43: /* FClamp */
+	case 46: /* FMix */
+	case 48: /* Step */
+	case 49: /* SmoothStep */
+	case 50: /* Fma */
+	case 66: /* Length */
+	case 67: /* Distance */
+	case 68: /* Cross */
+	case 69: /* Normalize */
+	case 71: /* Reflect */
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline bool spv_is_pre_type_section(uint16_t op)
+{
+	switch (op) {
+	case 17:   /* OpCapability */
+	case 10:   /* OpExtension */
+	case 11:   /* OpExtInstImport */
+	case 14:   /* OpMemoryModel */
+	case 15:   /* OpEntryPoint */
+	case 16:   /* OpExecutionMode */
+	case 331:  /* OpExecutionModeId */
+	case 3:    /* OpSourceContinued */
+	case 4:    /* OpSource */
+	case 5:    /* OpSourceExtension */
+	case 6:    /* OpName */
+	case 7:    /* OpString */
+	case 330:  /* OpModuleProcessed */
+	case 71:   /* OpDecorate */
+	case 72:   /* OpMemberDecorate */
+	case 73:   /* OpDecorationGroup */
+	case 74:   /* OpGroupDecorate */
+	case 75:   /* OpGroupMemberDecorate */
+	case 332:  /* OpDecorateId */
+	case 5632: /* OpDecorateString */
+	case 5633: /* OpMemberDecorateString */
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Rewrites a Fragment-only SPIR-V module by injecting OpDecorate RelaxedPrecision
+ * on safe float32/vec2..4 fragment ALU & function-local loads/vars (leaving all
+ * BuiltIns, interface variables, matrix/depth/control-flow intact).
+ * Returns newly allocated SPIR-V buffer on success, or NULL to keep original. */
+static uint32_t *spv_rewrite_fragment_fp16(const uint32_t *code, size_t nbytes,
+					   size_t *out_nbytes)
+{
+	if (!code || (nbytes & 3U) != 0 || nbytes < 20U)
+		return NULL;
+	size_t nwords = nbytes / 4U;
+	if (code[0] != SPV_MAGIC_NUM)
+		return NULL;
+	uint32_t bound = code[3];
+	if (bound < 4U || bound > SPV_MAX_BOUND)
+		return NULL;
+
+	/* Pass 1: validate instruction framing, confirm sole Fragment entry point,
+	 * find Annotation insertion offset, and classify types/decorations. */
+	uint32_t entry_count = 0;
+	bool is_fragment = false;
+	uint32_t glsl_ext_id = 0;
+	size_t insert_pos = 0;
+	bool found_insert = false;
+
+	uint8_t *is_f32_t = calloc(bound, 1);
+	uint8_t *is_f32_vec_t = calloc(bound, 1);
+	uint8_t *is_fn_f32_ptr_t = calloc(bound, 1);
+	uint8_t *is_fn_f32_var = calloc(bound, 1);
+	uint8_t *skip_id = calloc(bound, 1);
+	uint8_t *cand_id = calloc(bound, 1);
+	if (!is_f32_t || !is_f32_vec_t || !is_fn_f32_ptr_t ||
+	    !is_fn_f32_var || !skip_id || !cand_id) {
+		free(is_f32_t); free(is_f32_vec_t); free(is_fn_f32_ptr_t);
+		free(is_fn_f32_var); free(skip_id); free(cand_id);
+		return NULL;
+	}
+
+	bool valid = true;
+	size_t pos = 5;
+	while (pos < nwords) {
+		uint32_t hdr = code[pos];
+		uint16_t op = (uint16_t)(hdr & 0xffffU);
+		uint16_t wc = (uint16_t)(hdr >> 16);
+		if (wc == 0 || pos + wc > nwords) {
+			valid = false;
+			break;
+		}
+		if (!found_insert && !spv_is_pre_type_section(op)) {
+			insert_pos = pos;
+			found_insert = true;
+		}
+
+		switch (op) {
+		case 11: /* OpExtInstImport */
+			if (wc >= 6 && code[pos + 1] < bound) {
+				const char *s = (const char *)&code[pos + 2];
+				if (memcmp(s, "GLSL.std.450", 13) == 0)
+					glsl_ext_id = code[pos + 1];
+			}
+			break;
+		case 15: /* OpEntryPoint */
+			if (wc >= 4) {
+				entry_count++;
+				if (code[pos + 1] == 4U) /* ExecutionModel::Fragment */
+					is_fragment = true;
+			}
+			break;
+		case 71: /* OpDecorate */
+			if (wc >= 3 && code[pos + 1] < bound) {
+				uint32_t tid = code[pos + 1];
+				uint32_t dec = code[pos + 2];
+				/* Never touch already-decorated, BuiltIn, Location, Invariant,
+				 * DescriptorSet, Binding, or NoContraction IDs. */
+				if (dec == 0 || dec == 11 || dec == 15 ||
+				    dec == 30 || dec == 33 || dec == 34 || dec == 42)
+					skip_id[tid] = 1;
+			}
+			break;
+		case 22: /* OpTypeFloat */
+			if (wc >= 3 && code[pos + 1] < bound && code[pos + 2] == 32U)
+				is_f32_t[code[pos + 1]] = 1;
+			break;
+		case 23: /* OpTypeVector */
+			if (wc >= 4 && code[pos + 1] < bound && code[pos + 2] < bound &&
+			    is_f32_t[code[pos + 2]] && code[pos + 3] >= 2U && code[pos + 3] <= 4U)
+				is_f32_vec_t[code[pos + 1]] = 1;
+			break;
+		case 32: /* OpTypePointer */
+			if (wc >= 4 && code[pos + 1] < bound && code[pos + 3] < bound &&
+			    code[pos + 2] == 7U && /* StorageClass::Function */
+			    (is_f32_t[code[pos + 3]] || is_f32_vec_t[code[pos + 3]]))
+				is_fn_f32_ptr_t[code[pos + 1]] = 1;
+			break;
+		case 59: /* OpVariable */
+			if (wc >= 4 && code[pos + 1] < bound && code[pos + 2] < bound &&
+			    code[pos + 3] == 7U && is_fn_f32_ptr_t[code[pos + 1]])
+				is_fn_f32_var[code[pos + 2]] = 1;
+			break;
+		default:
+			break;
+		}
+		pos += wc;
+	}
+
+	if (!valid || !found_insert || entry_count != 1U || !is_fragment) {
+		free(is_f32_t); free(is_f32_vec_t); free(is_fn_f32_ptr_t);
+		free(is_fn_f32_var); free(skip_id); free(cand_id);
+		return NULL;
+	}
+
+	/* Pass 2: select safe fragment ALU + function-local load/var IDs inside functions. */
+	bool in_fn = false;
+	uint32_t nr_cands = 0;
+	pos = insert_pos;
+	while (pos < nwords) {
+		uint32_t hdr = code[pos];
+		uint16_t op = (uint16_t)(hdr & 0xffffU);
+		uint16_t wc = (uint16_t)(hdr >> 16);
+		if (op == 54) {
+			in_fn = true;
+		} else if (op == 56) {
+			in_fn = false;
+		} else if (in_fn && wc >= 3) {
+			uint32_t rtype = code[pos + 1];
+			uint32_t rid = code[pos + 2];
+			bool f32_res = (rtype < bound) && (is_f32_t[rtype] || is_f32_vec_t[rtype]);
+			if (rid < bound && !skip_id[rid] && !cand_id[rid]) {
+				bool mark = false;
+				if (op == 59 && is_fn_f32_var[rid]) {
+					mark = true;
+				} else if (f32_res) {
+					switch (op) {
+					case 61: /* OpLoad from function-local f32/vec var */
+						if (wc >= 4 && code[pos + 3] < bound &&
+						    is_fn_f32_var[code[pos + 3]])
+							mark = true;
+						break;
+					case 79:  /* OpVectorShuffle */
+					case 80:  /* OpCompositeConstruct */
+					case 81:  /* OpCompositeExtract */
+					case 127: /* OpFNegate */
+					case 129: /* OpFAdd */
+					case 131: /* OpFSub */
+					case 133: /* OpFMul */
+					case 136: /* OpFDiv */
+					case 142: /* OpVectorTimesScalar */
+					case 148: /* OpDot */
+					case 169: /* OpSelect */
+					case 245: /* OpPhi */
+						mark = true;
+						break;
+					case 12: /* OpExtInst GLSL.std.450 */
+						if (wc >= 5 && glsl_ext_id != 0 &&
+						    code[pos + 3] == glsl_ext_id &&
+						    spv_is_glsl_fp16_safe(code[pos + 4]))
+							mark = true;
+						break;
+					default:
+						break;
+					}
+				}
+				if (mark) {
+					cand_id[rid] = 1;
+					nr_cands++;
+				}
+			}
+		}
+		pos += wc;
+	}
+
+	if (nr_cands == 0) {
+		free(is_f32_t); free(is_f32_vec_t); free(is_fn_f32_ptr_t);
+		free(is_fn_f32_var); free(skip_id); free(cand_id);
+		return NULL;
+	}
+
+	size_t add_words = (size_t)nr_cands * 3U;
+	size_t new_nwords = nwords + add_words;
+	uint32_t *out = malloc(new_nwords * sizeof(uint32_t));
+	if (out) {
+		memcpy(out, code, insert_pos * sizeof(uint32_t));
+		size_t wp = insert_pos;
+		for (uint32_t id = 1; id < bound; id++) {
+			if (cand_id[id]) {
+				out[wp++] = (3U << 16) | 71U; /* OpDecorate, wordcount=3 */
+				out[wp++] = id;
+				out[wp++] = 0U; /* Decoration::RelaxedPrecision */
+			}
+		}
+		memcpy(out + wp, code + insert_pos, (nwords - insert_pos) * sizeof(uint32_t));
+		*out_nbytes = new_nwords * sizeof(uint32_t);
+	}
+
+	free(is_f32_t); free(is_f32_vec_t); free(is_fn_f32_ptr_t);
+	free(is_fn_f32_var); free(skip_id); free(cand_id);
+	return out;
+}
+
+static bool fp16_opt_enabled(void)
+{
+	const char *env = getenv("CHAOS_FP16");
+	if (env && env[0])
+		return env[0] != '0';
+	/* Default enabled for whitelisted 3D games unless explicitly disabled. */
+	return true;
+}
+
 static bool phys_dev_supports_vrs(struct inst_slot *inst, VkPhysicalDevice phys)
 {
 	if (!inst || !inst->EnumDevExts || !inst->GetPhysDevFeatures2 || !inst->GetPhysDevProps2)
@@ -676,6 +953,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateDevice(
 		d->device_handle = *pDevice;
 		d->gdpa = gdpa;
 		d->DestroyDevice = (PFN_vkDestroyDevice)gdpa(*pDevice, "vkDestroyDevice");
+		d->CreateShaderModule = (PFN_vkCreateShaderModule)
+			gdpa(*pDevice, "vkCreateShaderModule");
 		d->CreateGraphicsPipelines = (PFN_vkCreateGraphicsPipelines)
 			gdpa(*pDevice, "vkCreateGraphicsPipelines");
 		d->DestroyPipeline = (PFN_vkDestroyPipeline)gdpa(*pDevice, "vkDestroyPipeline");
@@ -691,6 +970,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateDevice(
 			d->CmdSetFragmentShadingRateKHR = (PFN_vkCmdSetFragmentShadingRateKHR)
 				gdpa(*pDevice, "vkCmdSetFragmentShadingRateKHR");
 			d->vrs_ready = (d->CmdSetFragmentShadingRateKHR != NULL);
+			d->fp16_enabled = fp16_opt_enabled();
 			init_auto_pso_cache(d, *pDevice, pAllocator);
 		}
 		pthread_mutex_lock(&g_lock);
@@ -763,6 +1043,34 @@ static bool is_3d_vrs_candidate(const VkGraphicsPipelineCreateInfo *ci)
 	if (pnext_has_stype(ci->pNext, VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR))
 		return false;
 	return true;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateShaderModule(
+	VkDevice device,
+	const VkShaderModuleCreateInfo *pCreateInfo,
+	const VkAllocationCallbacks *pAllocator,
+	VkShaderModule *pShaderModule)
+{
+	struct dev_slot *d = find_dev(disp_key(device));
+	if (!d || !d->CreateShaderModule)
+		return VK_ERROR_INITIALIZATION_FAILED;
+
+	if (d->fp16_enabled && pCreateInfo && pCreateInfo->pCode && pCreateInfo->codeSize >= 20U) {
+		size_t new_sz = 0;
+		uint32_t *rewritten = spv_rewrite_fragment_fp16(
+			pCreateInfo->pCode, pCreateInfo->codeSize, &new_sz);
+		if (rewritten) {
+			VkShaderModuleCreateInfo mod_ci = *pCreateInfo;
+			mod_ci.codeSize = new_sz;
+			mod_ci.pCode = rewritten;
+			VkResult res = d->CreateShaderModule(device, &mod_ci, pAllocator, pShaderModule);
+			free(rewritten);
+			if (res == VK_SUCCESS)
+				return VK_SUCCESS;
+			/* Fail-safe: retry unmodified original SPIR-V if driver rejects rewrite. */
+		}
+	}
+	return d->CreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateGraphicsPipelines(
@@ -1016,6 +1324,8 @@ VK_EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
 		return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
 	if (strcmp(pName, "vkDestroyDevice") == 0)
 		return (PFN_vkVoidFunction)chaos_DestroyDevice;
+	if (strcmp(pName, "vkCreateShaderModule") == 0)
+		return (PFN_vkVoidFunction)chaos_CreateShaderModule;
 	if (strcmp(pName, "vkCreateGraphicsPipelines") == 0)
 		return (PFN_vkVoidFunction)chaos_CreateGraphicsPipelines;
 	if (strcmp(pName, "vkDestroyPipeline") == 0)

@@ -7,6 +7,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENV_SH = ROOT / "opt" / "chaos_userland" / "env.sh"
 SQLITE_SH = ROOT / "opt" / "chaos_userland" / "build_sqlite_pgo.sh"
 VRS_C = ROOT / "opt" / "chaos_vrs" / "libVkLayer_chaos_vrs.c"
+VRS_H = ROOT / "opt" / "chaos_vrs" / "chaos_vrs_shm.h"
 VRS_SH = ROOT / "opt" / "chaos_vrs" / "build.sh"
 
 
@@ -43,8 +44,27 @@ class TestRuntimeLibsV2(unittest.TestCase):
         ):
             self.assertIn(sym, c_txt)
 
-    def test_04_pure_lf(self):
-        for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_SH):
+    def test_04_vrs_v3_spirv_fp16_rewriter(self):
+        c_txt = VRS_C.read_text(encoding="utf-8")
+        h_txt = VRS_H.read_text(encoding="utf-8")
+        self.assertIn("CHAOS_VRS_F_FP16", h_txt)
+        self.assertIn("_Static_assert(sizeof(struct chaos_vrs_shm) == 64", h_txt)
+        for sym in (
+            "SPV_MAGIC_NUM",
+            "spv_rewrite_fragment_fp16",
+            "spv_is_glsl_fp16_safe",
+            "chaos_CreateShaderModule",
+            "fp16_opt_enabled",
+            'getenv("CHAOS_FP16")',
+            'memcmp(s, "GLSL.std.450", 13) == 0',
+            "ExecutionModel::Fragment",
+            "Decoration::RelaxedPrecision",
+            "Fail-safe: retry unmodified original SPIR-V",
+        ):
+            self.assertIn(sym, c_txt)
+
+    def test_05_pure_lf(self):
+        for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_H, VRS_SH):
             self.assertNotIn(b"\r", p.read_bytes(), f"CRLF found in {p}")
 
 
