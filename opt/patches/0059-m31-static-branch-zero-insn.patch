@@ -49,9 +49,9 @@ index 2b2e52d..4b1ed88 100644
 +		static_branch_disable(key);
 +}
 +
- /* Lockless telemetry counters. */
- static atomic64_t cd_scmi_hits = ATOMIC64_INIT(0);
- static atomic64_t cd_scmi_fallback = ATOMIC64_INIT(0);
+ /* Lockless per-CPU telemetry counters (zero cross-core cache-line bouncing). */
+ struct chaos_direct_pcpu {
+ 	u64 scmi_hits;
 @@ -212,7 +229,7 @@ bool chaos_direct_scmi_fast_switch(unsigned int cpu, unsigned int target_freq_kh
  	int idx;
  	u32 lo, hi;

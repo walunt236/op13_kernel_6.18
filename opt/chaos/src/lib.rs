@@ -3,6 +3,7 @@ mod bench;
 mod energy;
 mod frame;
 mod gpu_surf;
+mod hugetext;
 mod mpam;
 mod mpc;
 mod sensors;
@@ -66,6 +67,9 @@ use energy::EnergyModel;
 use frame::{
     FramePackedSummary, CHAOS_M12_PAUSE_FILE, M12_S_ACTIVE, M12_S_COMP, M12_S_ENABLED,
     M12_S_OBS_OK, M12_S_SDE_SRC, M12_S_WARMUP,
+};
+use hugetext::{
+    apply_to_pid_once, HugeTextController, CHAOS_M35_PAUSE_FILE, CHAOS_M35_STATUS_FILE,
 };
 use mpam::{MpamController, CHAOS_M27_PAUSE_FILE, CHAOS_M27_STATUS_FILE};
 use mpc::{regime_name, MpcController, REGIME_GAME};
@@ -476,6 +480,7 @@ fn cmd_guard(args: &[String]) -> i32 {
     let mut vrs_ctl = VrsController::new();
     let mut wakeup_gov = WakeupGovernor::new();
     let mut mpam_ctl = MpamController::discover();
+    let mut hugetext_ctl = HugeTextController::discover();
     let mut gpu_surfer = ShadowGpuSurfer::new();
     let mut gpu_max_guard = GpuMaxFreqGuard::discover();
     let mut last_unclamps = 0u64;
@@ -544,6 +549,7 @@ fn cmd_guard(args: &[String]) -> i32 {
                     fsum.bottleneck,
                     tel.amu_memwall_cpus,
                 );
+                hugetext_ctl.step(tel.now_ns, tel.screen_on);
                 gpu_surfer.step(
                     tel.now_ns,
                     tel.therm.gpu_c,
@@ -1432,6 +1438,82 @@ fn cmd_mpam(args: &[String]) -> i32 {
     }
 }
 
+fn cmd_hugetext(args: &[String]) -> i32 {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => {
+            match read_sysfs(CHAOS_M35_STATUS_FILE) {
+                Ok(s) => println!("hugetext: {s}"),
+                Err(_) => println!("hugetext: status unavailable (guard not running?)"),
+            }
+            0
+        }
+        "on" => {
+            let _ = fs::remove_file(CHAOS_M35_PAUSE_FILE);
+            println!("chaos hugetext: enabled (M35 2MB PMD Huge-Text collapse active)");
+            0
+        }
+        "off" => {
+            ensure_state_dirs();
+            if write_text_file(CHAOS_M35_PAUSE_FILE, "1").is_err() {
+                eprintln!("chaos hugetext: failed to create {CHAOS_M35_PAUSE_FILE}");
+                return 1;
+            }
+            println!("chaos hugetext: paused");
+            0
+        }
+        "apply" => {
+            let pid = match args.get(1).and_then(|s| s.parse::<i32>().ok()) {
+                Some(p) if p > 1 => p,
+                _ => {
+                    eprintln!("usage: chaos hugetext apply <pid>");
+                    return 1;
+                }
+            };
+            let (vmas, pmds, fails) = apply_to_pid_once(pid);
+            println!(
+                "chaos hugetext: pid={pid} collapsed vmas={vmas} pmds={pmds} ({} MiB) fails={fails}",
+                pmds * 2
+            );
+            0
+        }
+        other => {
+            eprintln!("chaos hugetext: unknown subcommand '{other}' (expected status|on|off|apply <pid>)");
+            1
+        }
+    }
+}
+
+fn cmd_energy() -> i32 {
+    let em = EnergyModel::load_or_default();
+    println!(
+        "chaos energy: updates={} ema_err={:.1}mW theta=[c0={:.3} c1={:.3} gpu={:.0} leak={:.1} base={:.0}]",
+        em.rls_updates, em.ema_err_mw, em.theta[0], em.theta[1], em.theta[2], em.theta[3], em.theta[4]
+    );
+    for (cluster, name, opps) in [(0usize, "C0(Oryon-L)", &em.c0_opps), (1usize, "C1(Oryon-M)", &em.c1_opps)] {
+        let mut best_mhz = 0u32;
+        let mut best_eff = f64::MAX;
+        println!("  {name} silicon-calibrated OPP curve (single-core @ 40C, IPC=1.8):");
+        for p in opps {
+            let mw = em.coupled_cluster_power_mw(cluster, p.perf as f64, p.perf as f64, 1.0, 40.0, 1.8, 0.15);
+            let eff = mw / (p.perf as f64).max(1.0);
+            if eff < best_eff {
+                best_eff = eff;
+                best_mhz = p.freq_khz / 1000;
+            }
+            println!(
+                "    {:4} MHz  perf={:4}  est={:6.1} mW  cost={:.3} mW/perf",
+                p.freq_khz / 1000,
+                p.perf,
+                mw,
+                eff
+            );
+        }
+        println!("    -> silicon sweet-spot: {best_mhz} MHz ({best_eff:.3} mW/perf)");
+    }
+    0
+}
+
 fn cmd_gpu_uv(args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     if sub == "learn-reset" {
@@ -1780,6 +1862,10 @@ fn cmd_audit() -> i32 {
         let ok = m_line.contains("m27=true") && m_line.contains("paused=false");
         report(if ok { "PASS" } else { "WARN" }, "m27_hw_mpam", &m_line);
     }
+    if let Ok(h_line) = read_sysfs(CHAOS_M35_STATUS_FILE) {
+        let ok = h_line.contains("thp_fs=true");
+        report(if ok { "PASS" } else { "WARN" }, "m35_hugetext_pmd", &h_line);
+    }
     if let Ok(sy_txt) = fs::read_to_string("/proc/chaos_synth") {
         let mut lines = sy_txt.lines();
         let hdr = lines.next().unwrap_or("");
@@ -2056,6 +2142,8 @@ fn usage() {
          \x20 chaos vrs <status|auto|1x1|2x1|2x2|off|app <pkg>|clear>\n\
          \x20 chaos wakeup <status|on|off>\n\
          \x20 chaos mpam <status|on|off>\n\
+         \x20 chaos hugetext <status|on|off|apply <pid>>\n\
+         \x20 chaos energy\n\
          \x20 chaos superblock <status|on|off|bench|rebalance|reset_stats|disable <name>|enable <name>>\n\
          \x20 chaos gpu-uv <status|shadow <1..6>|strict <1..6>|surf <0|1>|step <0..8>|apply-learned|reset|learn-reset>\n\
          \x20 chaos bench abba [--secs N]"
@@ -2110,6 +2198,8 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         "vrs" => cmd_vrs(&args[2..]),
         "wakeup" => cmd_wakeup(&args[2..]),
         "mpam" => cmd_mpam(&args[2..]),
+        "hugetext" => cmd_hugetext(&args[2..]),
+        "energy" => cmd_energy(),
         "superblock" => cmd_superblock(&args[2..]),
         "gpu-uv" => cmd_gpu_uv(&args[2..]),
         "bench" => {

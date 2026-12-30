@@ -40,7 +40,7 @@ diff --git a/include/linux/chaos_superblock.h b/include/linux/chaos_superblock.h
 new file mode 100644
 --- /dev/null
 +++ b/include/linux/chaos_superblock.h
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,347 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR):
@@ -197,6 +197,7 @@ new file mode 100644
 +	bool self_test_ok;
 +	bool registered;
 +	bool disabled;
++	bool auto_muted;
 +	u32 last_insns[8];
 +};
 +
@@ -391,7 +392,7 @@ diff --git a/arch/arm64/kernel/chaos_superblock.c b/arch/arm64/kernel/chaos_supe
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/kernel/chaos_superblock.c
-@@ -0,0 +1,1593 @@
+@@ -0,0 +1,1637 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR):
@@ -443,6 +444,8 @@ new file mode 100644
 +#define CSB_MAX_EMIT_INSNS	1020U
 +#define CSB_MAX_FIXUPS		384U
 +#define CSB_BTI_C_INSN		0xd503245fU	/* hint #34 (bti c) */
++#define CSB_ROI_MIN_CALLS	262144ULL	/* 256K lookups before ROI gating */
++#define CSB_ROI_MIN_HIT_PCT	8ULL		/* auto-mute below 8% hit rate */
 +
 +#define CSB_SCRATCH0		AARCH64_INSN_REG_14
 +#define CSB_SCRATCH1		AARCH64_INSN_REG_15
@@ -1496,6 +1499,28 @@ new file mode 100644
 +	return total;
 +}
 +
++static bool csb_check_low_roi_locked(struct chaos_superblock *sb)
++{
++	u64 hits = 0, deopts = 0, tot;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		const struct chaos_sb_pcpu *p = per_cpu_ptr(sb->pcpu, cpu);
++
++		hits += READ_ONCE(p->hits);
++		deopts += READ_ONCE(p->deopts);
++	}
++	tot = hits + deopts;
++	if (tot >= CSB_ROI_MIN_CALLS &&
++	    hits * 100ULL < tot * CSB_ROI_MIN_HIT_PCT) {
++		WRITE_ONCE(sb->auto_muted, true);
++		chaos_sb_invalidate(sb);
++		synchronize_rcu();
++		return true;
++	}
++	return false;
++}
++
 +int chaos_sb_publish(struct chaos_superblock *sb,
 +		     const struct csir_program *prog,
 +		     const struct csir_test_vec *tests, unsigned int nr_tests,
@@ -1518,9 +1543,15 @@ new file mode 100644
 +
 +	mutex_lock(&csb_lock);
 +	if (!csb_ready || !csb_enabled || !sb->registered || sb->disabled ||
++	    READ_ONCE(sb->auto_muted) ||
 +	    sb->slot_idx < 0 || sb->slot_idx >= (int)CHAOS_SB_MAX_SLOTS) {
 +		mutex_unlock(&csb_lock);
 +		return -ENODEV;
++	}
++
++	if (csb_check_low_roi_locked(sb)) {
++		mutex_unlock(&csb_lock);
++		return -EPERM;
 +	}
 +
 +	if ((u64)atomic64_read(&sb->inval_gen) != expected_gen) {
@@ -1783,7 +1814,8 @@ new file mode 100644
 +			   s, sb->name,
 +			   sb->dispatch == CHAOS_SB_DISPATCH_STATIC_CALL ?
 +			   "static_call" : "rcu_bloom",
-+			   sb->disabled ? "off" : "on",
++			   sb->disabled ? "off" :
++			   (READ_ONCE(sb->auto_muted) ? "muted" : "on"),
 +			   sb->nr_traces, sb->nr_ir_ops, sb->nr_insns,
 +			   sb->gen, sb->active_bank, sb->last_swap_ns / 1000ULL,
 +			   sb->self_test_ok ? "PASS" : "IDLE",
@@ -1837,7 +1869,8 @@ new file mode 100644
 +		mutex_lock(&csb_lock);
 +		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
 +			sbs[s] = csb_slots[s].sb;
-+			cbs[s] = (sbs[s] && !sbs[s]->disabled) ?
++			cbs[s] = (sbs[s] && !sbs[s]->disabled &&
++				  !READ_ONCE(sbs[s]->auto_muted)) ?
 +				 sbs[s]->rebalance_cb : NULL;
 +		}
 +		mutex_unlock(&csb_lock);
@@ -1856,6 +1889,7 @@ new file mode 100644
 +
 +			if (!sb)
 +				continue;
++			WRITE_ONCE(sb->auto_muted, false);
 +			for_each_possible_cpu(cpu) {
 +				struct chaos_sb_pcpu *p = per_cpu_ptr(sb->pcpu, cpu);
 +
@@ -1895,7 +1929,17 @@ new file mode 100644
 +			struct chaos_superblock *sb = csb_slots[s].sb;
 +
 +			if (sb && !strcmp(sb->name, target)) {
++				int cpu;
++
 +				sb->disabled = false;
++				WRITE_ONCE(sb->auto_muted, false);
++				for_each_possible_cpu(cpu) {
++					struct chaos_sb_pcpu *p = per_cpu_ptr(sb->pcpu, cpu);
++
++					WRITE_ONCE(p->hits, 0);
++					WRITE_ONCE(p->deopts, 0);
++					WRITE_ONCE(p->fallbacks, 0);
++				}
 +				found = sb;
 +				cb = sb->rebalance_cb;
 +				break;
@@ -1927,7 +1971,8 @@ new file mode 100644
 +		csb_enabled = true;
 +		for (s = 0; s < CHAOS_SB_MAX_SLOTS; s++) {
 +			sbs[s] = csb_slots[s].sb;
-+			cbs[s] = (sbs[s] && !sbs[s]->disabled) ?
++			cbs[s] = (sbs[s] && !sbs[s]->disabled &&
++				  !READ_ONCE(sbs[s]->auto_muted)) ?
 +				 sbs[s]->rebalance_cb : NULL;
 +		}
 +		mutex_unlock(&csb_lock);
@@ -2002,7 +2047,7 @@ diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
 diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 --- a/mm/mmap_lock.c
 +++ b/mm/mmap_lock.c
-@@ -12,6 +12,12 @@
+@@ -12,6 +12,13 @@
  #include <linux/smp.h>
  #include <linux/trace_events.h>
  #include <linux/local_lock.h>
@@ -2011,11 +2056,12 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 +#include <linux/pid.h>
 +#include <linux/sched/mm.h>
 +#include <linux/sched/task.h>
++#include <linux/sizes.h>
 +#include <linux/workqueue.h>
  
  void mmdrop_async(struct mm_struct *mm);
  
-@@ -222,15 +228,367 @@
+@@ -222,15 +229,369 @@
   * stable and not isolated. If the VMA is not found or is being modified the
   * function returns NULL.
   */
@@ -2029,7 +2075,7 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 +#define VMA_SB_SETS		16U
 +#define VMA_SB_WAYS		4U
 +#define VMA_SB_SAMPLE_MASK	31U
-+#define VMA_SB_MAX_TRACES	24U
++#define VMA_SB_MAX_TRACES	8U
 +
 +struct vma_sb_entry {
 +	u32 tgid;
@@ -2097,7 +2143,9 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 +	u32 tgid;
 +	unsigned long pg;
 +
-+	if (unlikely(!chaos_sb_is_enabled() || mm != current->mm))
++	if (unlikely(!chaos_sb_is_enabled() ||
++		     READ_ONCE(vma_range_sb.auto_muted) ||
++		     mm != current->mm))
 +		return;
 +	cnt = this_cpu_inc_return(vma_sb_sample_cnt);
 +	if (likely(cnt & VMA_SB_SAMPLE_MASK))
@@ -2160,7 +2208,7 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 +	unsigned int nr = 0, nr_tests = 0, s, w, i, j;
 +	u64 expected_gen;
 +
-+	if (!chaos_sb_is_enabled())
++	if (!chaos_sb_is_enabled() || READ_ONCE(vma_range_sb.auto_muted))
 +		return;
 +	if (!mutex_trylock(&vma_sb_build_lock))
 +		return;
@@ -2204,7 +2252,7 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 +				if (vma && READ_ONCE(vma->vm_mm) == mm) {
 +					start = READ_ONCE(vma->vm_start);
 +					end = READ_ONCE(vma->vm_end);
-+					if (end <= start)
++					if (end <= start || (end - start) < SZ_1M)
 +						vma = NULL;
 +				} else {
 +					vma = NULL;
@@ -2385,7 +2433,7 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
  	if (!vma) {
  		rcu_read_unlock();
  		goto inval;
-@@ -263,6 +621,7 @@
+@@ -263,6 +624,7 @@
  		goto inval;
  	}
  

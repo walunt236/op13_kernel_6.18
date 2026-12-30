@@ -28,12 +28,12 @@ def net_rps_should_inplace(
     rflow_last_qtail: int = 0,
 ) -> tuple[bool, str]:
     """Exact mirror of net/core/dev.c M30 get_rps_cpu in-place eligibility & order check."""
-    if target_cpu < 0:
+    if target_cpu < 0 or target_cpu == cur_cpu:
         return False, "already_inplace"
     if cur_cpu in nohz_cpus:
         return False, "cur_nohz_steer_away"
     target_nohz = target_cpu in nohz_cpus
-    same_l2 = (cur_cpu == target_cpu) or any(
+    same_l2 = any(
         cur_cpu in grp and target_cpu in grp for grp in l2_groups
     )
     if not (same_l2 or target_nohz):
@@ -93,6 +93,9 @@ class TestM30DirectExt(unittest.TestCase):
             "WRITE_ONCE(matched_rflow->cpu, cur_cpu);",
             "blk_mq_map_queue_type(hctx->queue, hctx->type, cpu) == hctx",
             "net_inplace=%u blk_prime=%u net_l2=%lld net_nohz=%lld blk_prime_hits=%lld",
+            "cpu != cur_cpu && !tick_nohz_full_cpu(cur_cpu)",
+            "this_cpu_inc(cd_pcpu.net_l2)",
+            "this_cpu_inc(cd_pcpu.blk_prime)",
             'strcmp(tok, "net_inplace")',
             'strcmp(tok, "blk_prime")',
         ):
@@ -156,6 +159,15 @@ class TestM30DirectExt(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(why, "local_backlog_nonempty")
 
+        # Already targeting cur_cpu -> skip redundant local_sd check & net_l2 counter inflation
+        ok, why = net_rps_should_inplace(
+            2, 2, nohz_cpus=nohz, l2_groups=l2,
+            local_head=10, local_tail=10, target_head=10, target_tail=10,
+            matched_rflow=False,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(why, "already_inplace")
+
         # Packet originating on nohz_full Prime CPU6 => steer away normally!
         ok, why = net_rps_should_inplace(
             6, 2, nohz_cpus=nohz, l2_groups=l2,
@@ -207,7 +219,8 @@ class TestM30DirectExt(unittest.TestCase):
             "!timer_pending(&device->idle_timer)",
             "static DEVICE_ATTR_RW(chaos_hwsched);",
             "&dev_attr_chaos_hwsched.attr,",
-            "atomic64_inc(&chaos_hwsched_work_skip);",
+            "this_cpu_inc(chaos_hwsched_stats.work_skip);",
+            "DEFINE_PER_CPU(struct chaos_hwsched_pcpu, chaos_hwsched_stats);",
             "op13 M30: pin RT kgsl_hwsched kthread",
             "housekeeping_cpumask(HK_TYPE_TICK)",
         ):

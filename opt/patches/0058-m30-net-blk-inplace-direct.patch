@@ -20,27 +20,34 @@ diff --git a/kernel/sched/chaos_direct.c b/kernel/sched/chaos_direct.c
 index 1d387d6..2b2e52d 100644
 --- a/kernel/sched/chaos_direct.c
 +++ b/kernel/sched/chaos_direct.c
-@@ -44,6 +44,8 @@ static u32 chaos_direct_scmi_en = 1;
+@@ -45,20 +45,25 @@ static u32 chaos_direct_scmi_en = 1;
  static u32 chaos_direct_blk_en = 1;
  static u32 chaos_direct_ipi5_en = 1;
  static u32 chaos_direct_handoff_en = 1;
 +static u32 chaos_direct_net_en = 1;
 +static u32 chaos_direct_blk_prime_en = 1;
  
- /* Lockless telemetry counters. */
- static atomic64_t cd_scmi_hits = ATOMIC64_INIT(0);
-@@ -55,6 +57,9 @@ static atomic64_t cd_ipi5_soc = ATOMIC64_INIT(0);
- static atomic64_t cd_sync_set = ATOMIC64_INIT(0);
- static atomic64_t cd_futex_set = ATOMIC64_INIT(0);
- static atomic64_t cd_sync_hits = ATOMIC64_INIT(0);
-+static atomic64_t cd_net_l2 = ATOMIC64_INIT(0);
-+static atomic64_t cd_net_nohz = ATOMIC64_INIT(0);
-+static atomic64_t cd_blk_prime = ATOMIC64_INIT(0);
+ /* Lockless per-CPU telemetry counters (zero cross-core cache-line bouncing). */
+ struct chaos_direct_pcpu {
+ 	u64 scmi_hits;
+ 	u64 scmi_fb;
+ 	u64 blk_l2;
+ 	u64 blk_nohz;
+ 	u64 ipi5_nohz;
+ 	u64 ipi5_soc;
+ 	u64 sync_set;
+ 	u64 futex_set;
+ 	u64 sync_hits;
++	u64 net_l2;
++	u64 net_nohz;
++	u64 blk_prime;
+ };
+ static DEFINE_PER_CPU(struct chaos_direct_pcpu, cd_pcpu);
  
  void chaos_direct_scmi_register_fc(u32 domain_id, void __iomem *set_addr,
  				   void __iomem *db_addr, int db_width,
-@@ -258,6 +263,31 @@ void chaos_direct_record_blk_nohz(void)
- 	atomic64_inc(&cd_blk_nohz);
+@@ -262,6 +267,31 @@ void chaos_direct_record_blk_nohz(void)
+ 	this_cpu_inc(cd_pcpu.blk_nohz);
  }
  
 +bool chaos_direct_blk_prime_enabled(void)
@@ -50,7 +57,7 @@ index 1d387d6..2b2e52d 100644
 +
 +void chaos_direct_record_blk_prime(void)
 +{
-+	atomic64_inc(&cd_blk_prime);
++	this_cpu_inc(cd_pcpu.blk_prime);
 +}
 +
 +bool chaos_direct_net_inplace_enabled(void)
@@ -60,18 +67,34 @@ index 1d387d6..2b2e52d 100644
 +
 +void chaos_direct_record_net_l2(void)
 +{
-+	atomic64_inc(&cd_net_l2);
++	this_cpu_inc(cd_pcpu.net_l2);
 +}
 +
 +void chaos_direct_record_net_nohz(void)
 +{
-+	atomic64_inc(&cd_net_nohz);
++	this_cpu_inc(cd_pcpu.net_nohz);
 +}
 +
  bool chaos_direct_ipi5_dedup_enabled(void)
  {
  	return READ_ONCE(chaos_direct_ipi5_en) != 0;
-@@ -306,7 +336,8 @@ static int chaos_direct_proc_show(struct seq_file *m, void *v)
+@@ -305,20 +335,24 @@ static int chaos_direct_proc_show(struct seq_file *m, void *v)
+ 		tot.sync_set += READ_ONCE(p->sync_set);
+ 		tot.futex_set += READ_ONCE(p->futex_set);
+ 		tot.sync_hits += READ_ONCE(p->sync_hits);
++		tot.net_l2 += READ_ONCE(p->net_l2);
++		tot.net_nohz += READ_ONCE(p->net_nohz);
++		tot.blk_prime += READ_ONCE(p->blk_prime);
+ 	}
+ 
+ 	for (i = 0; i < CHAOS_DIRECT_MAX_DOMAINS; i++)
+ 		if (READ_ONCE(chaos_scmi_slots[i].ready))
+ 			ready_doms++;
+ 	for (i = 0; i < CHAOS_DIRECT_MAX_CPUS; i++)
+ 		if (READ_ONCE(chaos_scmi_cpu_slot[i]) >= 0)
+ 			bound_cpus |= (1U << i);
+ 
+ 	seq_printf(m,
  		   "scmi_direct=%u blk_inplace=%u ipi5_dedup=%u sync_handoff=%u "
  		   "scmi_doms=%u scmi_cpus=0x%02x scmi_hits=%lld scmi_fb=%lld "
  		   "blk_l2=%lld blk_nohz=%lld ipi5_nohz_saved=%lld ipi5_soc_saved=%lld "
@@ -81,21 +104,21 @@ index 1d387d6..2b2e52d 100644
  		   READ_ONCE(chaos_direct_scmi_en),
  		   READ_ONCE(chaos_direct_blk_en),
  		   READ_ONCE(chaos_direct_ipi5_en),
-@@ -320,7 +351,12 @@ static int chaos_direct_proc_show(struct seq_file *m, void *v)
- 		   (long long)atomic64_read(&cd_ipi5_soc),
- 		   (long long)atomic64_read(&cd_sync_set),
- 		   (long long)atomic64_read(&cd_futex_set),
--		   (long long)atomic64_read(&cd_sync_hits));
-+		   (long long)atomic64_read(&cd_sync_hits),
+@@ -327,7 +361,12 @@ static int chaos_direct_proc_show(struct seq_file *m, void *v)
+ 		   (long long)tot.ipi5_soc,
+ 		   (long long)tot.sync_set,
+ 		   (long long)tot.futex_set,
+-		   (long long)tot.sync_hits);
++		   (long long)tot.sync_hits,
 +		   READ_ONCE(chaos_direct_net_en),
 +		   READ_ONCE(chaos_direct_blk_prime_en),
-+		   (long long)atomic64_read(&cd_net_l2),
-+		   (long long)atomic64_read(&cd_net_nohz),
-+		   (long long)atomic64_read(&cd_blk_prime));
++		   (long long)tot.net_l2,
++		   (long long)tot.net_nohz,
++		   (long long)tot.blk_prime);
  
  	for (i = 0; i < CHAOS_DIRECT_MAX_DOMAINS; i++) {
  		const struct chaos_scmi_fc_slot *s = &chaos_scmi_slots[i];
-@@ -380,6 +416,10 @@ static ssize_t chaos_direct_proc_write(struct file *file,
+@@ -380,6 +419,10 @@ static ssize_t chaos_direct_proc_write(struct file *file,
  			WRITE_ONCE(chaos_direct_ipi5_en, val);
  		else if (!strcmp(tok, "sync_handoff"))
  			WRITE_ONCE(chaos_direct_handoff_en, val);
@@ -139,7 +162,7 @@ index 050a1fe..6009edd 100644
  			cpu = tcpu;
  			goto done;
  		}
-@@ -5300,6 +5308,50 @@ try_rps:
+@@ -5300,6 +5308,49 @@ try_rps:
  	}
  
  done:
@@ -155,9 +178,8 @@ index 050a1fe..6009edd 100644
 +		int cur_cpu = smp_processor_id();
 +		bool target_nohz = tick_nohz_full_cpu(cpu);
 +
-+		if (!tick_nohz_full_cpu(cur_cpu) &&
-+		    (cpu == cur_cpu || target_nohz ||
-+		     cpus_share_cache(cur_cpu, cpu))) {
++		if (cpu != cur_cpu && !tick_nohz_full_cpu(cur_cpu) &&
++		    (target_nohz || cpus_share_cache(cur_cpu, cpu))) {
 +			struct softnet_data *local_sd = &per_cpu(softnet_data, cur_cpu);
 +			struct softnet_data *target_sd = &per_cpu(softnet_data, cpu);
 +			u32 local_head = READ_ONCE(local_sd->input_queue_head);

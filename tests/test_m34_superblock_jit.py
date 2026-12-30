@@ -107,7 +107,12 @@ class TestM34SuperblockPatch(unittest.TestCase):
             "BUILD_BUG_ON(offsetof(struct mm_struct, mm_lock_seq.sequence) & 3)",
             "bool tried_sb = false;",
             "offsetof(struct vm_area_struct, vm_refcnt.refs.counter)",
-            "#define VMA_SB_MAX_TRACES\t24U",
+            "#define VMA_SB_MAX_TRACES\t8U",
+            "(end - start) < SZ_1M",
+            "csb_check_low_roi_locked(",
+            "CSB_ROI_MIN_CALLS",
+            "CSB_ROI_MIN_HIT_PCT",
+            "sb->auto_muted",
         ):
             self.assertIn(sym, self.text)
 

@@ -71,6 +71,8 @@ class TestM29HwDirect(unittest.TestCase):
             "cpumask_test_cpu(cpu_of(rq), p->cpus_ptr)",
             "if (wake_flags & WF_SYNC)",
             "if (single_task && !wake_q_empty(&wake_q))",
+            "DEFINE_PER_CPU(struct chaos_direct_pcpu, cd_pcpu);",
+            "this_cpu_inc(cd_pcpu.scmi_hits);",
             'proc_create("chaos_direct"',
         ):
             self.assertIn(token, text, f"Missing expected M29 token: {token}")

@@ -219,7 +219,7 @@ new file mode 100644
 index 0000000..1d387d6
 --- /dev/null
 +++ b/kernel/sched/chaos_direct.c
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,422 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * chaos_direct.c - M29 Hardware Direct Passthrough & In-Place Execution Engine.
@@ -230,6 +230,7 @@ index 0000000..1d387d6
 +#include <linux/init.h>
 +#include <linux/io.h>
 +#include <linux/io-64-nonatomic-lo-hi.h>
++#include <linux/percpu.h>
 +#include <linux/proc_fs.h>
 +#include <linux/seq_file.h>
 +#include <linux/spinlock.h>
@@ -267,16 +268,19 @@ index 0000000..1d387d6
 +static u32 chaos_direct_ipi5_en = 1;
 +static u32 chaos_direct_handoff_en = 1;
 +
-+/* Lockless telemetry counters. */
-+static atomic64_t cd_scmi_hits = ATOMIC64_INIT(0);
-+static atomic64_t cd_scmi_fallback = ATOMIC64_INIT(0);
-+static atomic64_t cd_blk_l2 = ATOMIC64_INIT(0);
-+static atomic64_t cd_blk_nohz = ATOMIC64_INIT(0);
-+static atomic64_t cd_ipi5_nohz = ATOMIC64_INIT(0);
-+static atomic64_t cd_ipi5_soc = ATOMIC64_INIT(0);
-+static atomic64_t cd_sync_set = ATOMIC64_INIT(0);
-+static atomic64_t cd_futex_set = ATOMIC64_INIT(0);
-+static atomic64_t cd_sync_hits = ATOMIC64_INIT(0);
++/* Lockless per-CPU telemetry counters (zero cross-core cache-line bouncing). */
++struct chaos_direct_pcpu {
++	u64 scmi_hits;
++	u64 scmi_fb;
++	u64 blk_l2;
++	u64 blk_nohz;
++	u64 ipi5_nohz;
++	u64 ipi5_soc;
++	u64 sync_set;
++	u64 futex_set;
++	u64 sync_hits;
++};
++static DEFINE_PER_CPU(struct chaos_direct_pcpu, cd_pcpu);
 +
 +void chaos_direct_scmi_register_fc(u32 domain_id, void __iomem *set_addr,
 +				   void __iomem *db_addr, int db_width,
@@ -452,7 +456,7 @@ index 0000000..1d387d6
 +			iowrite32(slot->hw_level[mid], slot->set_addr);
 +			if (slot->db_addr)
 +				chaos_direct_ring_db(slot);
-+			atomic64_inc(&cd_scmi_hits);
++			this_cpu_inc(cd_pcpu.scmi_hits);
 +			return true;
 +		}
 +		if (f < target_freq_khz)
@@ -461,7 +465,7 @@ index 0000000..1d387d6
 +			hi = mid;
 +	}
 +
-+	atomic64_inc(&cd_scmi_fallback);
++	this_cpu_inc(cd_pcpu.scmi_fb);
 +	return false;
 +}
 +
@@ -472,12 +476,12 @@ index 0000000..1d387d6
 +
 +void chaos_direct_record_blk_l2(void)
 +{
-+	atomic64_inc(&cd_blk_l2);
++	this_cpu_inc(cd_pcpu.blk_l2);
 +}
 +
 +void chaos_direct_record_blk_nohz(void)
 +{
-+	atomic64_inc(&cd_blk_nohz);
++	this_cpu_inc(cd_pcpu.blk_nohz);
 +}
 +
 +bool chaos_direct_ipi5_dedup_enabled(void)
@@ -487,12 +491,12 @@ index 0000000..1d387d6
 +
 +void chaos_direct_record_ipi5_nohz(void)
 +{
-+	atomic64_inc(&cd_ipi5_nohz);
++	this_cpu_inc(cd_pcpu.ipi5_nohz);
 +}
 +
 +void chaos_direct_record_ipi5_soc(void)
 +{
-+	atomic64_inc(&cd_ipi5_soc);
++	this_cpu_inc(cd_pcpu.ipi5_soc);
 +}
 +
 +bool chaos_direct_sync_handoff_enabled(void)
@@ -503,19 +507,35 @@ index 0000000..1d387d6
 +void chaos_direct_record_sync_set(bool from_futex)
 +{
 +	if (from_futex)
-+		atomic64_inc(&cd_futex_set);
++		this_cpu_inc(cd_pcpu.futex_set);
 +	else
-+		atomic64_inc(&cd_sync_set);
++		this_cpu_inc(cd_pcpu.sync_set);
 +}
 +
 +void chaos_direct_record_sync_hit(void)
 +{
-+	atomic64_inc(&cd_sync_hits);
++	this_cpu_inc(cd_pcpu.sync_hits);
 +}
 +
 +static int chaos_direct_proc_show(struct seq_file *m, void *v)
 +{
++	struct chaos_direct_pcpu tot = {};
 +	u32 i, bound_cpus = 0, ready_doms = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		const struct chaos_direct_pcpu *p = per_cpu_ptr(&cd_pcpu, cpu);
++
++		tot.scmi_hits += READ_ONCE(p->scmi_hits);
++		tot.scmi_fb += READ_ONCE(p->scmi_fb);
++		tot.blk_l2 += READ_ONCE(p->blk_l2);
++		tot.blk_nohz += READ_ONCE(p->blk_nohz);
++		tot.ipi5_nohz += READ_ONCE(p->ipi5_nohz);
++		tot.ipi5_soc += READ_ONCE(p->ipi5_soc);
++		tot.sync_set += READ_ONCE(p->sync_set);
++		tot.futex_set += READ_ONCE(p->futex_set);
++		tot.sync_hits += READ_ONCE(p->sync_hits);
++	}
 +
 +	for (i = 0; i < CHAOS_DIRECT_MAX_DOMAINS; i++)
 +		if (READ_ONCE(chaos_scmi_slots[i].ready))
@@ -534,15 +554,15 @@ index 0000000..1d387d6
 +		   READ_ONCE(chaos_direct_ipi5_en),
 +		   READ_ONCE(chaos_direct_handoff_en),
 +		   ready_doms, bound_cpus,
-+		   (long long)atomic64_read(&cd_scmi_hits),
-+		   (long long)atomic64_read(&cd_scmi_fallback),
-+		   (long long)atomic64_read(&cd_blk_l2),
-+		   (long long)atomic64_read(&cd_blk_nohz),
-+		   (long long)atomic64_read(&cd_ipi5_nohz),
-+		   (long long)atomic64_read(&cd_ipi5_soc),
-+		   (long long)atomic64_read(&cd_sync_set),
-+		   (long long)atomic64_read(&cd_futex_set),
-+		   (long long)atomic64_read(&cd_sync_hits));
++		   (long long)tot.scmi_hits,
++		   (long long)tot.scmi_fb,
++		   (long long)tot.blk_l2,
++		   (long long)tot.blk_nohz,
++		   (long long)tot.ipi5_nohz,
++		   (long long)tot.ipi5_soc,
++		   (long long)tot.sync_set,
++		   (long long)tot.futex_set,
++		   (long long)tot.sync_hits);
 +
 +	for (i = 0; i < CHAOS_DIRECT_MAX_DOMAINS; i++) {
 +		const struct chaos_scmi_fc_slot *s = &chaos_scmi_slots[i];
