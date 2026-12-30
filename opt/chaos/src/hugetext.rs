@@ -7,7 +7,8 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::fs;
+use std::fs::{self, File};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use crate::abi::{close, syscall};
@@ -19,10 +20,42 @@ pub const CHAOS_M35_PAUSE_FILE: &str = "/data/adb/chaos/m35_hugetext.pause";
 pub const PMD_SIZE: u64 = 2 * 1024 * 1024;
 pub const PMD_MASK: u64 = PMD_SIZE - 1;
 const MIN_MEM_AVAIL_KB: u64 = 1_500_000; // Require >= 1.5 GiB MemAvailable
+const PIN_LOCK_MIN_AVAIL_KB: u64 = 3_000_000; // Lock core ~67 MiB hot text only when >= 3.0 GiB free
+const PIN_UNLOCK_BELOW_KB: u64 = 2_000_000; // Auto-release immediately below 2.0 GiB free (zero OOM risk)
+const PIN_MAX_TOTAL_BYTES: usize = 96 * 1024 * 1024; // Hard 96 MiB ceiling (~0.6% of 16 GiB RAM)
 const SCAN_INTERVAL_NS: u64 = 10_000_000_000; // Scan every 10s when screen is on
 const MAX_PMDS_PER_TICK: u64 = 16; // At most 32 MiB collapsed per 10s tick
 const MAX_PMDS_PER_VMA: u64 = 32; // Cap single VMA slice to 64 MiB per pass
 const MAX_CACHE_ENTRIES: usize = 2048; // 2048 * 2 MiB = 4 GiB of tracked PMDs
+
+/// Core system/UI/ART hot code (~67 MiB total on OnePlus 13) pinned in page cache while RAM >= 3 GiB
+/// so returning from 6-8 GiB games to Home/WeChat suffers 0 major page faults on framework/UI code.
+const HOT_TEXT_PIN_FILES: &[&str] = &[
+    "/data/misc/apexdata/com.android.art/dalvik-cache/arm64/boot.oat",
+    "/data/misc/apexdata/com.android.art/dalvik-cache/arm64/system@framework@services.jar@classes.odex",
+    "/apex/com.android.art/lib64/libart.so",
+    "/system/lib64/libhwui.so",
+    "/system/bin/surfaceflinger",
+];
+
+const PROT_READ: i32 = 1;
+const MAP_SHARED: i32 = 1;
+
+extern "C" {
+    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
+    fn mlock(addr: *const c_void, len: usize) -> i32;
+    fn munlock(addr: *const c_void, len: usize) -> i32;
+}
+
+/// Pure hysteresis decision for dynamic hot-text `mlock` pinning.
+pub fn decide_hot_pin_action(avail_kb: u64, currently_pinned: bool) -> bool {
+    if currently_pinned {
+        avail_kb >= PIN_UNLOCK_BELOW_KB
+    } else {
+        avail_kb >= PIN_LOCK_MIN_AVAIL_KB
+    }
+}
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const SYS_PIDFD_OPEN: isize = 434;
@@ -309,6 +342,8 @@ pub struct HugeTextController {
     pub thp_ready: bool,
     last_scan_ns: u64,
     collapsed: HashSet<(i32, u64)>,
+    pinned_maps: Vec<(*mut c_void, usize)>,
+    pub pinned_bytes: usize,
     pub procs_touched: u64,
     pub vmas_collapsed: u64,
     pub pmds_collapsed: u64,
@@ -321,6 +356,8 @@ impl HugeTextController {
             thp_ready: thp_supported(),
             last_scan_ns: 0,
             collapsed: HashSet::new(),
+            pinned_maps: Vec::new(),
+            pinned_bytes: 0,
             procs_touched: 0,
             vmas_collapsed: 0,
             pmds_collapsed: 0,
@@ -330,9 +367,69 @@ impl HugeTextController {
         ctl
     }
 
+    pub fn release_pins(&mut self) {
+        for (ptr, len) in self.pinned_maps.drain(..) {
+            unsafe {
+                let _ = munlock(ptr as *const c_void, len);
+                let _ = munmap(ptr, len);
+            }
+        }
+        self.pinned_bytes = 0;
+    }
+
+    fn acquire_pins(&mut self) {
+        if !self.pinned_maps.is_empty() {
+            return;
+        }
+        let mut total = 0usize;
+        for path in HOT_TEXT_PIN_FILES {
+            let Ok(f) = File::open(path) else {
+                continue;
+            };
+            let Ok(meta) = f.metadata() else {
+                continue;
+            };
+            let len = meta.len() as usize;
+            if len == 0 || total.saturating_add(len) > PIN_MAX_TOTAL_BYTES {
+                continue;
+            }
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ,
+                    MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr.is_null() || ptr == (-1isize as *mut c_void) {
+                continue;
+            }
+            if unsafe { mlock(ptr as *const c_void, len) } == 0 {
+                self.pinned_maps.push((ptr, len));
+                total += len;
+            } else {
+                unsafe {
+                    let _ = munmap(ptr, len);
+                }
+            }
+        }
+        self.pinned_bytes = total;
+    }
+
+    fn update_hot_pins(&mut self, avail_kb: u64, paused: bool) {
+        let want_pinned = !paused && decide_hot_pin_action(avail_kb, !self.pinned_maps.is_empty());
+        if want_pinned {
+            self.acquire_pins();
+        } else if !self.pinned_maps.is_empty() {
+            self.release_pins();
+        }
+    }
+
     pub fn write_status(&self, paused: bool) {
         let line = format!(
-            "m35={} paused={} thp_fs={} procs={} vmas={} pmds={} collapsed_mb={} fails={}",
+            "m35={} paused={} thp_fs={} procs={} vmas={} pmds={} collapsed_mb={} pinned_mb={} fails={}",
             self.thp_ready && !paused,
             paused,
             self.thp_ready,
@@ -340,6 +437,7 @@ impl HugeTextController {
             self.vmas_collapsed,
             self.pmds_collapsed,
             self.pmds_collapsed * 2,
+            self.pinned_bytes / (1024 * 1024),
             self.fails,
         );
         let _ = write_text_file(CHAOS_M35_STATUS_FILE, &line);
@@ -347,9 +445,17 @@ impl HugeTextController {
 
     pub fn step(&mut self, now_ns: u64, screen_on: bool) {
         let paused = Path::new(CHAOS_M35_PAUSE_FILE).exists();
+        if paused && !self.pinned_maps.is_empty() {
+            self.release_pins();
+        }
         if !self.thp_ready || paused || !screen_on {
             if now_ns.saturating_sub(self.last_scan_ns) >= SCAN_INTERVAL_NS {
                 self.last_scan_ns = now_ns;
+                if !paused {
+                    if let Ok(mi) = fs::read_to_string("/proc/meminfo") {
+                        self.update_hot_pins(parse_mem_available_kb(&mi), paused);
+                    }
+                }
                 self.write_status(paused);
             }
             return;
@@ -359,9 +465,11 @@ impl HugeTextController {
         }
         self.last_scan_ns = now_ns;
 
-        // Avoid memory-pressure collapses
+        // Check available RAM once for both dynamic hot-text mlock hysteresis and PMD collapse guard.
         if let Ok(mi) = fs::read_to_string("/proc/meminfo") {
-            if parse_mem_available_kb(&mi) < MIN_MEM_AVAIL_KB {
+            let avail_kb = parse_mem_available_kb(&mi);
+            self.update_hot_pins(avail_kb, false);
+            if avail_kb < MIN_MEM_AVAIL_KB {
                 self.write_status(false);
                 return;
             }
@@ -425,6 +533,12 @@ impl HugeTextController {
     }
 }
 
+impl Drop for HugeTextController {
+    fn drop(&mut self) {
+        self.release_pins();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +589,16 @@ mod tests {
         }
         // Tick 3: fully collapsed -> empty
         assert!(next_unattempted_chunks(1234, &r, &attempted, 16).is_empty());
+    }
+
+    #[test]
+    fn test_hot_text_pin_hysteresis_thresholds() {
+        // Unpinned: requires >= 3.0 GiB MemAvailable to acquire ~67 MiB mlock pins.
+        assert!(!decide_hot_pin_action(2_500_000, false));
+        assert!(decide_hot_pin_action(3_000_000, false));
+        // Already pinned: holds down to 2.0 GiB, auto-releases below 2.0 GiB (zero OOM risk).
+        assert!(decide_hot_pin_action(2_500_000, true));
+        assert!(decide_hot_pin_action(2_000_000, true));
+        assert!(!decide_hot_pin_action(1_999_999, true));
     }
 }

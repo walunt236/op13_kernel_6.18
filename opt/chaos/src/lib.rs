@@ -81,8 +81,8 @@ use sysfs::{
     isolate_oppo_conflicts, kernel_has_native_chaos_gate,
     read_guard_pid, read_sysfs, read_u64_sysfs, restore_oppo_conflicts, restore_walt_bug_original,
     save_walt_bug_original, select_target_governor, wait_sched_ext_disabled, write_guard_status,
-    write_sysfs, write_text_file, CHAOS_GOV_P0_PATH, CHAOS_GOV_P6_PATH, CHAOS_GUARD_PID,
-    CHAOS_GUARD_STATUS, CHAOS_WALT_BUG_PATH, CONFLICT_KNOBS,
+    write_sysfs, write_text_file, HardwarePulseGuard, CHAOS_GOV_P0_PATH, CHAOS_GOV_P6_PATH,
+    CHAOS_GUARD_PID, CHAOS_GUARD_STATUS, CHAOS_WALT_BUG_PATH, CONFLICT_KNOBS,
 };
 use topo::detect_soc_topology;
 use vrs::{
@@ -172,6 +172,12 @@ fn cmd_start(prof_arg: Option<&str>, force_legacy: bool) -> i32 {
             let _ = fs::remove_dir(CHAOS_PIN_DIR);
             return 1;
         }
+    }
+
+    // Unlock SM8750 C1 Prime 4.20/4.32 GHz boost OPPs before topology probe so c1_fmin_perf scales to 4.32 GHz;
+    // MPC's c1_boost_unlocked guardrail restricts >4.09 GHz strictly to cool non-game bursts.
+    if Path::new("/sys/devices/system/cpu/cpufreq/boost").exists() {
+        let _ = write_sysfs("/sys/devices/system/cpu/cpufreq/boost", "1");
     }
 
     let topo = detect_soc_topology();
@@ -477,12 +483,17 @@ fn cmd_guard(args: &[String]) -> i32 {
     mpc_ctl.has_dcvs_fp = fs::read_to_string("/proc/chaos_soc")
         .map(|s| s.contains("dcvs_fp="))
         .unwrap_or(false);
+    mpc_ctl.c1_boost_unlocked =
+        read_u64_sysfs("/sys/devices/system/cpu/cpufreq/policy6/cpuinfo_max_freq")
+            .unwrap_or(0)
+            >= 4_200_000;
     let mut vrs_ctl = VrsController::new();
     let mut wakeup_gov = WakeupGovernor::new();
     let mut mpam_ctl = MpamController::discover();
     let mut hugetext_ctl = HugeTextController::discover();
     let mut gpu_surfer = ShadowGpuSurfer::new();
     let mut gpu_max_guard = GpuMaxFreqGuard::discover();
+    let mut hw_pulse = HardwarePulseGuard::discover();
     let mut last_unclamps = 0u64;
     let mut last_gro_en: Option<bool> = None;
     let mut tick_idx = 0u64;
@@ -559,6 +570,7 @@ fn cmd_guard(args: &[String]) -> i32 {
                     tel.amu_memwall_cpus,
                 );
                 hugetext_ctl.step(tel.now_ns, tel.screen_on);
+                hw_pulse.step(tel.screen_on, is_game);
                 gpu_surfer.step(
                     tel.now_ns,
                     tel.therm.gpu_c,
@@ -609,6 +621,8 @@ fn cmd_guard(args: &[String]) -> i32 {
         }
     }
 
+    hw_pulse.restore_all();
+    hugetext_ctl.release_pins();
     wakeup_gov.restore_all();
     mpc_ctl.maybe_persist_rls();
     stop_internal(daemonize)

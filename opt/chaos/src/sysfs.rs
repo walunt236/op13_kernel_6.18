@@ -321,6 +321,93 @@ pub fn enforce_conflicts_once(gov: &str, gov_only: bool, per_knob: &mut [u64]) -
     fixed
 }
 
+/// Dynamic zero-standby-tax hardware pulse guard owned by `chaos guard`:
+/// - UFS 4.0 `auto_hibern8`: 50 ms screen-on (aligned with stock `clkgate_delay_ms=50`) to eliminate
+///   5..50 ms random-read Hibern8 wake stalls; snaps back to 5 ms (`5000`) immediately on screen-off.
+/// - Adreno 830 `bus_split` / `idle_timer`: locks GPU bus scaling (`bus_split=0`, `idle_timer=128`)
+///   exclusively during `REGIME_GAME`; restores stock (`bus_split=1`, `idle_timer=64`) on exit.
+pub struct HardwarePulseGuard {
+    ufs_hibern8_path: Option<String>,
+    gpu_bus_split_path: Option<String>,
+    gpu_idle_timer_path: Option<String>,
+    last_screen_on: Option<bool>,
+    last_is_game: Option<bool>,
+}
+
+pub fn hw_pulse_targets(screen_on: bool, is_game: bool) -> (&'static str, &'static str, &'static str) {
+    let ufs_h8 = if screen_on { "50000" } else { "5000" };
+    let (bus_split, idle_timer) = if is_game { ("0", "128") } else { ("1", "64") };
+    (ufs_h8, bus_split, idle_timer)
+}
+
+impl HardwarePulseGuard {
+    pub fn discover() -> Self {
+        let mut ufs_hibern8_path = None;
+        if let Ok(rd) = fs::read_dir("/sys/devices/platform/soc") {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                if name.to_string_lossy().ends_with(".ufshc") {
+                    let p = ent.path().join("auto_hibern8");
+                    if p.exists() {
+                        ufs_hibern8_path = Some(p.to_string_lossy().into_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        let gpu_bus_split_path = if Path::new("/sys/class/kgsl/kgsl-3d0/bus_split").exists() {
+            Some("/sys/class/kgsl/kgsl-3d0/bus_split".to_string())
+        } else {
+            None
+        };
+        let gpu_idle_timer_path = if Path::new("/sys/class/kgsl/kgsl-3d0/idle_timer").exists() {
+            Some("/sys/class/kgsl/kgsl-3d0/idle_timer".to_string())
+        } else {
+            None
+        };
+        Self {
+            ufs_hibern8_path,
+            gpu_bus_split_path,
+            gpu_idle_timer_path,
+            last_screen_on: None,
+            last_is_game: None,
+        }
+    }
+
+    pub fn step(&mut self, screen_on: bool, is_game: bool) {
+        let (ufs_h8, bus_split, idle_timer) = hw_pulse_targets(screen_on, is_game);
+        if self.last_screen_on != Some(screen_on) {
+            if let Some(ref p) = self.ufs_hibern8_path {
+                let _ = write_sysfs(p, ufs_h8);
+            }
+            self.last_screen_on = Some(screen_on);
+        }
+        if self.last_is_game != Some(is_game) {
+            if let Some(ref p) = self.gpu_bus_split_path {
+                let _ = write_sysfs(p, bus_split);
+            }
+            if let Some(ref p) = self.gpu_idle_timer_path {
+                let _ = write_sysfs(p, idle_timer);
+            }
+            self.last_is_game = Some(is_game);
+        }
+    }
+
+    pub fn restore_all(&mut self) {
+        if let Some(ref p) = self.ufs_hibern8_path {
+            let _ = write_sysfs(p, "5000");
+        }
+        if let Some(ref p) = self.gpu_bus_split_path {
+            let _ = write_sysfs(p, "1");
+        }
+        if let Some(ref p) = self.gpu_idle_timer_path {
+            let _ = write_sysfs(p, "64");
+        }
+        self.last_screen_on = None;
+        self.last_is_game = None;
+    }
+}
+
 pub fn write_guard_status(total: u64, gpu_unclamps: u64, per_knob: &[u64]) {
     let mut buf = format!(
         "pid={} fixes_total={total} gpu_unclamps={gpu_unclamps}",
@@ -396,5 +483,12 @@ mod tests {
         if !Path::new(CHAOS_WALT_BUG_PATH).exists() {
             assert_eq!(save_walt_bug_original(), Ok(false));
         }
+    }
+
+    #[test]
+    fn hw_pulse_guard_targets_protect_standby_and_unlock_game() {
+        assert_eq!(hw_pulse_targets(false, false), ("5000", "1", "64"));
+        assert_eq!(hw_pulse_targets(true, false), ("50000", "1", "64"));
+        assert_eq!(hw_pulse_targets(true, true), ("50000", "0", "128"));
     }
 }

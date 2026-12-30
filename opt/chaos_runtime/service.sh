@@ -133,6 +133,8 @@ apply_gpu() {
 apply_sched() {
   local olk_p="/sys/module/oplus_locking_strategy/parameters/locking_enable"
   local olk_cur olk_want
+  # Unlock SM8750 C1 Prime 4.20/4.32 GHz hardware boost OPPs (thermal/game-capped by chaos MPC).
+  [ -e /sys/devices/system/cpu/cpufreq/boost ] && w /sys/devices/system/cpu/cpufreq/boost 1
   [ -e /proc/sys/kernel/sched_schedstats ] && w /proc/sys/kernel/sched_schedstats 0
   w /proc/oplus_lpm/oplus_irq_hook_on 0
   w /proc/oplus_lpm/oplus_alarmtimer_hook_on 0

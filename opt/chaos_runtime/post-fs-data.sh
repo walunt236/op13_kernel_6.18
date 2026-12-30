@@ -6,6 +6,15 @@ if [ -x "$RP" ]; then
   "$RP" dalvik.vm.isa.arm64.features lse,crc,fp16,dotprod >/dev/null 2>&1 || true
   "$RP" dalvik.vm.dex2oat-minidebuginfo false >/dev/null 2>&1 || true
   "$RP" dalvik.vm.minidebuginfo false >/dev/null 2>&1 || true
+  # Tighten QHD+ 120Hz SurfaceFlinger pipeline (24.2ms -> 15.5ms, ~1 full frame lower touch-to-photon)
+  # while preserving auto_latch_unsignaled=1 and enable_gl_backpressure=1 for zero tearing.
+  "$RP" debug.sf.early.app.duration 9500000 >/dev/null 2>&1 || true
+  "$RP" debug.sf.late.app.duration 9500000 >/dev/null 2>&1 || true
+  "$RP" debug.sf.earlyGl.app.duration 9500000 >/dev/null 2>&1 || true
+  "$RP" debug.sf.early.sf.duration 6000000 >/dev/null 2>&1 || true
+  "$RP" debug.sf.late.sf.duration 6000000 >/dev/null 2>&1 || true
+  "$RP" debug.sf.earlyGl.sf.duration 6000000 >/dev/null 2>&1 || true
+  "$RP" debug.sf.predict_hwc_composition_strategy 1 >/dev/null 2>&1 || true
 fi
 NM="/data/adb/modules/nomount/bin/nm"
 [ -x "$NM" ] || exit 0

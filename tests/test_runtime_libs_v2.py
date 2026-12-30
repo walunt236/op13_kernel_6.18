@@ -123,12 +123,15 @@ class TestRuntimeLibsV2(unittest.TestCase):
 
         tc = (OV_ROOT / overlays[3]).read_text(encoding="utf-8")
         self.assertIn('<aging_thermal_control_enable_item booleanVal="false" />', tc)
-        self.assertIn('maxCpuFreq="3532800,4089600"', tc)
+        self.assertIn('maxCpuFreq="3532800,4320000"', tc)
+        self.assertIn('boostCeiling="3532800,4320000"', tc)
         self.assertIn('maxGpuFreq="980000000"', tc)
 
     def test_08_abyssal_silicon_wq_debug_and_udp_quic_tuning(self):
         rt_txt = RUNTIME_SH.read_text(encoding="utf-8")
+        pfs_txt = POST_FS_SH.read_text(encoding="utf-8")
         for sym in (
+            "w /sys/devices/system/cpu/cpufreq/boost 1",
             "w /sys/class/devfreq/kgsl-busmon/sampling_interval 10000",
             'w "$llcc_p/use_sched_boost" 1',
             'w "$llcc_p/sched_boost_freq" 933000',
@@ -149,6 +152,12 @@ class TestRuntimeLibsV2(unittest.TestCase):
             "w /sys/module/oplus_wireless_pen/parameters/wls_pen_log_level 0",
         ):
             self.assertIn(sym, rt_txt)
+        for sf_sym in (
+            "debug.sf.early.app.duration 9500000",
+            "debug.sf.early.sf.duration 6000000",
+            "debug.sf.predict_hwc_composition_strategy 1",
+        ):
+            self.assertIn(sf_sym, pfs_txt)
 
     def test_09_pure_lf(self):
         for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_H, VRS_SH, CACHE_EXTD_C, RUNTIME_SH, POST_FS_SH):

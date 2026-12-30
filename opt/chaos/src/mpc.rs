@@ -96,6 +96,9 @@ pub struct MpcController {
     pub frame: FrameClosedLoop,
     // M18 kernel capability: true only when /proc/chaos_soc exposes dcvs_fp= (safe on M17 kernels).
     pub has_dcvs_fp: bool,
+    // True when Oryon-1 Prime C1 4.20/4.32 GHz boost OPPs are unlocked via cpufreq/boost=1.
+    // Guarded to cool non-game bursts only (caps to 4.09 GHz perf=969 when warm or in REGIME_GAME).
+    pub c1_boost_unlocked: bool,
 }
 
 impl MpcController {
@@ -135,6 +138,7 @@ impl MpcController {
             game_hold_ticks: 0,
             frame: FrameClosedLoop::new(),
             has_dcvs_fp: true,
+            c1_boost_unlocked: false,
         }
     }
 
@@ -430,7 +434,7 @@ impl MpcController {
         }
 
         // 6. 3-step receding-horizon optimal DVFS headroom & per-mclass frequency ceilings.
-        let (mut headroom_pct, c0_perf_cap, c1_perf_cap) = self.solve_dvfs_controls(tel);
+        let (mut headroom_pct, c0_perf_cap, c1_perf_cap) = self.solve_dvfs_controls(tel, regime);
         if cpu_frame_boost > 0.0 {
             let hr_bump = (4.0 * cpu_frame_boost).round() as u16;
             headroom_pct[CHAOS_MCLASS_BALANCED] =
@@ -914,7 +918,7 @@ impl MpcController {
     }
 
     /// Solve 3-step MPC continuous DVFS headroom[mclass] and cluster ceilings.
-    fn solve_dvfs_controls(&self, tel: &TickTelemetry) -> ([u16; 4], [u16; 4], u16) {
+    fn solve_dvfs_controls(&self, tel: &TickTelemetry, regime: u16) -> ([u16; 4], [u16; 4], u16) {
         let mut headroom = [106u16; 4];
         let mut c0_cap = [0u16; 4];
 
@@ -964,10 +968,16 @@ impl MpcController {
             };
         }
 
-        // Predictive smooth C1 ceiling when SoC die temp approaches/exceeds soft wall.
+        // Predictive smooth C1 ceiling when SoC die temp approaches/exceeds soft wall,
+        // plus burst-only guardrail for unlocked 4.20/4.32 GHz Prime OPPs (caps back to 4.09 GHz
+        // perf=969 when C1 >= 70C, skin >= 38C, or during sustained REGIME_GAME).
         let c1_cap = if self.dual_therm >= 0.35 || tel.therm.c1_max_c >= MPC_SOFT_SOC_TEMP_C {
             let cap = 1000.0 - 115.0 * self.dual_therm;
             cap.round().clamp(640.0, 960.0) as u16
+        } else if self.c1_boost_unlocked
+            && (tel.therm.c1_max_c >= 70.0 || tel.therm.skin_c >= 38.0 || regime == REGIME_GAME)
+        {
+            969 // 4.09 GHz (exact SM8750 C1 OPP below the +21.6% power 4.32 GHz cliff)
         } else {
             0
         };
@@ -2068,5 +2078,34 @@ mod tests {
         let (_, _, dc_mw, lc_mw) = decode_bus_policy_flags(mlut.flags);
         assert_eq!(dc_mw, 10, "screen-off active memwall must unlock 4761MHz DDR: {dc_mw}");
         assert_eq!(lc_mw, 7, "screen-off active memwall must unlock 1211MHz LLCC: {lc_mw}");
+    }
+
+    #[test]
+    fn test_c1_432ghz_burst_guardrail_caps_warm_and_game_unlocks_cool() {
+        let mut mpc = MpcController::new(EnergyModel::load_or_default());
+        mpc.c1_boost_unlocked = true;
+
+        // 1) Cool UI/app-launch burst: full 4.32 GHz unlocked (c1_perf_cap == 0).
+        let mut cool = base_tel();
+        cool.therm.c1_max_c = 52.0;
+        cool.therm.skin_c = 32.0;
+        let clut = mpc.step(&cool);
+        assert_eq!(clut.c1_perf_cap, 0, "cool burst must allow full 4.32GHz: {}", clut.c1_perf_cap);
+
+        // 2) Warm C1 die (>= 70C): cap cleanly to 4.09 GHz (perf=969).
+        let mut warm = cool.clone();
+        warm.now_ns += 100_000_000;
+        warm.therm.c1_max_c = 71.0;
+        let wlut = mpc.step(&warm);
+        assert_eq!(wlut.c1_perf_cap, 969, "warm C1 must cap 4.32GHz -> 4.09GHz (969): {}", wlut.c1_perf_cap);
+
+        // 3) Cool sustained 3D game: cap cleanly to 4.09 GHz (perf=969) to prevent turbo burn.
+        let mut game = cool.clone();
+        game.now_ns += 200_000_000;
+        game.gpu_freq_mhz = 734;
+        game.gpu_busy_pct = 65;
+        let glut = mpc.step(&game);
+        assert_eq!(glut.regime_id, REGIME_GAME);
+        assert_eq!(glut.c1_perf_cap, 969, "REGIME_GAME must cap C1 to 4.09GHz (969): {}", glut.c1_perf_cap);
     }
 }

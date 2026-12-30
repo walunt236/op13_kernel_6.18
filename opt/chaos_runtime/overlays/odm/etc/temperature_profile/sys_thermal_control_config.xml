@@ -23,7 +23,7 @@
     </featureConfigItem>
     <feature name="level">
         <config name="thermal_cpulevel">
-            <level index="0" maxCpuCore="-1,-1" maxCpuFreq="3532800,4089600" boostCpuCoreCeiling="-1,-1" boostCeiling="3532800,4089600" ddr="-1" lpm="-1" sb="-1" fpsgo="-1" />
+            <level index="0" maxCpuCore="-1,-1" maxCpuFreq="3532800,4320000" boostCpuCoreCeiling="-1,-1" boostCeiling="3532800,4320000" ddr="-1" lpm="-1" sb="-1" fpsgo="-1" />
             <level index="1" maxCpuCore="-1,-1" maxCpuFreq="3321600,3840000" boostCpuCoreCeiling="-1,-1" boostCeiling="3532800,4089600" ddr="-1" lpm="-1" sb="-1" fpsgo="-1" />
             <level index="2" maxCpuCore="-1,-1" maxCpuFreq="3072000,3321600" boostCpuCoreCeiling="-1,-1" boostCeiling="3321600,3686400" ddr="-1" lpm="-1" sb="-1" fpsgo="-1" />
             <level index="3" maxCpuCore="-1,-1" maxCpuFreq="2400000,1958400" boostCpuCoreCeiling="-1,-1" boostCeiling="2745600,2438400" ddr="-1" lpm="-1" sb="-1" fpsgo="-1" />
