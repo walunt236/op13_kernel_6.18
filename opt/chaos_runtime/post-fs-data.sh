@@ -1,6 +1,12 @@
 #!/system/bin/sh
-# Register cross-partition XML overlays via NoMount.
+# Early ART ISA props (must precede odsign/odrefresh) + cross-partition NoMount XML overlays.
 MODDIR=${0%/*}
+RP="/data/adb/ksu/bin/resetprop"
+if [ -x "$RP" ]; then
+  "$RP" dalvik.vm.isa.arm64.features lse,crc,fp16,dotprod >/dev/null 2>&1 || true
+  "$RP" dalvik.vm.dex2oat-minidebuginfo false >/dev/null 2>&1 || true
+  "$RP" dalvik.vm.minidebuginfo false >/dev/null 2>&1 || true
+fi
 NM="/data/adb/modules/nomount/bin/nm"
 [ -x "$NM" ] || exit 0
 for rel in \

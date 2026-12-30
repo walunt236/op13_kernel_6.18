@@ -92,6 +92,8 @@ class TestRuntimeLibsV2(unittest.TestCase):
         self.assertIn("bwmon-llcc-*/max_freq", rt_txt)
         self.assertIn("1211000", rt_txt)
         self.assertIn("dri/0/debug/enable", rt_txt)
+        self.assertIn('"$RP" dalvik.vm.isa.arm64.features lse,crc,fp16,dotprod', pf_txt)
+        self.assertIn('"$NM" rule del "$dst"', pf_txt)
 
         overlays = [
             "my_product/etc/sys_touch_preload_config.xml",
