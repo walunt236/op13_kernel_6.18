@@ -1,9 +1,17 @@
 //! Low-overhead hardware sensor & BPF telemetry reader for chaos v11.0 MPC control plane.
 
 use std::ffi::{c_void, CString};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::mem::size_of;
 use std::path::Path;
+
+/// Zero-allocation head reader for small procfs/sysfs files (avoids reading 30KB+ tails).
+fn read_head<'a, const N: usize>(path: &str, buf: &'a mut [u8; N]) -> Option<&'a str> {
+    let mut f = File::open(path).ok()?;
+    let n = f.read(buf).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()
+}
 
 use crate::abi::{
     chaos_ffi_frame_detach, chaos_ffi_frame_open_attach, chaos_ffi_frame_read_hdr,
@@ -178,7 +186,8 @@ pub struct TickTelemetry {
 
 /// Parse `memwall_cpus=0x..` and `compute_cpus=0x..` from `/proc/chaos_amu` header.
 pub fn read_chaos_amu_counts() -> Option<(u8, u8)> {
-    let txt = fs::read_to_string("/proc/chaos_amu").ok()?;
+    let mut buf = [0u8; 320];
+    let txt = read_head("/proc/chaos_amu", &mut buf)?;
     let hdr = txt.lines().next()?;
     if !hdr.contains("amu_ready=1") || !hdr.contains("enable=1") {
         return None;
@@ -287,14 +296,16 @@ impl ThermalPaths {
 }
 
 /// Read per-CPU (busy_jiffies, total_jiffies) from `/proc/stat` for exact uninterrupted busy accounting.
+/// Reads only the first 2 KiB (`cpu` + `cpu0..cpu7`), skipping ~28 KiB of IRQ/softirq tail lines.
 pub fn read_proc_stat_cpus() -> [(u64, u64); CHAOS_NR_CPUS] {
     let mut out = [(0u64, 0u64); CHAOS_NR_CPUS];
-    let Ok(txt) = fs::read_to_string("/proc/stat") else {
+    let mut buf = [0u8; 2048];
+    let Some(txt) = read_head("/proc/stat", &mut buf) else {
         return out;
     };
     for line in txt.lines() {
         let Some(rest) = line.strip_prefix("cpu") else {
-            continue;
+            break;
         };
         let mut it = rest.split_whitespace();
         let Some(idx_s) = it.next() else {
@@ -320,7 +331,8 @@ pub fn read_proc_stat_cpus() -> [(u64, u64); CHAOS_NR_CPUS] {
 
 pub fn read_time_in_state(policy_cpu: u32) -> Vec<(u32, u64)> {
     let path = format!("/sys/devices/system/cpu/cpufreq/policy{policy_cpu}/stats/time_in_state");
-    let Ok(txt) = fs::read_to_string(&path) else {
+    let mut buf = [0u8; 1024];
+    let Some(txt) = read_head(&path, &mut buf) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(18);
@@ -470,6 +482,8 @@ pub struct SensorHub {
     prev_vsync_rescues: u64,
     prev_touch_pulses: u64,
     cached_therm: ThermalReading,
+    cached_power: PowerReading,
+    cached_amu: (bool, u8, u8),
     cached_screen_on: bool,
     cached_brightness_norm: f64,
     has_chaos_amu: bool,
@@ -514,6 +528,12 @@ impl SensorHub {
             prev_vsync_rescues: 0,
             prev_touch_pulses: 0,
             cached_therm: ThermalReading::default(),
+            cached_power: PowerReading {
+                discharging: false,
+                meas_power_mw: 0.0,
+                cell_mult,
+            },
+            cached_amu: (false, 0, 0),
             cached_screen_on: true,
             cached_brightness_norm: 0.5,
             has_chaos_amu: Path::new("/proc/chaos_amu").exists(),
@@ -814,12 +834,13 @@ impl SensorHub {
         let d_mpc_fb = ds(STAT_MPC_FALLBACK);
         self.prev_stats = cur_stats;
 
-        // Decimate sysfs thermal zone reads to 300ms (always refresh after suspend resume).
-        let therm_updated = !self.initialized || resumed_from_suspend || self.sample_seq % 3 == 0;
+        // Decimate sysfs thermal zone reads to ~500ms+ (mpc tracks exact therm_dt_s across held ticks).
+        let therm_updated = !self.initialized || resumed_from_suspend || self.sample_seq % 5 == 0;
         if therm_updated {
             self.cached_therm = self.thermal.read();
         }
-        // Read backlight every tick while screen-off (instant wakeup detection), every 300ms when on.
+        // Read backlight every tick while screen-off (instant wakeup detection), every 3 ticks when on.
+        let prev_screen_on = self.cached_screen_on;
         if !self.initialized || resumed_from_suspend || !self.cached_screen_on || self.sample_seq % 3 == 0 {
             let (on, norm) = self.backlight.read();
             self.cached_screen_on = on;
@@ -828,15 +849,32 @@ impl SensorHub {
         let therm = self.cached_therm.clone();
         let screen_on = self.cached_screen_on;
         let brightness_norm = self.cached_brightness_norm;
-        let power = if screen_on {
-            read_battery_power(self.cell_mult)
-        } else {
-            PowerReading {
+        // Fuel gauge updates at ~1 Hz; decimate PMIC sysfs reads to every 4 ticks (~400-1000ms).
+        if !screen_on {
+            self.cached_power = PowerReading {
                 discharging: false,
                 meas_power_mw: 0.0,
                 cell_mult: self.cell_mult,
-            }
-        };
+            };
+        } else if !self.initialized
+            || resumed_from_suspend
+            || !prev_screen_on
+            || self.sample_seq % 4 == 0
+        {
+            self.cached_power = read_battery_power(self.cell_mult);
+        }
+        let power = self.cached_power.clone();
+
+        let amu_refresh = !self.initialized || resumed_from_suspend || self.sample_seq % 2 == 0;
+        if self.has_chaos_amu && amu_refresh {
+            self.cached_amu = match read_chaos_amu_counts() {
+                Some((mw, cmp)) => (true, mw, cmp),
+                None => (false, 0, 0),
+            };
+        } else if !self.has_chaos_amu {
+            self.cached_amu = (false, 0, 0);
+        }
+        let (amu_active, amu_memwall_cpus, amu_compute_cpus) = self.cached_amu;
 
         self.prev_ns = now_ns;
         self.prev_boot_ns = boot_ns;
@@ -849,14 +887,6 @@ impl SensorHub {
             gs.last_busy_ts > 0 && now_ns.saturating_sub(gs.last_busy_ts) < 1_350_000_000;
         let (frame_samples, d_sde_underruns) = self.drain_frame_ring(valid_delta);
         let m12_enabled = !Path::new(CHAOS_M12_PAUSE_FILE).exists();
-        let (amu_active, amu_memwall_cpus, amu_compute_cpus) = if self.has_chaos_amu {
-            match read_chaos_amu_counts() {
-                Some((mw, cmp)) => (true, mw, cmp),
-                None => (false, 0, 0),
-            }
-        } else {
-            (false, 0, 0)
-        };
 
         TickTelemetry {
             now_ns,

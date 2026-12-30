@@ -505,6 +505,8 @@ fn cmd_guard(args: &[String]) -> i32 {
         }
 
         if enable_mpc && hub.has_mpc_map() {
+            let mut active_burst = false;
+            let mut last_busy = 0.0f64;
             if Path::new("/data/adb/chaos/rls.reset").exists() {
                 let _ = fs::remove_file("/data/adb/chaos/rls.reset");
                 mpc_ctl.reset_rls_live();
@@ -516,8 +518,15 @@ fn cmd_guard(args: &[String]) -> i32 {
                 let fsum = FramePackedSummary::from_lut(&lut);
                 let frame_active = (fsum.state_flags & M12_S_ACTIVE) != 0;
                 let is_game = lut.regime_id == REGIME_GAME;
+                last_busy = tel.c0_busy_cores + tel.c1_busy_cores;
+                active_burst = tel.touch_active
+                    || frame_active
+                    || is_game
+                    || last_busy >= 0.60
+                    || mpc_ctl.dual_lat >= 0.10
+                    || mpc_ctl.dual_therm >= 0.35;
                 let want_gro = !is_game;
-                if last_gro_en != Some(want_gro) || tick_idx % 15 == 0 {
+                if last_gro_en != Some(want_gro) || tick_idx % 60 == 0 {
                     let _ = apply_net_gro_coalesce(want_gro);
                     last_gro_en = Some(want_gro);
                 }
@@ -582,7 +591,13 @@ fn cmd_guard(args: &[String]) -> i32 {
                 fast_cycles -= 1;
             }
             tick_idx = tick_idx.wrapping_add(1);
-            let sleep_ms = if hub.last_screen_on() { 100 } else { 500 };
+            let sleep_ms = if !hub.last_screen_on() {
+                if last_busy >= 1.0 { 250 } else { 900 }
+            } else if active_burst || fast_cycles > 0 {
+                100
+            } else {
+                250
+            };
             thread::sleep(Duration::from_millis(sleep_ms));
         } else if fast_cycles > 0 {
             fast_cycles -= 1;

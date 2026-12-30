@@ -18,7 +18,7 @@ use crate::abi::{
 };
 use crate::energy::EnergyModel;
 use crate::sensors::{
-    diff_time_in_state, read_battery_power, read_mpc_lut_pinned, read_proc_stat_cpus,
+    diff_time_in_state, monotonic_ns, read_battery_power, read_mpc_lut_pinned, read_proc_stat_cpus,
     read_stats_totals_pinned, read_time_in_state, write_mpc_lut_pinned,
 };
 
@@ -322,13 +322,22 @@ fn run_compute(em: &EnergyModel, dur_s: u64, cell_mult: f64) -> (f64, f64, f64, 
 fn run_one_phase(label: &str, mpc_on: bool, em: &EnergyModel, secs: u64, cell_mult: f64) -> PhaseMetrics {
     set_mpc_paused(!mpc_on);
     // Wait for guard daemon to push fresh LUT (or confirm static fallback).
-    thread::sleep(Duration::from_millis(600));
     if mpc_on {
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(100));
+            if let Some(lut) = read_mpc_lut_pinned() {
+                if lut.flags & 1 != 0 && monotonic_ns() < lut.lease_expire_ns {
+                    break;
+                }
+            }
+        }
         if let Some(lut) = read_mpc_lut_pinned() {
-            if lut.flags & 1 == 0 {
+            if lut.flags & 1 == 0 || monotonic_ns() >= lut.lease_expire_ns {
                 eprintln!("chaos bench: WARN: mpc_lut not active during phase '{label}' (is 'chaos guard' running?)");
             }
         }
+    } else {
+        thread::sleep(Duration::from_millis(600));
     }
 
     let st_pre = read_stats_totals_pinned().unwrap_or([0; crate::abi::STAT_NR]);

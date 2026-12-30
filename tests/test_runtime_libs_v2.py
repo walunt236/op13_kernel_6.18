@@ -131,7 +131,8 @@ class TestRuntimeLibsV2(unittest.TestCase):
         for sym in (
             "w /sys/class/devfreq/kgsl-busmon/sampling_interval 10000",
             'w "$llcc_p/use_sched_boost" 1',
-            'w "$llcc_p/sched_boost_freq" 1211000',
+            'w "$llcc_p/sched_boost_freq" 933000',
+            "chaos superblock enable selinux_inode_sb",
             "/sys/devices/virtual/workqueue/writeback/cpumask",
             "/sys/devices/virtual/workqueue/ipa*/cpumask",
             "/sys/devices/virtual/workqueue/rmnet_*/cpumask",

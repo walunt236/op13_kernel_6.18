@@ -76,6 +76,7 @@ pub struct MpcController {
     rls_phi_sum: [f64; crate::energy::RLS_DIM],
     rls_off_sum: f64,
     rls_phi_n: u32,
+    rls_window_s: f64,
     rls_c01_min: f64,
     rls_c01_max: f64,
     rls_prev_meas_mw: f64,
@@ -119,6 +120,7 @@ impl MpcController {
             rls_phi_sum: [0.0; crate::energy::RLS_DIM],
             rls_off_sum: 0.0,
             rls_phi_n: 0,
+            rls_window_s: 0.0,
             rls_c01_min: f64::MAX,
             rls_c01_max: 0.0,
             rls_prev_meas_mw: 0.0,
@@ -140,6 +142,7 @@ impl MpcController {
         self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
         self.rls_off_sum = 0.0;
         self.rls_phi_n = 0;
+        self.rls_window_s = 0.0;
         self.rls_c01_min = f64::MAX;
         self.rls_c01_max = 0.0;
         self.rls_prev_meas_mw = 0.0;
@@ -187,7 +190,8 @@ impl MpcController {
             self.prev_screen_on = tel.screen_on;
             self.prev_brightness_norm = tel.brightness_norm;
         } else if self.bl_settle_ticks > 0 {
-            self.bl_settle_ticks -= 1;
+            let step_ticks = ((tel.dt_s / 0.1).round() as u32).max(1);
+            self.bl_settle_ticks = self.bl_settle_ticks.saturating_sub(step_ticks);
         }
 
         // 0b. M12 frame-time closed-loop hygiene, bottleneck attribution & AIMD Pareto trim.
@@ -244,15 +248,19 @@ impl MpcController {
             }
             self.rls_off_sum += offset_mw;
             self.rls_phi_n += 1;
+            self.rls_window_s += tel.dt_s.clamp(0.05, 1.0);
             self.rls_c01_min = self.rls_c01_min.min(c01);
             self.rls_c01_max = self.rls_c01_max.max(c01);
 
-            // Fuel gauge (battery/current_now) refreshes at ~1Hz (~10 ticks of 100ms).
+            // Fuel gauge (battery/current_now) refreshes at ~1Hz (~10 ticks of 100ms or ~4 ticks of 250ms).
             // Update RLS once per ~1s window using 1s-averaged phi + OLED/bus offset, rejecting
             // workload step-edges where the fuel gauge's 1s integration window lags behind CPU state.
             let fg_changed = self.rls_prev_meas_mw > 0.0
                 && (tel.power.meas_power_mw - self.rls_prev_meas_mw).abs() > 2.0;
-            if self.rls_phi_n >= 10 || (fg_changed && self.rls_phi_n >= 7) {
+            if self.rls_phi_n >= 10
+                || self.rls_window_s >= 0.95
+                || (fg_changed && (self.rls_phi_n >= 7 || self.rls_window_s >= 0.65))
+            {
                 let n = self.rls_phi_n as f64;
                 let mut phi_avg = [0.0; crate::energy::RLS_DIM];
                 for i in 0..crate::energy::RLS_DIM {
@@ -274,6 +282,7 @@ impl MpcController {
                 self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
                 self.rls_off_sum = 0.0;
                 self.rls_phi_n = 0;
+                self.rls_window_s = 0.0;
                 self.rls_c01_min = f64::MAX;
                 self.rls_c01_max = 0.0;
                 self.rls_prev_meas_mw = tel.power.meas_power_mw;
@@ -282,6 +291,7 @@ impl MpcController {
             self.rls_phi_sum = [0.0; crate::energy::RLS_DIM];
             self.rls_off_sum = 0.0;
             self.rls_phi_n = 0;
+            self.rls_window_s = 0.0;
             self.rls_c01_min = f64::MAX;
             self.rls_c01_max = 0.0;
             self.rls_prev_meas_mw = 0.0;
@@ -651,7 +661,7 @@ impl MpcController {
             || (fctl.actuate && fctl.jank_severity >= 0.25);
 
         // Smooth slew-rate damping (w_S control effort regularizer) against previous LUT to eliminate oscillation.
-        let lease_ns = if tel.screen_on { MPC_LEASE_NS } else { 2_000_000_000 };
+        let lease_ns = if tel.screen_on { MPC_LEASE_NS } else { 2_500_000_000 };
         let mut lut = ChaosMpcLut {
             lease_expire_ns: tel.now_ns.saturating_add(lease_ns),
             seq: self.solve_seq,
@@ -763,17 +773,17 @@ impl MpcController {
             return REGIME_IDLE;
         }
 
-        // 4. Memory-wall (DRAM stall + L2 MPKI / M12 Mem bottleneck with hysteresis).
+        // 4. Memory-wall (DRAM stall + L2 MPKI / native AMU / M12 Mem bottleneck with hysteresis).
         let enter_memwall = (tel.mem_stall_frac >= 0.24 && tel.ipc <= 1.25 && total_busy >= 0.40)
             || (tel.mem_stall_frac >= 0.20
                 && tel.avg_l2_mpki >= 18
                 && tel.ipc <= 1.30
                 && total_busy >= 0.60)
+            || (tel.amu_active && tel.amu_memwall_cpus >= 1 && total_busy >= 0.60)
             || (fctl.actuate && fctl.bottleneck == Bottleneck::Mem);
         let stay_memwall = prev == REGIME_MEMWALL
-            && tel.mem_stall_frac >= 0.18
-            && tel.ipc <= 1.35
-            && total_busy >= 0.35;
+            && ((tel.mem_stall_frac >= 0.18 && tel.ipc <= 1.35 && total_busy >= 0.35)
+                || (tel.amu_active && tel.amu_memwall_cpus >= 1 && total_busy >= 0.35));
         if enter_memwall || stay_memwall {
             return REGIME_MEMWALL;
         }
@@ -993,16 +1003,22 @@ impl MpcController {
             .clamp(0.0006, 0.0065);
 
         // Determine regime ceiling first so memlat/bwmon cannot jump DDR/LLCC voltage cliffs needlessly.
-        let ddr_ceil_idx: usize = if !tel.screen_on {
-            2 // 1555 MHz screen-off ceiling
+        // Only apply screen-off standby cap in REGIME_IDLE; active screen-off workloads (dex2oat,
+        // updates, backups, benchmarks) must race-to-idle cleanly instead of stalling at 1555 MHz DDR.
+        let ddr_ceil_idx: usize = if !tel.screen_on && regime == REGIME_IDLE {
+            2 // 1555 MHz screen-off standby ceiling
         } else if regime == REGIME_IDLE {
             4 // 2092 MHz flat-floor idle ceiling (zero static mW delta vs 1708 MHz)
         } else if regime == REGIME_THERMAL {
             5 // 2736 MHz thermal guard ceiling
         } else if regime == REGIME_MEMWALL || mem_bn {
-            if tel.mem_stall_frac >= 0.34 || self.dual_lat >= 0.45 || (mem_bn && fctl.jank_severity >= 0.35) {
+            if tel.mem_stall_frac >= 0.26
+                || tel.amu_memwall_cpus >= 2
+                || self.dual_lat >= 0.45
+                || (mem_bn && fctl.jank_severity >= 0.35)
+            {
                 9 // 4761 MHz unlocked for genuine heavy memwall / mem-jank
-            } else if tel.mem_stall_frac >= 0.22 {
+            } else if tel.mem_stall_frac >= 0.18 || tel.amu_memwall_cpus >= 1 {
                 8 // 4224 MHz (+~75 mW static step) for moderate-heavy memwall
             } else {
                 7 // 3686 MHz flat-floor edge
@@ -1029,14 +1045,18 @@ impl MpcController {
         };
 
         // LLCC sweet spot is 933 MHz (idx 4): flat up to 933 MHz, +~200 mW MX/CX voltage cliff at 1066/1211 MHz.
-        let llcc_ceil_idx: usize = if !tel.screen_on {
-            2 // 600 MHz
+        let llcc_ceil_idx: usize = if !tel.screen_on && regime == REGIME_IDLE {
+            2 // 600 MHz screen-off standby ceiling
         } else if regime == REGIME_IDLE {
             3 // 806 MHz
         } else if regime == REGIME_THERMAL {
             4 // 933 MHz (exact pre-cliff edge)
         } else if regime == REGIME_MEMWALL || mem_bn {
-            if tel.mem_stall_frac >= 0.30 || self.dual_lat >= 0.40 || (mem_bn && fctl.jank_severity >= 0.30) {
+            if tel.mem_stall_frac >= 0.26
+                || tel.amu_memwall_cpus >= 2
+                || self.dual_lat >= 0.40
+                || (mem_bn && fctl.jank_severity >= 0.30)
+            {
                 6 // 1211 MHz unlocked when severe memwall justifies +200 mW cliff
             } else {
                 4 // 933 MHz pre-cliff sweet spot
@@ -2014,5 +2034,39 @@ mod tests {
             "idle BALANCED headroom should converge <= 105: got {}",
             ilut.headroom_pct[CHAOS_MCLASS_BALANCED]
         );
+    }
+
+    #[test]
+    fn test_screen_off_active_memwall_unlocks_bus_rails_while_idle_stays_capped() {
+        use crate::abi::decode_bus_policy_flags;
+        let mut mpc = MpcController::new(EnergyModel::load_or_default());
+
+        // 1) Screen-off true idle standby: DDR capped at 1555 MHz (ceil_p1=3), LLCC at 600 MHz (ceil_p1=3).
+        let mut idle = base_tel();
+        idle.screen_on = false;
+        idle.c0_busy_cores = 0.2;
+        idle.c1_busy_cores = 0.0;
+        let ilut = mpc.step(&idle);
+        assert_eq!(ilut.regime_id, REGIME_IDLE);
+        let (_, _, dc_idle, lc_idle) = decode_bus_policy_flags(ilut.flags);
+        assert_eq!(dc_idle, 3, "screen-off idle must stay capped at 1555MHz DDR: {dc_idle}");
+        assert_eq!(lc_idle, 3, "screen-off idle must stay capped at 600MHz LLCC: {lc_idle}");
+
+        // 2) Screen-off active AMU memwall (e.g. 2 cores DRAM pointer-chase / dex2oat):
+        //    must classify as REGIME_MEMWALL and unlock full 4761 MHz DDR + 1211 MHz LLCC!
+        let mut mw = base_tel();
+        mw.now_ns += 100_000_000;
+        mw.screen_on = false;
+        mw.c0_busy_cores = 2.0;
+        mw.c1_busy_cores = 0.0;
+        mw.ipc = 0.90;
+        mw.mem_stall_frac = 0.12; // diluted across cluster; AMU reports 2 cores memwalled
+        mw.amu_active = true;
+        mw.amu_memwall_cpus = 2;
+        let mlut = mpc.step(&mw);
+        assert_eq!(mlut.regime_id, REGIME_MEMWALL, "AMU 2-core memwall must enter REGIME_MEMWALL");
+        let (_, _, dc_mw, lc_mw) = decode_bus_policy_flags(mlut.flags);
+        assert_eq!(dc_mw, 10, "screen-off active memwall must unlock 4761MHz DDR: {dc_mw}");
+        assert_eq!(lc_mw, 7, "screen-off active memwall must unlock 1211MHz LLCC: {lc_mw}");
     }
 }

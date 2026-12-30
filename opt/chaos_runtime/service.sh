@@ -124,7 +124,9 @@ apply_gpu() {
   for llcc_p in /sys/devices/system/cpu/bus_dcvs/LLCC/*bwmon-llcc-prime; do
     [ -d "$llcc_p" ] || continue
     w "$llcc_p/use_sched_boost" 1
-    w "$llcc_p/sched_boost_freq" 1211000
+    # 933 MHz sits at the exact SM8750 pre-cliff LLCC sweet spot (~38 mW vs +200 mW at 1066/1211 MHz);
+    # max_freq stays 1211000 so genuine heavy bandwidth bursts still reach peak 1211 MHz.
+    w "$llcc_p/sched_boost_freq" 933000
   done
 }
 
@@ -273,6 +275,14 @@ apply_runtime() {
   w /sys/module/oplus_chg_v2/parameters/oplus_log_level 0
   w /sys/module/ufcs_class/parameters/ufcs_log_level 0
   w /sys/module/oplus_wireless_pen/parameters/wls_pen_log_level 0
+
+  # Rescue M34 sb[4] selinux_inode_sb if noisy early-boot AVC churn auto-muted it (~67% live hit rate post-boot).
+  if [ -r /proc/chaos_superblock ] && [ -x /data/adb/modules/chaos/bin/chaos ]; then
+    up_s=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
+    if [ "${up_s:-0}" -ge 45 ] && grep -q 'selinux_inode_sb.*state=muted' /proc/chaos_superblock 2>/dev/null; then
+      /data/adb/modules/chaos/bin/chaos superblock enable selinux_inode_sb >/dev/null 2>&1 || true
+    fi
+  fi
 
   for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager WindowManagerShell \
              InsetsSourceProvider WM-GreedyScheduler ActivityTaskManager DeviceStatisticsService \
