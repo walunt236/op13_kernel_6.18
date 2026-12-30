@@ -2015,7 +2015,7 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
  
  void mmdrop_async(struct mm_struct *mm);
  
-@@ -222,15 +228,359 @@
+@@ -222,15 +228,367 @@
   * stable and not isolated. If the VMA is not found or is being modified the
   * function returns NULL.
   */
@@ -2063,16 +2063,23 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 +
 +static void vma_sb_irq_fn(struct irq_work *iw)
 +{
++	bool fast = atomic_xchg(&vma_sb_dirty, 0) || !rcu_access_pointer(vma_range_sb.fn);
++	unsigned long delay = msecs_to_jiffies(fast ? 50 : 2000);
 +	int c;
 +
 +	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
 +		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &vma_sb_work,
-+					    msecs_to_jiffies(atomic_read(&vma_sb_dirty) ? 50 : 250));
++			if (fast)
++				mod_delayed_work_on(c, system_wq, &vma_sb_work, delay);
++			else
++				queue_delayed_work_on(c, system_wq, &vma_sb_work, delay);
 +			return;
 +		}
 +	}
-+	mod_delayed_work(system_wq, &vma_sb_work, msecs_to_jiffies(atomic_read(&vma_sb_dirty) ? 50 : 250));
++	if (fast)
++		mod_delayed_work(system_wq, &vma_sb_work, delay);
++	else
++		queue_delayed_work(system_wq, &vma_sb_work, delay);
 +}
 +static DEFINE_IRQ_WORK(vma_sb_irq_work, vma_sb_irq_fn);
 +
@@ -2120,7 +2127,8 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
 +	WRITE_ONCE(vma_sb_tbl[set][min_w].hits, 1U);
 +
 +maybe_trigger:
-+	if ((cnt & 1023U) == 0 || atomic_xchg(&vma_sb_dirty, 0))
++	if ((cnt & 4095U) == 0 || atomic_xchg(&vma_sb_dirty, 0) ||
++	    ((cnt & 1023U) == 0 && !rcu_access_pointer(vma_range_sb.fn)))
 +		irq_work_queue(&vma_sb_irq_work);
 +}
 +
@@ -2377,7 +2385,7 @@ diff --git a/mm/mmap_lock.c b/mm/mmap_lock.c
  	if (!vma) {
  		rcu_read_unlock();
  		goto inval;
-@@ -263,6 +613,7 @@
+@@ -263,6 +621,7 @@
  		goto inval;
  	}
  
@@ -2433,7 +2441,7 @@ diff --git a/fs/dcache.c b/fs/dcache.c
  }
  
  void __d_drop(struct dentry *dentry)
-@@ -2279,6 +2286,317 @@
+@@ -2279,6 +2286,325 @@
   * NOTE! The caller *has* to check the resulting dentry against the sequence
   * number we've returned before using any of the resulting dentry state!
   */
@@ -2480,16 +2488,23 @@ diff --git a/fs/dcache.c b/fs/dcache.c
 +
 +static void dc_sb_irq_fn(struct irq_work *iw)
 +{
++	bool fast = atomic_xchg(&dc_sb_dirty, 0) || !rcu_access_pointer(dcache_rcu_sb.fn);
++	unsigned long delay = msecs_to_jiffies(fast ? 50 : 2000);
 +	int c;
 +
 +	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
 +		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &dc_sb_work,
-+					    msecs_to_jiffies(atomic_read(&dc_sb_dirty) ? 50 : 250));
++			if (fast)
++				mod_delayed_work_on(c, system_wq, &dc_sb_work, delay);
++			else
++				queue_delayed_work_on(c, system_wq, &dc_sb_work, delay);
 +			return;
 +		}
 +	}
-+	mod_delayed_work(system_wq, &dc_sb_work, msecs_to_jiffies(atomic_read(&dc_sb_dirty) ? 50 : 250));
++	if (fast)
++		mod_delayed_work(system_wq, &dc_sb_work, delay);
++	else
++		queue_delayed_work(system_wq, &dc_sb_work, delay);
 +}
 +static DEFINE_IRQ_WORK(dc_sb_irq_work, dc_sb_irq_fn);
 +
@@ -2532,7 +2547,8 @@ diff --git a/fs/dcache.c b/fs/dcache.c
 +	WRITE_ONCE(dc_sb_tbl[set][min_w].hits, 1U);
 +
 +maybe_trigger:
-+	if ((cnt & 1023U) == 0 || atomic_xchg(&dc_sb_dirty, 0))
++	if ((cnt & 4095U) == 0 || atomic_xchg(&dc_sb_dirty, 0) ||
++	    ((cnt & 1023U) == 0 && !rcu_access_pointer(dcache_rcu_sb.fn)))
 +		irq_work_queue(&dc_sb_irq_work);
 +}
 +
@@ -2751,7 +2767,7 @@ diff --git a/fs/dcache.c b/fs/dcache.c
  struct dentry *__d_lookup_rcu(const struct dentry *parent,
  				const struct qstr *name,
  				unsigned *seqp)
-@@ -2299,6 +2617,16 @@
+@@ -2299,6 +2625,16 @@
  	if (unlikely(parent->d_flags & DCACHE_OP_COMPARE))
  		return __d_lookup_rcu_op_compare(parent, name, seqp);
  
@@ -2768,7 +2784,7 @@ diff --git a/fs/dcache.c b/fs/dcache.c
  	/*
  	 * The hash list is protected using RCU.
  	 *
-@@ -2342,6 +2670,7 @@
+@@ -2342,6 +2678,7 @@
  		if (dentry_cmp(dentry, str, hashlen_len(hashlen)) != 0)
  			continue;
  		*seqp = seq;
@@ -2801,7 +2817,7 @@ diff --git a/fs/namespace.c b/fs/namespace.c
  	mnt_idmap_put(mnt_idmap(&mnt->mnt));
  	kfree_const(mnt->mnt_devname);
  #ifdef CONFIG_SMP
-@@ -796,14 +802,320 @@
+@@ -796,14 +802,327 @@
   *
   * Return: The child of @mnt mounted on @dentry or %NULL.
   */
@@ -2849,17 +2865,23 @@ diff --git a/fs/namespace.c b/fs/namespace.c
 +
 +static void mnt_sb_irq_fn(struct irq_work *iw)
 +{
++	bool fast = atomic_xchg(&mnt_sb_dirty, 0) || !rcu_access_pointer(vfs_mnt_sb.fn);
++	unsigned long delay = msecs_to_jiffies(fast ? 50 : 2000);
 +	int c;
 +
 +	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
 +		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &mnt_sb_work,
-+					    msecs_to_jiffies(atomic_read(&mnt_sb_dirty) ? 50 : 250));
++			if (fast)
++				mod_delayed_work_on(c, system_wq, &mnt_sb_work, delay);
++			else
++				queue_delayed_work_on(c, system_wq, &mnt_sb_work, delay);
 +			return;
 +		}
 +	}
-+	mod_delayed_work(system_wq, &mnt_sb_work,
-+			 msecs_to_jiffies(atomic_read(&mnt_sb_dirty) ? 50 : 250));
++	if (fast)
++		mod_delayed_work(system_wq, &mnt_sb_work, delay);
++	else
++		queue_delayed_work(system_wq, &mnt_sb_work, delay);
 +}
 +static DEFINE_IRQ_WORK(mnt_sb_irq_work, mnt_sb_irq_fn);
 +
@@ -2903,7 +2925,8 @@ diff --git a/fs/namespace.c b/fs/namespace.c
 +	WRITE_ONCE(mnt_sb_tbl[set][min_w].hits, 1U);
 +
 +maybe_trigger:
-+	if ((cnt & 1023U) == 0 || atomic_xchg(&mnt_sb_dirty, 0))
++	if ((cnt & 4095U) == 0 || atomic_xchg(&mnt_sb_dirty, 0) ||
++	    ((cnt & 1023U) == 0 && !rcu_access_pointer(vfs_mnt_sb.fn)))
 +		irq_work_queue(&mnt_sb_irq_work);
 +}
 +
@@ -3124,7 +3147,7 @@ diff --git a/fs/namespace.c b/fs/namespace.c
  	return NULL;
  }
  
-@@ -1004,6 +1316,7 @@
+@@ -1004,6 +1323,7 @@
  	mnt->mnt_mountpoint = mnt->mnt.mnt_root;
  	list_del_init(&mnt->mnt_child);
  	hlist_del_init_rcu(&mnt->mnt_hash);
@@ -3132,7 +3155,7 @@ diff --git a/fs/namespace.c b/fs/namespace.c
  	hlist_del_init(&mnt->mnt_mp_list);
  	mp = mnt->mnt_mp;
  	mnt->mnt_mp = NULL;
-@@ -1074,6 +1387,7 @@
+@@ -1074,6 +1394,7 @@
  	list_del_init(&mnt->mnt_child);
  	hlist_del_init(&mnt->mnt_mp_list);
  	hlist_del_init_rcu(&mnt->mnt_hash);
@@ -3156,7 +3179,7 @@ diff --git a/kernel/futex/core.c b/kernel/futex/core.c
  #include <linux/pagemap.h>
  #include <linux/debugfs.h>
  #include <linux/plist.h>
-@@ -167,6 +173,341 @@
+@@ -167,6 +173,348 @@
  	return &fph->queues[hash & fph->hash_mask];
  }
  
@@ -3206,17 +3229,23 @@ diff --git a/kernel/futex/core.c b/kernel/futex/core.c
 +
 +static void fh_sb_irq_fn(struct irq_work *iw)
 +{
++	bool fast = atomic_xchg(&fh_sb_dirty, 0) || !rcu_access_pointer(futex_hash_sb.fn);
++	unsigned long delay = msecs_to_jiffies(fast ? 50 : 2000);
 +	int c;
 +
 +	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
 +		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &fh_sb_work,
-+					    msecs_to_jiffies(atomic_read(&fh_sb_dirty) ? 50 : 250));
++			if (fast)
++				mod_delayed_work_on(c, system_wq, &fh_sb_work, delay);
++			else
++				queue_delayed_work_on(c, system_wq, &fh_sb_work, delay);
 +			return;
 +		}
 +	}
-+	mod_delayed_work(system_wq, &fh_sb_work,
-+			 msecs_to_jiffies(atomic_read(&fh_sb_dirty) ? 50 : 250));
++	if (fast)
++		mod_delayed_work(system_wq, &fh_sb_work, delay);
++	else
++		queue_delayed_work(system_wq, &fh_sb_work, delay);
 +}
 +static DEFINE_IRQ_WORK(fh_sb_irq_work, fh_sb_irq_fn);
 +
@@ -3266,7 +3295,8 @@ diff --git a/kernel/futex/core.c b/kernel/futex/core.c
 +	WRITE_ONCE(fh_sb_tbl[set][min_w].hits, 1U);
 +
 +maybe_trigger:
-+	if ((cnt & 1023U) == 0 || atomic_xchg(&fh_sb_dirty, 0))
++	if ((cnt & 4095U) == 0 || atomic_xchg(&fh_sb_dirty, 0) ||
++	    ((cnt & 1023U) == 0 && !rcu_access_pointer(futex_hash_sb.fn)))
 +		irq_work_queue(&fh_sb_irq_work);
 +}
 +
@@ -3498,7 +3528,7 @@ diff --git a/kernel/futex/core.c b/kernel/futex/core.c
  static void futex_rehash_private(struct futex_private_hash *old,
  				 struct futex_private_hash *new)
  {
-@@ -225,6 +566,7 @@
+@@ -225,6 +573,7 @@
  	 * mm->futex_phash was assigned. See futex_ref_drop().
  	 */
  	mm->futex_batches = get_state_synchronize_rcu();
@@ -3506,7 +3536,7 @@ diff --git a/kernel/futex/core.c b/kernel/futex/core.c
  	kvfree_rcu(fph, rcu);
  	return true;
  }
-@@ -384,12 +726,30 @@
+@@ -384,12 +733,30 @@
  
  #ifdef CONFIG_FUTEX_PRIVATE_HASH
  	if (node == FUTEX_NO_NODE && futex_key_is_private(key)) {
@@ -3539,7 +3569,7 @@ diff --git a/kernel/futex/core.c b/kernel/futex/core.c
  		}
  	}
  #endif
-@@ -1758,8 +2118,10 @@
+@@ -1758,8 +2125,10 @@
  	free_percpu(mm->futex_ref);
  	kvfree(mm->futex_phash_new);
  	fph = rcu_dereference_raw(mm->futex_phash);
@@ -3586,7 +3616,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  
  #include "avc.h"
  #include "objsec.h"
-@@ -3222,6 +3226,307 @@
+@@ -3222,6 +3226,315 @@
   * Check if the current task is allowed to access @inode according to
   * @requested.  Returns 0 if allowed, negative values otherwise.
   */
@@ -3643,16 +3673,23 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
 +
 +static void se_sb_irq_fn(struct irq_work *iw)
 +{
++	bool fast = !rcu_access_pointer(selinux_inode_sb.fn);
++	unsigned long delay = msecs_to_jiffies(fast ? 250 : 2000);
 +	int c;
 +
 +	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
 +		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &se_sb_work,
-+					    msecs_to_jiffies(250));
++			if (fast)
++				mod_delayed_work_on(c, system_wq, &se_sb_work, delay);
++			else
++				queue_delayed_work_on(c, system_wq, &se_sb_work, delay);
 +			return;
 +		}
 +	}
-+	mod_delayed_work(system_wq, &se_sb_work, msecs_to_jiffies(250));
++	if (fast)
++		mod_delayed_work(system_wq, &se_sb_work, delay);
++	else
++		queue_delayed_work(system_wq, &se_sb_work, delay);
 +}
 +static DEFINE_IRQ_WORK(se_sb_irq_work, se_sb_irq_fn);
 +
@@ -3704,7 +3741,8 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
 +	WRITE_ONCE(se_sb_tbl[set][min_w].hits, 1U);
 +
 +maybe_trigger:
-+	if ((cnt & 1023U) == 0)
++	if ((cnt & 4095U) == 0 ||
++	    ((cnt & 1023U) == 0 && !rcu_access_pointer(selinux_inode_sb.fn)))
 +		irq_work_queue(&se_sb_irq_work);
 +}
 +
@@ -3894,7 +3932,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  static int selinux_inode_permission(struct inode *inode, int requested)
  {
  	int mask;
-@@ -3241,6 +3546,31 @@
+@@ -3241,6 +3554,31 @@
  	if (!mask)
  		return 0;
  
@@ -3926,7 +3964,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  	tsec = selinux_task(current);
  	if (task_avdcache_permnoaudit(tsec, sid))
  		return 0;
-@@ -3275,8 +3605,13 @@
+@@ -3275,8 +3613,13 @@
  	audited = avc_audit_required(perms, avdp, rc,
  				     (requested & MAY_ACCESS) ?
  				     FILE__AUDIT_ACCESS : 0, &denied);
@@ -3941,7 +3979,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  
  	rc2 = audit_inode_permission(inode, isid, sclass, perms, audited,
  				     denied, rc);
-@@ -3315,16 +3650,280 @@
+@@ -3315,16 +3658,288 @@
  	return dentry_has_perm(cred, dentry, av);
  }
  
@@ -3993,16 +4031,23 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
 +
 +static void seg_sb_irq_fn(struct irq_work *iw)
 +{
++	bool fast = !rcu_access_pointer(selinux_getattr_sb.fn);
++	unsigned long delay = msecs_to_jiffies(fast ? 250 : 2000);
 +	int c;
 +
 +	for (c = 0; c < 6 && c < nr_cpu_ids; c++) {
 +		if (cpu_online(c)) {
-+			mod_delayed_work_on(c, system_wq, &seg_sb_work,
-+					    msecs_to_jiffies(250));
++			if (fast)
++				mod_delayed_work_on(c, system_wq, &seg_sb_work, delay);
++			else
++				queue_delayed_work_on(c, system_wq, &seg_sb_work, delay);
 +			return;
 +		}
 +	}
-+	mod_delayed_work(system_wq, &seg_sb_work, msecs_to_jiffies(250));
++	if (fast)
++		mod_delayed_work(system_wq, &seg_sb_work, delay);
++	else
++		queue_delayed_work(system_wq, &seg_sb_work, delay);
 +}
 +static DEFINE_IRQ_WORK(seg_sb_irq_work, seg_sb_irq_fn);
 +
@@ -4038,7 +4083,8 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
 +	WRITE_ONCE(seg_sb_tbl[set][min_w].hits, 1U);
 +
 +maybe_trigger:
-+	if ((cnt & 1023U) == 0)
++	if ((cnt & 4095U) == 0 ||
++	    ((cnt & 1023U) == 0 && !rcu_access_pointer(selinux_getattr_sb.fn)))
 +		irq_work_queue(&seg_sb_irq_work);
 +}
 +

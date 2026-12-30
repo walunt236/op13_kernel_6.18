@@ -195,6 +195,15 @@ class TestM34SuperblockPatch(unittest.TestCase):
         self.assertIn("rcu_read_lock();", lm_sec)
         self.assertIn("rcu_read_unlock();", lm_sec)
 
+    def test_rebalance_cadence_throttled_for_steady_state(self):
+        # All 6 consumers must throttle steady-state rebalances via queue_delayed_work_on(2000ms)
+        # while preserving fast 50ms/250ms recovery when invalidated / cold-starting.
+        self.assertEqual(self.text.count("queue_delayed_work_on("), 6)
+        self.assertEqual(self.text.count("queue_delayed_work(system_wq,"), 6)
+        self.assertEqual(self.text.count("msecs_to_jiffies(fast ? 50 : 2000)"), 4)
+        self.assertEqual(self.text.count("msecs_to_jiffies(fast ? 250 : 2000)"), 2)
+        self.assertEqual(self.text.count("(cnt & 4095U) == 0"), 6)
+
 
 class TestM34CoexistenceAndDaemon(unittest.TestCase):
     def test_pgo_collect_pauses_jit_and_restores_on_exit(self):

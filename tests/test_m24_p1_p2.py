@@ -73,6 +73,9 @@ class TestM24P1P2(unittest.TestCase):
             "arch_static_call_transform",
             "__ADDRESSABLE(STATIC_CALL_KEY(name))",
             "BUILD_BUG_ON(offsetof(struct static_call_key, func) != 0)",
+            "#include <linux/sizes.h>",
+            "offset >= -(long)SZ_128M && offset < (long)SZ_128M",
+            "aarch64_insn_read(tramp, &old_insn) && old_insn == insn",
         ):
             self.assertIn(expected, txt)
 

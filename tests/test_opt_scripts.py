@@ -550,6 +550,35 @@ class TestVendorFix(unittest.TestCase):
                 "\t */\n"
                 "\tgmu_core_mark_for_coldboot(KGSL_DEVICE(adreno_dev));\n"
             ),
+            "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched_hfi.c": (
+                "int gen8_hwsched_set_gmu_based_dcvs_value(struct adreno_device *adreno_dev, u32 type,\n"
+                "\t\tu32 subtype, u32 val, bool default_vote)\n"
+                "{\n"
+                "\tint ret;\n"
+                "\treturn 0;\n"
+                "}\n"
+                "void gen8_hwsched_set_tuning_attrs(struct adreno_device *adreno_dev, u32 type,\n"
+                "\t\tu32 subtype, u32 val)\n"
+                "{\n"
+                "\tstruct adreno_hwsched *hwsched = &adreno_dev->hwsched;\n"
+                "\tint ret;\n"
+                "\tu32 data = GPU_DCVS_TUNING_INVALID_VALUE;\n"
+                "}\n"
+                "void gen8_hwsched_hfi_get_dcvs_tuning_attrs(struct adreno_device *adreno_dev,\n"
+                "\tu32 subtype, u32 *data)\n"
+                "{\n"
+                "\tstruct hfi_get_value_cmd cmd;\n"
+                "\tstruct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));\n"
+                "\tstruct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);\n"
+                "\tstruct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);\n"
+                "\tstruct pending_cmd pending_ack;\n"
+                "\tu32 seqnum;\n"
+                "\tu32 num_values;\n"
+                "\tu32 total_dwords;\n"
+                "\tu32 hdr_size_in_dwords = 2;\n"
+                "\tint ret;\n"
+                "}\n"
+            ),
             "vendor/qcom/opensource/graphics-kernel/adreno_gen8_gmu.c": (
                 "\tint perf_idx = gmu->dcvs_table.gpu_level_num -\n"
                 "\t\t\tpwr->default_pwrlevel - 1;\n"
@@ -858,9 +887,12 @@ class TestVendorFix(unittest.TestCase):
             r_only = run_opt("vendor_fix.py", "--only", "smcinvoke", root)
             self.assertIn("vendor_fix: 1 fixes applied", r_only.stdout)
             r1 = run_opt("vendor_fix.py", root)
-            self.assertIn("vendor_fix: 77 fixes applied", r1.stdout)
+            self.assertIn("vendor_fix: 80 fixes applied", r1.stdout)
             r2 = run_opt("vendor_fix.py", root)
             self.assertIn("vendor_fix: 0 fixes applied", r2.stdout)
+            hwsched_hfi_txt = (root / "vendor/qcom/opensource/graphics-kernel/adreno_gen8_hwsched_hfi.c").read_text()
+            self.assertEqual(hwsched_hfi_txt.count("if (KGSL_DEVICE(adreno_dev)->host_based_dcvs)"), 3)
+            self.assertIn("SM8750 gen80000_gmu.bin rejects HFI_VALUE_DCVS_TUNING_PARAM", hwsched_hfi_txt)
             self.assertIn("CONFIG_QTI_HW_FENCE_USE_SYNX=y", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdrivers.conf").read_text())
             self.assertIn("CONFIG_QTI_ENABLE_HW_FENCE_DEFAULT=y", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdrivers.conf").read_text())
             self.assertIn("CONFIG_QTI_HW_FENCE_USE_SYNX 1", (root / "vendor/qcom/opensource/mm-drivers/config/kalamammdriversconf.h").read_text())

@@ -172,15 +172,17 @@ diff --git a/arch/arm64/kernel/static_call.c b/arch/arm64/kernel/static_call.c
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/kernel/static_call.c
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,73 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ARM64 HAVE_STATIC_CALL runtime trampoline patcher (M24).
 + */
 +#include <linux/build_bug.h>
 +#include <linux/kernel.h>
++#include <linux/sizes.h>
 +#include <linux/smp.h>
 +#include <linux/static_call.h>
++#include <asm/barrier.h>
 +#include <asm/insn.h>
 +#include <asm/text-patching.h>
 +
@@ -188,7 +190,7 @@ new file mode 100644
 +{
 +	unsigned long pc = (unsigned long)tramp;
 +	unsigned long target;
-+	u32 insn;
++	u32 insn, old_insn = 0;
 +	int err;
 +
 +	BUILD_BUG_ON(offsetof(struct static_call_key, func) != 0);
@@ -205,10 +207,19 @@ new file mode 100644
 +		insn = aarch64_insn_gen_branch_imm(pc, target,
 +						   AARCH64_INSN_BRANCH_NOLINK);
 +	} else {
-+		insn = aarch64_insn_gen_branch_imm(pc, (unsigned long)func,
-+						   AARCH64_INSN_BRANCH_NOLINK);
-+		if (insn == AARCH64_BREAK_FAULT) {
-+			/* Out of +/-128 MiB direct range: route via key->func */
++		unsigned long addr = (unsigned long)func;
++		long offset = (long)addr - (long)pc;
++
++		/*
++		 * Pre-check +/-128 MiB B <imm26> range before invoking
++		 * aarch64_insn_gen_branch_imm() so vmalloc/BPF/JIT targets
++		 * route silently via key->func without label_imm_common spam.
++		 */
++		if (!((pc | addr) & 3UL) &&
++		    offset >= -(long)SZ_128M && offset < (long)SZ_128M) {
++			insn = aarch64_insn_gen_branch_imm(pc, addr,
++							   AARCH64_INSN_BRANCH_NOLINK);
++		} else {
 +			target = pc + ARM64_SCT_LONG;
 +			insn = aarch64_insn_gen_branch_imm(pc, target,
 +							   AARCH64_INSN_BRANCH_NOLINK);
@@ -216,6 +227,15 @@ new file mode 100644
 +	}
 +
 +	BUG_ON(insn == AARCH64_BREAK_FAULT);
++
++	/*
++	 * Fast-skip redundant text poke + cross-CPU IPI when the trampoline
++	 * branch instruction is unchanged (e.g. far-to-far key->func bank swap).
++	 */
++	if (!aarch64_insn_read(tramp, &old_insn) && old_insn == insn) {
++		smp_mb();
++		return;
++	}
 +
 +	err = aarch64_insn_patch_text_nosync(tramp, insn);
 +	if (err)

@@ -1234,6 +1234,47 @@ FIXES = [
          "\t\tchaos_gpu_uv_fault_rollback(adreno_dev);\n"
          "\t}\n\n",
          "chaos M16 auto-rollback custom GPU UV on fault"),
+    # SM8750 (Adreno 830 / gen80000_gmu.bin) uses host_based_dcvs=true and does not implement
+    # SM8850's HFI_VALUE_DCVS_TUNING_PARAM (0x84); sending it at first boot triggers GMU HFI Error
+    # 8/1345 (HandleHfiCommand) -> Fault id:32 -> 5.7 MB GMU snapshot & cold reset on every boot.
+    _ins("**/graphics-kernel/adreno_gen8_hwsched_hfi.c",
+         "int gen8_hwsched_set_gmu_based_dcvs_value(struct adreno_device *adreno_dev, u32 type,\n"
+         "\t\tu32 subtype, u32 val, bool default_vote)\n"
+         "{\n"
+         "\tint ret;\n", "",
+         "\n\t/* op13: SM8750 uses host_based_dcvs; skip GMU-based DCVS HFI (opt/vendor_fix.py) */\n"
+         "\tif (KGSL_DEVICE(adreno_dev)->host_based_dcvs)\n"
+         "\t\treturn 0;\n",
+         "SM8750 uses host_based_dcvs; skip GMU-based DCVS HFI"),
+    _ins("**/graphics-kernel/adreno_gen8_hwsched_hfi.c",
+         "void gen8_hwsched_set_tuning_attrs(struct adreno_device *adreno_dev, u32 type,\n"
+         "\t\tu32 subtype, u32 val)\n"
+         "{\n"
+         "\tstruct adreno_hwsched *hwsched = &adreno_dev->hwsched;\n"
+         "\tint ret;\n"
+         "\tu32 data = GPU_DCVS_TUNING_INVALID_VALUE;\n", "",
+         "\n\t/* op13: SM8750 uses host_based_dcvs; skip GMU DCVS tuning set HFI (opt/vendor_fix.py) */\n"
+         "\tif (KGSL_DEVICE(adreno_dev)->host_based_dcvs)\n"
+         "\t\treturn;\n",
+         "SM8750 uses host_based_dcvs; skip GMU DCVS tuning set HFI"),
+    _ins("**/graphics-kernel/adreno_gen8_hwsched_hfi.c",
+         "void gen8_hwsched_hfi_get_dcvs_tuning_attrs(struct adreno_device *adreno_dev,\n"
+         "\tu32 subtype, u32 *data)\n"
+         "{\n"
+         "\tstruct hfi_get_value_cmd cmd;\n"
+         "\tstruct device *gmu_pdev_dev = GMU_PDEV_DEV(KGSL_DEVICE(adreno_dev));\n"
+         "\tstruct gen8_gmu_device *gmu = to_gen8_gmu(adreno_dev);\n"
+         "\tstruct gen8_hwsched_hfi *hfi = to_gen8_hwsched_hfi(adreno_dev);\n"
+         "\tstruct pending_cmd pending_ack;\n"
+         "\tu32 seqnum;\n"
+         "\tu32 num_values;\n"
+         "\tu32 total_dwords;\n"
+         "\tu32 hdr_size_in_dwords = 2;\n"
+         "\tint ret;\n", "",
+         "\n\t/* op13: SM8750 gen80000_gmu.bin rejects HFI_VALUE_DCVS_TUNING_PARAM (8/1345) under host_based_dcvs (opt/vendor_fix.py) */\n"
+         "\tif (KGSL_DEVICE(adreno_dev)->host_based_dcvs)\n"
+         "\t\treturn;\n",
+         "SM8750 gen80000_gmu.bin rejects HFI_VALUE_DCVS_TUNING_PARAM"),
     _ins("**/graphics-kernel/adreno_sysfs.c",
          "static DEVICE_ATTR_RO(gpufault_procs);\n", "",
          "\n/* op13 fork: chaos M16 live GPU UV sysfs node (opt/vendor_fix.py) */\n"
