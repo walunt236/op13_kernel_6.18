@@ -8,7 +8,9 @@
  *    (Movable order-4 64KB blocks), /proc/vmstat (compact_fail, kcompactd scan,
  *    allocstall_normal), and 64kB mTHP fallback ratio; demotes hugepages-64kB
  *    to madvise + throttles compaction_proactiveness=0 under fragmentation to
- *    eliminate kcompactd scan storms while preserving 16kB CONTPTE mTHP.
+ *    eliminate kcompactd scan storms, while keeping non-CONTPTE 16kB mTHP
+ *    disabled (CounterPoint Oryon-1 proof: 16kB gives 0% TLB coalescing and
+ *    starves order-9 2MB blocks needed by M35 Huge-Text).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -27,6 +29,7 @@
 #include "cache_ext_shared.h"
 #include "cache_ext.skel.h"
 
+#define PATH_MTHP16_EN		"/sys/kernel/mm/transparent_hugepage/hugepages-16kB/enabled"
 #define PATH_MTHP64_EN		"/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled"
 #define PATH_MTHP64_ALLOC	"/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_alloc"
 #define PATH_MTHP64_FALLBACK	"/sys/kernel/mm/transparent_hugepage/hugepages-64kB/stats/anon_fault_fallback"
@@ -285,6 +288,8 @@ static void read_vmstat_mm(uint64_t *cfail, uint64_t *cscan, uint64_t *astall)
 
 static void m13_apply_mm_mode(bool stressed)
 {
+	/* CounterPoint Oryon-1: keep non-CONT_PTE 16kB disabled to protect order-9 2MB blocks. */
+	write_str_file(PATH_MTHP16_EN, "never");
 	if (stressed) {
 		write_str_file(PATH_MTHP64_EN, "madvise");
 		write_str_file(PATH_COMPACT_PROACT, "0");

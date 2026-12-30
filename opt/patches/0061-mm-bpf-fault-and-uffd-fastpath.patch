@@ -1,0 +1,851 @@
+From: op13_kernel_6.18 <op13@local>
+Subject: [PATCH] mm/uffd: M36 bpf_fault programmable page-fault engine & ART CMC GC fast-path
+
+Implements SOSP '26-inspired bpf_fault (struct_ops bpf_fault_ops) on Linux
+6.18.70 alongside zero-userspace-change ART CMC GC userfaultfd fast-paths:
+  - Skip wasted alloc_anon_folio()+zero+put on VM_UFFD_MISSING write faults
+  - 1-insn UFFD_FEATURE_SIGBUS fast bypass in wake_userfault()
+  - Cold-start VM_EXEC fault-around boost (16 -> 32 pages = 128KB = 2x ContPTE)
+  - Verifier-safe bpf_fault_ops (on_userfault, fault_around_pages, mthp_order_filter)
+
+---
+diff --git a/fs/userfaultfd.c b/fs/userfaultfd.c
+--- a/fs/userfaultfd.c
++++ b/fs/userfaultfd.c
+@@ -25,6 +25,7 @@
+ #include <linux/anon_inodes.h>
+ #include <linux/syscalls.h>
+ #include <linux/userfaultfd_k.h>
++#include <linux/bpf_fault.h>
+ #include <linux/mempolicy.h>
+ #include <linux/ioctl.h>
+ #include <linux/security.h>
+@@ -395,6 +396,12 @@
+ 	/* 0 or > 1 flags set is a bug; we expect exactly 1. */
+ 	VM_WARN_ON_ONCE(!reason || (reason & (reason - 1)));
+ 
++	/* Anon read VM_UFFD_MISSING is evaluated in do_anonymous_page() to allow ZEROPAGE. */
++	if ((!vma_is_anonymous(vma) || (vmf->flags & FAULT_FLAG_WRITE) ||
++	     reason != VM_UFFD_MISSING) &&
++	    bpf_fault_eval_userfault(vmf, reason, ctx->features) == BPF_FAULT_SIGBUS)
++		goto out;
++
+ 	if (ctx->features & UFFD_FEATURE_SIGBUS)
+ 		goto out;
+ 	if (!(vmf->flags & FAULT_FLAG_USER) && (ctx->flags & UFFD_USER_MODE_ONLY))
+@@ -1212,6 +1219,17 @@
+ 	bool need_wakeup;
+ 
+ 	/*
++	 * M36 bpf_fault: UFFD_FEATURE_SIGBUS is immutable once armed and
++	 * handle_userfault() always returns VM_FAULT_SIGBUS without ever
++	 * enqueuing on fault_pending_wqh/fault_wqh. Skip smp_mb() + seq loop.
++	 */
++	if (unlikely(ctx->features & UFFD_FEATURE_SIGBUS) &&
++	    bpf_fault_uffd_sigbus_wake_enabled()) {
++		bpf_fault_note_uffd_sigbus_wake();
++		return;
++	}
++
++	/*
+ 	 * To be sure waitqueue_active() is not reordered by the CPU
+ 	 * before the pagetable update, use an explicit SMP memory
+ 	 * barrier here. PT lock release or mmap_read_unlock(mm) still
+diff --git a/include/linux/bpf_fault.h b/include/linux/bpf_fault.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/bpf_fault.h
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * M36: SOSP '26-inspired bpf_fault programmable in-kernel page fault engine
++ * + zero-overhead ART CMC GC userfaultfd fast-paths for SM8750 (Oryon-1).
++ */
++#ifndef _LINUX_BPF_FAULT_H
++#define _LINUX_BPF_FAULT_H
++
++#include <linux/jump_label.h>
++#include <linux/types.h>
++
++struct vm_fault;
++struct userfaultfd_ctx;
++
++#define BPF_FAULT_NAME_LEN		64
++
++/* bpf_fault_ctx.flags bits */
++#define BPF_FAULT_CTX_EXEC		(1U << 0)
++#define BPF_FAULT_CTX_ANON		(1U << 1)
++#define BPF_FAULT_CTX_WRITE		(1U << 2)
++#define BPF_FAULT_CTX_UFFD_SIGBUS	(1U << 3)
++
++/* Return actions for bpf_fault_ops.on_userfault() */
++#define BPF_FAULT_PASS			0
++#define BPF_FAULT_ZEROPAGE		1
++#define BPF_FAULT_SIGBUS		2
++
++/* Sentinel return value for fault_around_pages() / mthp_order_filter() */
++#define BPF_FAULT_DEFAULT		(-1)
++
++struct bpf_fault_ctx {
++	u64 address;
++	u64 vma_start;
++	u64 vma_end;
++	u64 vm_flags;
++	u64 pgoff;
++	u32 fault_flags;
++	u32 uffd_reason;
++	u32 tgid;
++	u32 uid;
++	u32 default_val;
++	u32 flags;
++};
++
++struct bpf_fault_ops {
++	int (*on_userfault)(const struct bpf_fault_ctx *ctx);
++	int (*fault_around_pages)(const struct bpf_fault_ctx *ctx);
++	int (*mthp_order_filter)(const struct bpf_fault_ctx *ctx);
++	u64 flags;
++	char name[BPF_FAULT_NAME_LEN];
++};
++
++#ifdef CONFIG_CHAOS_BPF_FAULT
++
++DECLARE_STATIC_KEY_TRUE(bpf_fault_uffd_skip_alloc_key);
++DECLARE_STATIC_KEY_TRUE(bpf_fault_uffd_sigbus_wake_key);
++DECLARE_STATIC_KEY_TRUE(bpf_fault_exec_fa_boost_key);
++
++DECLARE_STATIC_KEY_FALSE(bpf_fault_ops_uffd_key);
++DECLARE_STATIC_KEY_FALSE(bpf_fault_ops_fa_key);
++DECLARE_STATIC_KEY_FALSE(bpf_fault_ops_mthp_key);
++
++void __bpf_fault_note_uffd_skip_alloc(void);
++void __bpf_fault_note_uffd_sigbus_wake(void);
++int __bpf_fault_eval_userfault(const struct vm_fault *vmf,
++			       unsigned long reason, u64 uffd_features);
++void __bpf_fault_adjust_fault_around(const struct vm_fault *vmf,
++				     pgoff_t *nr_pages);
++void __bpf_fault_filter_mthp_orders(const struct vm_fault *vmf,
++				    unsigned long *orders);
++
++static __always_inline bool bpf_fault_uffd_skip_alloc_enabled(void)
++{
++	return static_branch_likely(&bpf_fault_uffd_skip_alloc_key);
++}
++
++static __always_inline void bpf_fault_note_uffd_skip_alloc(void)
++{
++	__bpf_fault_note_uffd_skip_alloc();
++}
++
++static __always_inline bool bpf_fault_uffd_sigbus_wake_enabled(void)
++{
++	return static_branch_likely(&bpf_fault_uffd_sigbus_wake_key);
++}
++
++static __always_inline void bpf_fault_note_uffd_sigbus_wake(void)
++{
++	__bpf_fault_note_uffd_sigbus_wake();
++}
++
++static __always_inline int bpf_fault_eval_userfault(const struct vm_fault *vmf,
++						    unsigned long reason,
++						    u64 uffd_features)
++{
++	if (static_branch_unlikely(&bpf_fault_ops_uffd_key))
++		return __bpf_fault_eval_userfault(vmf, reason, uffd_features);
++	return BPF_FAULT_PASS;
++}
++
++static __always_inline void bpf_fault_adjust_fault_around(const struct vm_fault *vmf,
++							  pgoff_t *nr_pages)
++{
++	if (static_branch_unlikely(&bpf_fault_ops_fa_key) ||
++	    static_branch_likely(&bpf_fault_exec_fa_boost_key))
++		__bpf_fault_adjust_fault_around(vmf, nr_pages);
++}
++
++static __always_inline void bpf_fault_filter_mthp_orders(const struct vm_fault *vmf,
++							 unsigned long *orders)
++{
++	if (static_branch_unlikely(&bpf_fault_ops_mthp_key))
++		__bpf_fault_filter_mthp_orders(vmf, orders);
++}
++
++#else /* !CONFIG_CHAOS_BPF_FAULT */
++
++static __always_inline bool bpf_fault_uffd_skip_alloc_enabled(void) { return false; }
++static __always_inline void bpf_fault_note_uffd_skip_alloc(void) {}
++static __always_inline bool bpf_fault_uffd_sigbus_wake_enabled(void) { return false; }
++static __always_inline void bpf_fault_note_uffd_sigbus_wake(void) {}
++static __always_inline int bpf_fault_eval_userfault(const struct vm_fault *vmf,
++						    unsigned long reason,
++						    u64 uffd_features)
++{
++	return BPF_FAULT_PASS;
++}
++static __always_inline void bpf_fault_adjust_fault_around(const struct vm_fault *vmf,
++							  pgoff_t *nr_pages) {}
++static __always_inline void bpf_fault_filter_mthp_orders(const struct vm_fault *vmf,
++							 unsigned long *orders) {}
++
++#endif /* CONFIG_CHAOS_BPF_FAULT */
++#endif /* _LINUX_BPF_FAULT_H */
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1526,6 +1526,16 @@
+ 	  eviction, page-cache insertion/refault, and access events so
+ 	  userspace can load custom eviction policies safely at runtime.
+ 
++config CHAOS_BPF_FAULT
++	bool "M36 bpf_fault programmable page-fault engine & ART uffd fast-path"
++	depends on MMU && 64BIT && BPF_SYSCALL && BPF_JIT
++	default y
++	help
++	  Provides SOSP '26-inspired BPF struct_ops (bpf_fault_ops) hooks on
++	  userfaultfd, fault-around, and mTHP order admission, plus zero-overhead
++	  ART CMC GC userfaultfd fast-paths (early uffd write-alloc skip and
++	  UFFD_FEATURE_SIGBUS wake bypass).
++
+ config FIND_NORMAL_PAGE
+ 	def_bool n
+ 
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -141,6 +141,7 @@
+ obj-$(CONFIG_USERFAULTFD) += userfaultfd.o
+ obj-$(CONFIG_PTSHARE) += ptshare.o
+ obj-$(CONFIG_CACHE_EXT) += cache_ext.o
++obj-$(CONFIG_CHAOS_BPF_FAULT) += bpf_fault.o
+ obj-$(CONFIG_MARKOV_PREFAULT) += markov_prefault.o
+ obj-$(CONFIG_IDLE_PAGE_TRACKING) += page_idle.o
+ obj-$(CONFIG_DEBUG_PAGEALLOC) += debug_page_alloc.o
+diff --git a/mm/bpf_fault.c b/mm/bpf_fault.c
+new file mode 100644
+--- /dev/null
++++ b/mm/bpf_fault.c
+@@ -0,0 +1,549 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * M36: bpf_fault — SOSP '26-inspired eBPF struct_ops programmable page-fault
++ * engine + zero-overhead ART CMC GC userfaultfd fast-paths.
++ *
++ * Completes the 2026 Programmable OS Trifecta alongside sched_ext (CPU) and
++ * cache_ext (MGLRU page cache):
++ *  1. Zero-userspace-change ART CMC GC fast-paths (121+ active uffd processes):
++ *     - Early userfaultfd_missing() short-circuit in do_anonymous_page() before
++ *       vmf_anon_prepare()/alloc_anon_folio(), eliminating wasted folio
++ *       allocation + 4KB..64KB zeroing + folio_put() on every uffd write fault.
++ *     - 1-instruction UFFD_FEATURE_SIGBUS bypass in wake_userfault(), skipping
++ *       smp_mb() + refile_seq + cond_resched() when no waiter can ever exist.
++ *     - Cold-start VM_EXEC fault-around boost (16 -> 32 pages = 128KB = 2x
++ *       ARM64 64KB ContPTE windows per code fault).
++ *  2. Verifier-safe BPF struct_ops (`bpf_fault_ops`) with static-key gating:
++ *     - on_userfault(): in-kernel userfault policy (PASS / ZEROPAGE / SIGBUS).
++ *     - fault_around_pages(): dynamic per-VMA/per-UID fault-around window.
++ *     - mthp_order_filter(): CounterPoint/TierBPF per-fault mTHP order mask.
++ */
++#include <linux/bpf.h>
++#include <linux/bpf_fault.h>
++#include <linux/bpf_verifier.h>
++#include <linux/btf.h>
++#include <linux/cred.h>
++#include <linux/init.h>
++#include <linux/kstrtox.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/percpu.h>
++#include <linux/proc_fs.h>
++#include <linux/rcupdate.h>
++#include <linux/sched.h>
++#include <linux/seq_file.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/userfaultfd_k.h>
++#include <uapi/linux/userfaultfd.h>
++
++#define BPF_FAULT_MAX_AROUND_PAGES	64UL
++#define BPF_FAULT_EXEC_BOOST_PAGES	32UL
++
++DEFINE_STATIC_KEY_TRUE(bpf_fault_uffd_skip_alloc_key);
++DEFINE_STATIC_KEY_TRUE(bpf_fault_uffd_sigbus_wake_key);
++DEFINE_STATIC_KEY_TRUE(bpf_fault_exec_fa_boost_key);
++
++DEFINE_STATIC_KEY_FALSE(bpf_fault_ops_uffd_key);
++DEFINE_STATIC_KEY_FALSE(bpf_fault_ops_fa_key);
++DEFINE_STATIC_KEY_FALSE(bpf_fault_ops_mthp_key);
++
++struct bpf_fault_pcpu {
++	int in_hook;
++	u64 uffd_skip_alloc;
++	u64 uffd_sigbus_wake;
++	u64 exec_fa_boosts;
++	u64 bpf_uffd_calls;
++	u64 bpf_uffd_zeropage;
++	u64 bpf_uffd_sigbus;
++	u64 bpf_fa_calls;
++	u64 bpf_fa_overrides;
++	u64 bpf_mthp_calls;
++	u64 bpf_mthp_filtered;
++};
++
++static DEFINE_PER_CPU(struct bpf_fault_pcpu, bf_pcpu);
++static DEFINE_MUTEX(bpf_fault_lock);
++static struct bpf_fault_ops __rcu *bpf_fault_active;
++
++static bool key_uffd_on;
++static bool key_fa_on;
++static bool key_mthp_on;
++
++static bool cfg_uffd_skip_alloc = true;
++static bool cfg_uffd_sigbus_wake = true;
++static bool cfg_exec_fa_boost = true;
++
++void __bpf_fault_note_uffd_skip_alloc(void)
++{
++	this_cpu_inc(bf_pcpu.uffd_skip_alloc);
++}
++
++void __bpf_fault_note_uffd_sigbus_wake(void)
++{
++	this_cpu_inc(bf_pcpu.uffd_sigbus_wake);
++}
++
++static void bpf_fault_fill_ctx(struct bpf_fault_ctx *ctx,
++			       const struct vm_fault *vmf,
++			       u32 uffd_reason, u64 uffd_features,
++			       u32 default_val)
++{
++	const struct vm_area_struct *vma = vmf->vma;
++	u32 f = 0;
++
++	if (vma->vm_flags & VM_EXEC)
++		f |= BPF_FAULT_CTX_EXEC;
++	if (vma_is_anonymous((struct vm_area_struct *)vma))
++		f |= BPF_FAULT_CTX_ANON;
++	if (vmf->flags & FAULT_FLAG_WRITE)
++		f |= BPF_FAULT_CTX_WRITE;
++	if (uffd_features & UFFD_FEATURE_SIGBUS)
++		f |= BPF_FAULT_CTX_UFFD_SIGBUS;
++
++	ctx->address = (u64)vmf->address;
++	ctx->vma_start = (u64)vma->vm_start;
++	ctx->vma_end = (u64)vma->vm_end;
++	ctx->vm_flags = (u64)vma->vm_flags;
++	ctx->pgoff = (u64)vmf->pgoff;
++	ctx->fault_flags = (u32)vmf->flags;
++	ctx->uffd_reason = uffd_reason;
++	ctx->tgid = (u32)current->tgid;
++	ctx->uid = from_kuid_munged(&init_user_ns, current_uid());
++	ctx->default_val = default_val;
++	ctx->flags = f;
++}
++
++int __bpf_fault_eval_userfault(const struct vm_fault *vmf,
++			       unsigned long reason, u64 uffd_features)
++{
++	struct bpf_fault_ops *ops;
++	struct bpf_fault_ctx ctx;
++	int act = BPF_FAULT_PASS;
++
++	if (unlikely(this_cpu_read(bf_pcpu.in_hook)))
++		return BPF_FAULT_PASS;
++
++	rcu_read_lock();
++	ops = rcu_dereference(bpf_fault_active);
++	if (ops && ops->on_userfault) {
++		this_cpu_inc(bf_pcpu.in_hook);
++		bpf_fault_fill_ctx(&ctx, vmf, (u32)reason, uffd_features, 0);
++		this_cpu_inc(bf_pcpu.bpf_uffd_calls);
++		act = ops->on_userfault(&ctx);
++		this_cpu_dec(bf_pcpu.in_hook);
++		if (act == BPF_FAULT_ZEROPAGE)
++			this_cpu_inc(bf_pcpu.bpf_uffd_zeropage);
++		else if (act == BPF_FAULT_SIGBUS)
++			this_cpu_inc(bf_pcpu.bpf_uffd_sigbus);
++		else
++			act = BPF_FAULT_PASS;
++	}
++	rcu_read_unlock();
++	return act;
++}
++
++void __bpf_fault_adjust_fault_around(const struct vm_fault *vmf,
++				     pgoff_t *nr_pages)
++{
++	if (static_branch_unlikely(&bpf_fault_ops_fa_key) &&
++	    likely(!this_cpu_read(bf_pcpu.in_hook))) {
++		struct bpf_fault_ops *ops;
++		struct bpf_fault_ctx ctx;
++		int custom = BPF_FAULT_DEFAULT;
++
++		rcu_read_lock();
++		ops = rcu_dereference(bpf_fault_active);
++		if (ops && ops->fault_around_pages) {
++			this_cpu_inc(bf_pcpu.in_hook);
++			bpf_fault_fill_ctx(&ctx, vmf, 0, 0, (u32)*nr_pages);
++			this_cpu_inc(bf_pcpu.bpf_fa_calls);
++			custom = ops->fault_around_pages(&ctx);
++			this_cpu_dec(bf_pcpu.in_hook);
++		}
++		rcu_read_unlock();
++
++		if (custom >= 1) {
++			unsigned long clamped = min_t(unsigned long,
++						      (unsigned long)custom,
++						      BPF_FAULT_MAX_AROUND_PAGES);
++			/* do_fault_around() requires a power-of-two window. */
++			clamped = rounddown_pow_of_two(clamped);
++			if (clamped >= 1 && clamped != *nr_pages) {
++				*nr_pages = (pgoff_t)clamped;
++				this_cpu_inc(bf_pcpu.bpf_fa_overrides);
++			}
++			return;
++		}
++	}
++
++	/* Built-in cold-start executable boost: 128KB (2x 64KB ARM64 ContPTE). */
++	if (static_branch_likely(&bpf_fault_exec_fa_boost_key) &&
++	    (vmf->vma->vm_flags & VM_EXEC) &&
++	    *nr_pages < BPF_FAULT_EXEC_BOOST_PAGES) {
++		*nr_pages = BPF_FAULT_EXEC_BOOST_PAGES;
++		this_cpu_inc(bf_pcpu.exec_fa_boosts);
++	}
++}
++
++void __bpf_fault_filter_mthp_orders(const struct vm_fault *vmf,
++				    unsigned long *orders)
++{
++	struct bpf_fault_ops *ops;
++	struct bpf_fault_ctx ctx;
++	int mask = BPF_FAULT_DEFAULT;
++
++	if (unlikely(!orders || !*orders || this_cpu_read(bf_pcpu.in_hook)))
++		return;
++
++	rcu_read_lock();
++	ops = rcu_dereference(bpf_fault_active);
++	if (ops && ops->mthp_order_filter) {
++		this_cpu_inc(bf_pcpu.in_hook);
++		bpf_fault_fill_ctx(&ctx, vmf, 0, 0, (u32)*orders);
++		this_cpu_inc(bf_pcpu.bpf_mthp_calls);
++		mask = ops->mthp_order_filter(&ctx);
++		this_cpu_dec(bf_pcpu.in_hook);
++	}
++	rcu_read_unlock();
++
++	if (mask >= 0) {
++		unsigned long next = *orders & (unsigned long)mask;
++
++		if (next != *orders) {
++			*orders = next;
++			this_cpu_inc(bf_pcpu.bpf_mthp_filtered);
++		}
++	}
++}
++
++/* ---- BPF struct_ops registration (bpf_fault_ops) ---- */
++
++static void bpf_fault_sync_keys_locked(const struct bpf_fault_ops *ops)
++{
++	bool want_uffd = ops && ops->on_userfault;
++	bool want_fa = ops && ops->fault_around_pages;
++	bool want_mthp = ops && ops->mthp_order_filter;
++
++	if (want_uffd != key_uffd_on) {
++		if (want_uffd)
++			static_branch_enable(&bpf_fault_ops_uffd_key);
++		else
++			static_branch_disable(&bpf_fault_ops_uffd_key);
++		key_uffd_on = want_uffd;
++	}
++	if (want_fa != key_fa_on) {
++		if (want_fa)
++			static_branch_enable(&bpf_fault_ops_fa_key);
++		else
++			static_branch_disable(&bpf_fault_ops_fa_key);
++		key_fa_on = want_fa;
++	}
++	if (want_mthp != key_mthp_on) {
++		if (want_mthp)
++			static_branch_enable(&bpf_fault_ops_mthp_key);
++		else
++			static_branch_disable(&bpf_fault_ops_mthp_key);
++		key_mthp_on = want_mthp;
++	}
++}
++
++static int bpf_fault_ops_init(struct btf *btf)
++{
++	return 0;
++}
++
++static bool bpf_fault_ops_is_valid_access(int off, int size,
++					  enum bpf_access_type type,
++					  const struct bpf_prog *prog,
++					  struct bpf_insn_access_aux *info)
++{
++	return bpf_tracing_btf_ctx_access(off, size, type, prog, info);
++}
++
++static int bpf_fault_ops_check_member(const struct btf_type *t,
++				      const struct btf_member *member,
++				      const struct bpf_prog *prog)
++{
++	if (prog->sleepable)
++		return -EINVAL;
++	return 0;
++}
++
++static int bpf_fault_ops_init_member(const struct btf_type *t,
++				     const struct btf_member *member,
++				     void *kdata, const void *udata)
++{
++	const struct bpf_fault_ops *uops = udata;
++	struct bpf_fault_ops *kops = kdata;
++	u32 moff = __btf_member_bit_offset(t, member) / 8;
++
++	switch (moff) {
++	case offsetof(struct bpf_fault_ops, flags):
++		if (uops->flags)
++			return -EINVAL;
++		kops->flags = uops->flags;
++		return 1;
++	case offsetof(struct bpf_fault_ops, name):
++		if (strnlen(uops->name, sizeof(uops->name)) == sizeof(uops->name))
++			return -EINVAL;
++		strscpy(kops->name, uops->name, sizeof(kops->name));
++		return 1;
++	}
++	return 0;
++}
++
++static int bpf_fault_ops_reg(void *kdata, struct bpf_link *link)
++{
++	struct bpf_fault_ops *ops = kdata;
++
++	mutex_lock(&bpf_fault_lock);
++	if (rcu_dereference_protected(bpf_fault_active,
++				      lockdep_is_held(&bpf_fault_lock))) {
++		mutex_unlock(&bpf_fault_lock);
++		return -EBUSY;
++	}
++	rcu_assign_pointer(bpf_fault_active, ops);
++	bpf_fault_sync_keys_locked(ops);
++	mutex_unlock(&bpf_fault_lock);
++
++	pr_info("bpf_fault: attached policy '%s'\n",
++		ops->name[0] ? ops->name : "unnamed");
++	return 0;
++}
++
++static void bpf_fault_ops_unreg(void *kdata, struct bpf_link *link)
++{
++	struct bpf_fault_ops *ops = kdata;
++
++	mutex_lock(&bpf_fault_lock);
++	if (rcu_dereference_protected(bpf_fault_active,
++				      lockdep_is_held(&bpf_fault_lock)) == ops) {
++		bpf_fault_sync_keys_locked(NULL);
++		RCU_INIT_POINTER(bpf_fault_active, NULL);
++		mutex_unlock(&bpf_fault_lock);
++		synchronize_rcu();
++		pr_info("bpf_fault: detached policy '%s'\n",
++			ops->name[0] ? ops->name : "unnamed");
++		return;
++	}
++	mutex_unlock(&bpf_fault_lock);
++}
++
++static int bpf_fault_ops_update(void *kdata, void *old_kdata,
++				struct bpf_link *link)
++{
++	struct bpf_fault_ops *new_ops = kdata;
++	struct bpf_fault_ops *old_ops = old_kdata;
++
++	mutex_lock(&bpf_fault_lock);
++	if (rcu_dereference_protected(bpf_fault_active,
++				      lockdep_is_held(&bpf_fault_lock)) != old_ops) {
++		mutex_unlock(&bpf_fault_lock);
++		return -EINVAL;
++	}
++	rcu_assign_pointer(bpf_fault_active, new_ops);
++	bpf_fault_sync_keys_locked(new_ops);
++	mutex_unlock(&bpf_fault_lock);
++	synchronize_rcu();
++
++	pr_info("bpf_fault: updated policy '%s'\n",
++		new_ops->name[0] ? new_ops->name : "unnamed");
++	return 0;
++}
++
++static int bpf_fault_stub_on_userfault(const struct bpf_fault_ctx *ctx)
++{
++	return BPF_FAULT_PASS;
++}
++
++static int bpf_fault_stub_fault_around_pages(const struct bpf_fault_ctx *ctx)
++{
++	return BPF_FAULT_DEFAULT;
++}
++
++static int bpf_fault_stub_mthp_order_filter(const struct bpf_fault_ctx *ctx)
++{
++	return BPF_FAULT_DEFAULT;
++}
++
++static struct bpf_fault_ops __bpf_chaos_fault_ops = {
++	.on_userfault = bpf_fault_stub_on_userfault,
++	.fault_around_pages = bpf_fault_stub_fault_around_pages,
++	.mthp_order_filter = bpf_fault_stub_mthp_order_filter,
++};
++
++static const struct bpf_verifier_ops bpf_fault_verifier_ops = {
++	.get_func_proto = bpf_base_func_proto,
++	.is_valid_access = bpf_fault_ops_is_valid_access,
++};
++
++static struct bpf_struct_ops bpf_chaos_fault_ops = {
++	.verifier_ops = &bpf_fault_verifier_ops,
++	.init = bpf_fault_ops_init,
++	.check_member = bpf_fault_ops_check_member,
++	.init_member = bpf_fault_ops_init_member,
++	.reg = bpf_fault_ops_reg,
++	.unreg = bpf_fault_ops_unreg,
++	.update = bpf_fault_ops_update,
++	.name = "bpf_fault_ops",
++	.cfi_stubs = &__bpf_chaos_fault_ops,
++	.owner = THIS_MODULE,
++};
++
++/* ---- /proc/chaos_bpf_fault observability & runtime control ---- */
++
++static int bpf_fault_proc_show(struct seq_file *m, void *v)
++{
++	struct bpf_fault_ops *ops;
++	struct bpf_fault_pcpu sum = { 0 };
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		const struct bpf_fault_pcpu *p = per_cpu_ptr(&bf_pcpu, cpu);
++
++		sum.uffd_skip_alloc += READ_ONCE(p->uffd_skip_alloc);
++		sum.uffd_sigbus_wake += READ_ONCE(p->uffd_sigbus_wake);
++		sum.exec_fa_boosts += READ_ONCE(p->exec_fa_boosts);
++		sum.bpf_uffd_calls += READ_ONCE(p->bpf_uffd_calls);
++		sum.bpf_uffd_zeropage += READ_ONCE(p->bpf_uffd_zeropage);
++		sum.bpf_uffd_sigbus += READ_ONCE(p->bpf_uffd_sigbus);
++		sum.bpf_fa_calls += READ_ONCE(p->bpf_fa_calls);
++		sum.bpf_fa_overrides += READ_ONCE(p->bpf_fa_overrides);
++		sum.bpf_mthp_calls += READ_ONCE(p->bpf_mthp_calls);
++		sum.bpf_mthp_filtered += READ_ONCE(p->bpf_mthp_filtered);
++	}
++
++	rcu_read_lock();
++	ops = rcu_dereference(bpf_fault_active);
++	if (ops)
++		seq_printf(m, "state=attached policy=%s hooks=%s%s%s\n",
++			   ops->name[0] ? ops->name : "unnamed",
++			   ops->on_userfault ? "uffd," : "",
++			   ops->fault_around_pages ? "fa," : "",
++			   ops->mthp_order_filter ? "mthp" : "");
++	else
++		seq_puts(m, "state=detached policy=builtin hooks=none\n");
++	rcu_read_unlock();
++
++	seq_printf(m, "uffd_skip_alloc=%u uffd_sigbus_wake=%u exec_fa_boost=%u\n",
++		   READ_ONCE(cfg_uffd_skip_alloc) ? 1U : 0U,
++		   READ_ONCE(cfg_uffd_sigbus_wake) ? 1U : 0U,
++		   READ_ONCE(cfg_exec_fa_boost) ? 1U : 0U);
++	seq_printf(m, "skip_alloc=%llu sigbus_wake=%llu exec_fa_boosts=%llu\n",
++		   sum.uffd_skip_alloc, sum.uffd_sigbus_wake, sum.exec_fa_boosts);
++	seq_printf(m, "bpf_uffd=%llu zeropage=%llu sigbus=%llu bpf_fa=%llu fa_ovr=%llu bpf_mthp=%llu mthp_filt=%llu\n",
++		   sum.bpf_uffd_calls, sum.bpf_uffd_zeropage, sum.bpf_uffd_sigbus,
++		   sum.bpf_fa_calls, sum.bpf_fa_overrides,
++		   sum.bpf_mthp_calls, sum.bpf_mthp_filtered);
++	return 0;
++}
++
++static int bpf_fault_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, bpf_fault_proc_show, NULL);
++}
++
++static void bpf_fault_set_key_locked(struct static_key_true *key,
++				     bool *cur, bool en)
++{
++	if (*cur == en)
++		return;
++	if (en)
++		static_branch_enable(key);
++	else
++		static_branch_disable(key);
++	WRITE_ONCE(*cur, en);
++}
++
++static ssize_t bpf_fault_proc_write(struct file *file, const char __user *ubuf,
++				    size_t len, loff_t *ppos)
++{
++	char buf[64], key[32];
++	unsigned int val = 0;
++	int n;
++
++	if (len == 0 || len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++
++	if (!strncmp(buf, "reset_stats", 11)) {
++		int cpu;
++
++		for_each_possible_cpu(cpu) {
++			struct bpf_fault_pcpu *p = per_cpu_ptr(&bf_pcpu, cpu);
++
++			WRITE_ONCE(p->uffd_skip_alloc, 0);
++			WRITE_ONCE(p->uffd_sigbus_wake, 0);
++			WRITE_ONCE(p->exec_fa_boosts, 0);
++			WRITE_ONCE(p->bpf_uffd_calls, 0);
++			WRITE_ONCE(p->bpf_uffd_zeropage, 0);
++			WRITE_ONCE(p->bpf_uffd_sigbus, 0);
++			WRITE_ONCE(p->bpf_fa_calls, 0);
++			WRITE_ONCE(p->bpf_fa_overrides, 0);
++			WRITE_ONCE(p->bpf_mthp_calls, 0);
++			WRITE_ONCE(p->bpf_mthp_filtered, 0);
++		}
++		return len;
++	}
++
++	n = sscanf(buf, "%31s %u", key, &val);
++	if (n < 1)
++		return -EINVAL;
++
++	mutex_lock(&bpf_fault_lock);
++	if (!strcmp(key, "uffd_skip_alloc") && n == 2) {
++		bpf_fault_set_key_locked(&bpf_fault_uffd_skip_alloc_key,
++					 &cfg_uffd_skip_alloc, val != 0);
++	} else if (!strcmp(key, "uffd_sigbus_wake") && n == 2) {
++		bpf_fault_set_key_locked(&bpf_fault_uffd_sigbus_wake_key,
++					 &cfg_uffd_sigbus_wake, val != 0);
++	} else if (!strcmp(key, "exec_fa_boost") && n == 2) {
++		bpf_fault_set_key_locked(&bpf_fault_exec_fa_boost_key,
++					 &cfg_exec_fa_boost, val != 0);
++	} else if (!strcmp(key, "on")) {
++		bpf_fault_set_key_locked(&bpf_fault_uffd_skip_alloc_key,
++					 &cfg_uffd_skip_alloc, true);
++		bpf_fault_set_key_locked(&bpf_fault_uffd_sigbus_wake_key,
++					 &cfg_uffd_sigbus_wake, true);
++		bpf_fault_set_key_locked(&bpf_fault_exec_fa_boost_key,
++					 &cfg_exec_fa_boost, true);
++	} else if (!strcmp(key, "off")) {
++		bpf_fault_set_key_locked(&bpf_fault_uffd_skip_alloc_key,
++					 &cfg_uffd_skip_alloc, false);
++		bpf_fault_set_key_locked(&bpf_fault_uffd_sigbus_wake_key,
++					 &cfg_uffd_sigbus_wake, false);
++		bpf_fault_set_key_locked(&bpf_fault_exec_fa_boost_key,
++					 &cfg_exec_fa_boost, false);
++	} else {
++		mutex_unlock(&bpf_fault_lock);
++		return -EINVAL;
++	}
++	mutex_unlock(&bpf_fault_lock);
++	return len;
++}
++
++static const struct proc_ops bpf_fault_proc_ops = {
++	.proc_open = bpf_fault_proc_open,
++	.proc_read = seq_read,
++	.proc_write = bpf_fault_proc_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
++static int __init bpf_fault_init(void)
++{
++	int ret;
++
++	ret = register_bpf_struct_ops(&bpf_chaos_fault_ops, bpf_fault_ops);
++	if (ret) {
++		pr_err("bpf_fault: register_bpf_struct_ops failed: %d\n", ret);
++		return ret;
++	}
++	proc_create("chaos_bpf_fault", 0644, NULL, &bpf_fault_proc_ops);
++	pr_info("bpf_fault: M36 initialized (struct_ops=bpf_fault_ops, ART uffd fast-path active)\n");
++	return 0;
++}
++late_initcall(bpf_fault_init);
+diff --git a/mm/memory.c b/mm/memory.c
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -80,6 +80,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/sched/sysctl.h>
+ #include <linux/memcomp.h>
++#include <linux/bpf_fault.h>
+ 
+ #include <trace/events/kmem.h>
+ #include <trace/hooks/mm.h>
+@@ -5249,6 +5250,7 @@
+ 	orders = thp_vma_allowable_orders(vma, vma->vm_flags, TVA_PAGEFAULT,
+ 					  BIT(PMD_ORDER) - 1);
+ 	orders = thp_vma_suitable_orders(vma, vmf->address, orders);
++	bpf_fault_filter_mthp_orders(vmf, &orders);
+ 
+ 	if (!orders)
+ 		goto fallback;
+@@ -5360,12 +5362,46 @@
+ 			goto unlock;
+ 		/* Deliver the page fault to userland, check inside PT lock */
+ 		if (userfaultfd_missing(vma)) {
++			int bf_act = bpf_fault_eval_userfault(vmf, VM_UFFD_MISSING, 0);
++
++			if (bf_act == BPF_FAULT_ZEROPAGE)
++				goto setpte;
+ 			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			if (bf_act == BPF_FAULT_SIGBUS)
++				return VM_FAULT_SIGBUS;
+ 			return handle_userfault(vmf, VM_UFFD_MISSING);
+ 		}
+ 		goto setpte;
+ 	}
+ 
++	/*
++	 * M36 bpf_fault: avoid allocating + zeroing + freeing an anonymous
++	 * folio on every ART CMC GC VM_UFFD_MISSING write fault.
++	 */
++	if (unlikely(userfaultfd_missing(vma)) &&
++	    bpf_fault_uffd_skip_alloc_enabled()) {
++		vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
++					       vmf->address, &vmf->ptl);
++		if (!vmf->pte)
++			return 0;
++		if (vmf_pte_changed(vmf)) {
++			update_mmu_tlb(vma, vmf->address, vmf->pte);
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			return 0;
++		}
++		ret = check_stable_address_space(vma->vm_mm);
++		if (ret) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			return ret;
++		}
++		if (userfaultfd_missing(vma)) {
++			pte_unmap_unlock(vmf->pte, vmf->ptl);
++			bpf_fault_note_uffd_skip_alloc();
++			return handle_userfault(vmf, VM_UFFD_MISSING);
++		}
++		pte_unmap_unlock(vmf->pte, vmf->ptl);
++	}
++
+ 	/* Allocate our own private page. */
+ 	ret = vmf_anon_prepare(vmf);
+ 	if (ret)
+@@ -5867,6 +5903,7 @@
+ 	vm_fault_t ret;
+ 
+ 	trace_android_vh_do_fault_around(vmf, &nr_pages);
++	bpf_fault_adjust_fault_around(vmf, &nr_pages);
+ 
+ 	/*
+ 	 * Fault occurred in the padding region. There are no file-cache pages

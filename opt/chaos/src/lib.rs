@@ -1514,6 +1514,43 @@ fn cmd_energy() -> i32 {
     0
 }
 
+fn cmd_bpf_fault(args: &[String]) -> i32 {
+    const PROC: &str = "/proc/chaos_bpf_fault";
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    match sub {
+        "status" => match fs::read_to_string(PROC) {
+            Ok(s) => {
+                print!("{s}");
+                0
+            }
+            Err(_) => {
+                println!("bpf-fault: {PROC} unavailable (requires M36 kernel 0061)");
+                1
+            }
+        },
+        "on" | "off" => {
+            if write_text_file(PROC, sub).is_err() {
+                eprintln!("chaos bpf-fault: failed to write '{sub}' to {PROC}");
+                return 1;
+            }
+            println!("chaos bpf-fault: {sub}");
+            0
+        }
+        "reset" => {
+            if write_text_file(PROC, "reset_stats").is_err() {
+                eprintln!("chaos bpf-fault: failed to reset stats");
+                return 1;
+            }
+            println!("chaos bpf-fault: stats reset");
+            0
+        }
+        other => {
+            eprintln!("chaos bpf-fault: unknown subcommand '{other}' (expected status|on|off|reset)");
+            1
+        }
+    }
+}
+
 fn cmd_gpu_uv(args: &[String]) -> i32 {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
     if sub == "learn-reset" {
@@ -1866,6 +1903,11 @@ fn cmd_audit() -> i32 {
         let ok = h_line.contains("thp_fs=true");
         report(if ok { "PASS" } else { "WARN" }, "m35_hugetext_pmd", &h_line);
     }
+    if let Ok(bf_txt) = fs::read_to_string("/proc/chaos_bpf_fault") {
+        let flat = bf_txt.lines().collect::<Vec<_>>().join(" | ");
+        let ok = bf_txt.contains("uffd_skip_alloc=1") && bf_txt.contains("uffd_sigbus_wake=1");
+        report(if ok { "PASS" } else { "WARN" }, "m36_bpf_fault", &flat);
+    }
     if let Ok(sy_txt) = fs::read_to_string("/proc/chaos_synth") {
         let mut lines = sy_txt.lines();
         let hdr = lines.next().unwrap_or("");
@@ -2143,6 +2185,7 @@ fn usage() {
          \x20 chaos wakeup <status|on|off>\n\
          \x20 chaos mpam <status|on|off>\n\
          \x20 chaos hugetext <status|on|off|apply <pid>>\n\
+         \x20 chaos bpf-fault <status|on|off|reset>\n\
          \x20 chaos energy\n\
          \x20 chaos superblock <status|on|off|bench|rebalance|reset_stats|disable <name>|enable <name>>\n\
          \x20 chaos gpu-uv <status|shadow <1..6>|strict <1..6>|surf <0|1>|step <0..8>|apply-learned|reset|learn-reset>\n\
@@ -2199,6 +2242,7 @@ pub extern "C" fn chaos_rust_main(argc: i32, argv: *const *const u8) -> i32 {
         "wakeup" => cmd_wakeup(&args[2..]),
         "mpam" => cmd_mpam(&args[2..]),
         "hugetext" => cmd_hugetext(&args[2..]),
+        "bpf-fault" => cmd_bpf_fault(&args[2..]),
         "energy" => cmd_energy(),
         "superblock" => cmd_superblock(&args[2..]),
         "gpu-uv" => cmd_gpu_uv(&args[2..]),

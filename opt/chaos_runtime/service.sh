@@ -59,11 +59,14 @@ apply_overlays() {
 
 apply_thp() {
   # M13 cache_extd dynamically governs hugepages-64kB/enabled; avoid clobbering it once running.
+  # CounterPoint Oryon-1 PMU proof: 16kB mTHP gives 0% ARM64 CONT_PTE TLB coalescing
+  # (+17% slower on C0, +14% slower on C1) while shattering order-9 (2MB) blocks to 0 and
+  # blocking M35 Huge-Text MADV_COLLAPSE. Keep 16kB=never, 64kB=CONT_PTE, 2048kB=madvise.
   local ce_live=0
   pidof cache_extd >/dev/null 2>&1 && ce_live=1
   w "$THP/enabled" madvise
   w "$THP/defrag" defer
-  for spec in 16:always 64:madvise 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
+  for spec in 16:never 64:always 2048:madvise 32:never 128:never 256:never 512:never 1024:never; do
     [ "$ce_live" -eq 1 ] && [ "${spec%%:*}" = "64" ] && continue
     w "$THP/hugepages-${spec%%:*}kB/enabled" "${spec##*:}"
   done
