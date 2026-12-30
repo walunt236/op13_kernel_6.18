@@ -29,7 +29,7 @@ LDFLAGS=(
 	-nodefaultlibs
 	-L"$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL"
 	-L"$NDK_CLANG_RT_DIR"
-	-Wl,--as-needed -Wl,--gc-sections -Wl,-O3 -Wl,-z,max-page-size=16384
+	-Wl,--as-needed -Wl,--gc-sections -Wl,-O3 -Wl,-z,max-page-size=65536
 )
 LIBS=(-lc -lm -ldl -l:libclang_rt.builtins-aarch64-android.a)
 

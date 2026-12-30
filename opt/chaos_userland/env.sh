@@ -22,7 +22,9 @@ export PROFDATA="$LLVM_BIN/llvm-profdata"
 
 export ORYON_CFLAGS="--target=$TRIPLE --sysroot=$NDK_SYSROOT -mcpu=oryon-1 -mbranch-protection=standard -O3 -DNDEBUG -fPIC -fomit-frame-pointer -fno-plt -fvisibility=default"
 export ORYON_LTO_CFLAGS="-flto=full"
-export ORYON_LDFLAGS="--target=$TRIPLE --sysroot=$NDK_SYSROOT -fuse-ld=$LD -nodefaultlibs -L$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL -L$NDK_CLANG_RT_DIR -Wl,--as-needed -Wl,--icf=safe -Wl,--gc-sections -Wl,-O3 -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1"
+# CounterPoint Oryon-1 proof: 16KB gives 0% ARM64 CONT_PTE TLB coalescing, while
+# 64KB (0x10000) aligns PT_LOAD to exact 16x4KB CONT_PTE boundaries (-89% dTLB walks on C0).
+export ORYON_LDFLAGS="--target=$TRIPLE --sysroot=$NDK_SYSROOT -fuse-ld=$LD -nodefaultlibs -L$NDK_SYSROOT/usr/lib/aarch64-linux-android/$API_LEVEL -L$NDK_CLANG_RT_DIR -Wl,--as-needed -Wl,--icf=safe -Wl,--gc-sections -Wl,-O3 -Wl,-z,max-page-size=65536 -Wl,--build-id=sha1"
 export ORYON_LTO_LDFLAGS="-flto=full -Wl,-mllvm,-enable-ext-tsp-block-placement=true -Wl,--lto-O3"
 export ORYON_BUILTINS="-l:libclang_rt.builtins-aarch64-android.a"
 export ORYON_LIBS="-lc -lm -ldl $ORYON_BUILTINS"

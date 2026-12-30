@@ -34,13 +34,15 @@
 #include "chaos_vrs_shm.h"
 
 #define LAYER_NAME	"VK_LAYER_CHAOS_vrs"
-#define LAYER_DESC	"Chaos M14 Frame-Closed-Loop Hardware VRS Layer"
+#define LAYER_DESC	"Chaos M14 v2 Frame-Closed-Loop VRS + Persistent PSO Cache Layer"
 #define MAX_INST	16
 #define MAX_DEV		16
 #define PIPE_TBL_SIZE	16384U /* power of 2; accommodates UE4/UE5 PSO counts */
 #define PIPE_TBL_MASK	(PIPE_TBL_SIZE - 1U)
 #define PIPE_PROBE_MAX	32U
 #define PIPE_TOMBSTONE	(~0ULL)
+#define PSO_CACHE_MAX_BYTES	(64U * 1024U * 1024U)
+#define PSO_FLUSH_FRAME_STRIDE	600U
 
 #define VK_EXPORT __attribute__((visibility("default")))
 
@@ -66,8 +68,11 @@ struct inst_slot {
 
 struct dev_slot {
 	void *key;
+	VkDevice device_handle;
 	bool vrs_ready;
+	bool pso_cache_ready;
 	pthread_mutex_t pipe_lock;
+	pthread_rwlock_t cache_rwlock;
 	PFN_vkGetDeviceProcAddr gdpa;
 	PFN_vkDestroyDevice DestroyDevice;
 	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
@@ -75,6 +80,13 @@ struct dev_slot {
 	PFN_vkCmdBindPipeline CmdBindPipeline;
 	PFN_vkQueuePresentKHR QueuePresentKHR;
 	PFN_vkCmdSetFragmentShadingRateKHR CmdSetFragmentShadingRateKHR;
+	PFN_vkCreatePipelineCache CreatePipelineCache;
+	PFN_vkDestroyPipelineCache DestroyPipelineCache;
+	PFN_vkGetPipelineCacheData GetPipelineCacheData;
+	VkPipelineCache auto_cache;
+	char cache_path[256];
+	_Atomic uint32_t cache_dirty_pipes;
+	_Atomic uint32_t present_frames;
 	struct pipe_entry pipes[PIPE_TBL_SIZE];
 };
 
@@ -323,6 +335,139 @@ static bool process_allowed_for_vrs(void)
 	return match;
 }
 
+static bool resolve_pso_cache_path(char *out, size_t out_sz)
+{
+	char cmdline[256] = { 0 };
+	FILE *cf = fopen("/proc/self/cmdline", "r");
+	if (cf) {
+		size_t n = fread(cmdline, 1, sizeof(cmdline) - 1, cf);
+		cmdline[n] = '\0';
+		fclose(cf);
+	}
+	if (!cmdline[0])
+		return false;
+
+	const char *base = strrchr(cmdline, '/');
+	base = base ? (base + 1) : cmdline;
+	if (!base[0])
+		return false;
+
+	char safe[128];
+	size_t j = 0;
+	for (size_t i = 0; base[i] && j + 1 < sizeof(safe); i++) {
+		unsigned char c = (unsigned char)base[i];
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			safe[j++] = (char)c;
+		}
+	}
+	safe[j] = '\0';
+	if (!safe[0])
+		return false;
+
+	const char *dir = getenv("CHAOS_PSO_CACHE_DIR");
+	if (dir && dir[0]) {
+		int n = snprintf(out, out_sz, "%s/chaos_pso_%s.bin", dir, safe);
+		return n > 0 && (size_t)n < out_sz;
+	}
+	/* Android app process: use app's own SELinux-writable cache directory. */
+	if (strchr(cmdline, '/') == NULL && strchr(safe, '.') != NULL) {
+		int n = snprintf(out, out_sz, "/data/user/0/%s/cache/chaos_pso_v1.bin", safe);
+		return n > 0 && (size_t)n < out_sz;
+	}
+	int n = snprintf(out, out_sz, "/data/local/tmp/chaos_pso_%s.bin", safe);
+	return n > 0 && (size_t)n < out_sz;
+}
+
+static void init_auto_pso_cache(struct dev_slot *d, VkDevice device,
+				const VkAllocationCallbacks *pAllocator)
+{
+	if (!d->CreatePipelineCache || !d->DestroyPipelineCache || !d->GetPipelineCacheData)
+		return;
+	if (!resolve_pso_cache_path(d->cache_path, sizeof(d->cache_path)))
+		return;
+
+	void *init_data = NULL;
+	size_t init_sz = 0;
+	int fd = open(d->cache_path, O_RDONLY);
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 && st.st_size >= 16 &&
+		    (uint64_t)st.st_size <= PSO_CACHE_MAX_BYTES) {
+			init_data = malloc((size_t)st.st_size);
+			if (init_data) {
+				ssize_t rd = read(fd, init_data, (size_t)st.st_size);
+				if (rd == st.st_size) {
+					init_sz = (size_t)rd;
+				} else {
+					free(init_data);
+					init_data = NULL;
+				}
+			}
+		}
+		close(fd);
+	}
+
+	VkPipelineCacheCreateInfo ci = {
+		.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+		.initialDataSize = init_sz,
+		.pInitialData = init_data,
+	};
+	VkResult res = d->CreatePipelineCache(device, &ci, pAllocator, &d->auto_cache);
+	free(init_data);
+	if (res != VK_SUCCESS && init_sz > 0) {
+		/* Self-heal if GPU driver upgrade invalidated the cached blob. */
+		ci.initialDataSize = 0;
+		ci.pInitialData = NULL;
+		res = d->CreatePipelineCache(device, &ci, pAllocator, &d->auto_cache);
+	}
+	if (res == VK_SUCCESS && d->auto_cache != VK_NULL_HANDLE)
+		d->pso_cache_ready = true;
+}
+
+static void flush_auto_pso_cache_locked(struct dev_slot *d, VkDevice device)
+{
+	if (!d->pso_cache_ready || d->auto_cache == VK_NULL_HANDLE || !d->cache_path[0])
+		return;
+	size_t sz = 0;
+	if (d->GetPipelineCacheData(device, d->auto_cache, &sz, NULL) != VK_SUCCESS)
+		return;
+	if (sz < 16 || sz > PSO_CACHE_MAX_BYTES)
+		return;
+	void *buf = malloc(sz);
+	if (!buf)
+		return;
+	if (d->GetPipelineCacheData(device, d->auto_cache, &sz, buf) != VK_SUCCESS || sz < 16) {
+		free(buf);
+		return;
+	}
+	char tmp[280];
+	int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", d->cache_path, (int)getpid());
+	if (n > 0 && (size_t)n < sizeof(tmp)) {
+		int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd >= 0) {
+			const uint8_t *p = (const uint8_t *)buf;
+			size_t rem = sz;
+			bool ok = true;
+			while (rem > 0) {
+				ssize_t w = write(fd, p, rem);
+				if (w <= 0) {
+					ok = false;
+					break;
+				}
+				p += (size_t)w;
+				rem -= (size_t)w;
+			}
+			close(fd);
+			if (ok)
+				rename(tmp, d->cache_path);
+			else
+				unlink(tmp);
+		}
+	}
+	free(buf);
+}
+
 static bool phys_dev_supports_vrs(struct inst_slot *inst, VkPhysicalDevice phys)
 {
 	if (!inst || !inst->EnumDevExts || !inst->GetPhysDevFeatures2 || !inst->GetPhysDevProps2)
@@ -526,7 +671,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateDevice(
 	struct dev_slot *d = calloc(1, sizeof(*d));
 	if (d) {
 		pthread_mutex_init(&d->pipe_lock, NULL);
+		pthread_rwlock_init(&d->cache_rwlock, NULL);
 		d->key = disp_key(*pDevice);
+		d->device_handle = *pDevice;
 		d->gdpa = gdpa;
 		d->DestroyDevice = (PFN_vkDestroyDevice)gdpa(*pDevice, "vkDestroyDevice");
 		d->CreateGraphicsPipelines = (PFN_vkCreateGraphicsPipelines)
@@ -534,10 +681,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateDevice(
 		d->DestroyPipeline = (PFN_vkDestroyPipeline)gdpa(*pDevice, "vkDestroyPipeline");
 		d->CmdBindPipeline = (PFN_vkCmdBindPipeline)gdpa(*pDevice, "vkCmdBindPipeline");
 		d->QueuePresentKHR = (PFN_vkQueuePresentKHR)gdpa(*pDevice, "vkQueuePresentKHR");
+		d->CreatePipelineCache = (PFN_vkCreatePipelineCache)
+			gdpa(*pDevice, "vkCreatePipelineCache");
+		d->DestroyPipelineCache = (PFN_vkDestroyPipelineCache)
+			gdpa(*pDevice, "vkDestroyPipelineCache");
+		d->GetPipelineCacheData = (PFN_vkGetPipelineCacheData)
+			gdpa(*pDevice, "vkGetPipelineCacheData");
 		if (injected_vrs) {
 			d->CmdSetFragmentShadingRateKHR = (PFN_vkCmdSetFragmentShadingRateKHR)
 				gdpa(*pDevice, "vkCmdSetFragmentShadingRateKHR");
 			d->vrs_ready = (d->CmdSetFragmentShadingRateKHR != NULL);
+			init_auto_pso_cache(d, *pDevice, pAllocator);
 		}
 		pthread_mutex_lock(&g_lock);
 		for (int i = 0; i < MAX_DEV; i++) {
@@ -548,7 +702,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateDevice(
 			}
 		}
 		pthread_mutex_unlock(&g_lock);
-		free(d);
+		if (d) {
+			if (d->pso_cache_ready && d->auto_cache != VK_NULL_HANDLE)
+				d->DestroyPipelineCache(*pDevice, d->auto_cache, pAllocator);
+			pthread_rwlock_destroy(&d->cache_rwlock);
+			pthread_mutex_destroy(&d->pipe_lock);
+			free(d);
+		}
 	}
 	return VK_SUCCESS;
 }
@@ -570,10 +730,21 @@ static VKAPI_ATTR void VKAPI_CALL chaos_DestroyDevice(
 	}
 	pthread_mutex_unlock(&g_lock);
 
-	if (victim && victim->DestroyDevice)
-		victim->DestroyDevice(device, pAllocator);
-	if (victim)
+	if (victim) {
+		if (victim->pso_cache_ready && victim->auto_cache != VK_NULL_HANDLE) {
+			pthread_rwlock_wrlock(&victim->cache_rwlock);
+			if (atomic_load_explicit(&victim->cache_dirty_pipes, memory_order_relaxed) > 0)
+				flush_auto_pso_cache_locked(victim, device);
+			victim->DestroyPipelineCache(device, victim->auto_cache, pAllocator);
+			victim->auto_cache = VK_NULL_HANDLE;
+			victim->pso_cache_ready = false;
+			pthread_rwlock_unlock(&victim->cache_rwlock);
+		}
+		if (victim->DestroyDevice)
+			victim->DestroyDevice(device, pAllocator);
+		pthread_rwlock_destroy(&victim->cache_rwlock);
 		pthread_mutex_destroy(&victim->pipe_lock);
+	}
 	free(victim);
 }
 
@@ -606,9 +777,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateGraphicsPipelines(
 	if (!d || !d->CreateGraphicsPipelines)
 		return VK_ERROR_INITIALIZATION_FAILED;
 
-	if (!d->vrs_ready || createInfoCount == 0 || !pCreateInfos)
-		return d->CreateGraphicsPipelines(device, pipelineCache, createInfoCount,
-						  pCreateInfos, pAllocator, pPipelines);
+	bool use_auto_cache = (pipelineCache == VK_NULL_HANDLE) &&
+			      d->pso_cache_ready &&
+			      (d->auto_cache != VK_NULL_HANDLE);
+	VkPipelineCache eff_cache = use_auto_cache ? d->auto_cache : pipelineCache;
+
+	if (!d->vrs_ready || createInfoCount == 0 || !pCreateInfos) {
+		if (use_auto_cache)
+			pthread_rwlock_rdlock(&d->cache_rwlock);
+		VkResult r = d->CreateGraphicsPipelines(device, eff_cache, createInfoCount,
+							pCreateInfos, pAllocator, pPipelines);
+		if (use_auto_cache) {
+			pthread_rwlock_unlock(&d->cache_rwlock);
+			if (r == VK_SUCCESS)
+				atomic_fetch_add_explicit(&d->cache_dirty_pipes, createInfoCount,
+							  memory_order_relaxed);
+		}
+		return r;
+	}
 
 	VkGraphicsPipelineCreateInfo *mod_cis = calloc(createInfoCount, sizeof(*mod_cis));
 	VkPipelineDynamicStateCreateInfo *mod_dyn = calloc(createInfoCount, sizeof(*mod_dyn));
@@ -619,8 +805,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateGraphicsPipelines(
 		free(mod_dyn);
 		free(mod_states);
 		free(cand);
-		return d->CreateGraphicsPipelines(device, pipelineCache, createInfoCount,
-						  pCreateInfos, pAllocator, pPipelines);
+		if (use_auto_cache)
+			pthread_rwlock_rdlock(&d->cache_rwlock);
+		VkResult r = d->CreateGraphicsPipelines(device, eff_cache, createInfoCount,
+							pCreateInfos, pAllocator, pPipelines);
+		if (use_auto_cache) {
+			pthread_rwlock_unlock(&d->cache_rwlock);
+			if (r == VK_SUCCESS)
+				atomic_fetch_add_explicit(&d->cache_dirty_pipes, createInfoCount,
+							  memory_order_relaxed);
+		}
+		return r;
 	}
 
 	for (uint32_t i = 0; i < createInfoCount; i++) {
@@ -654,9 +849,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_CreateGraphicsPipelines(
 		cand[i] = 1;
 	}
 
-	VkResult res = d->CreateGraphicsPipelines(device, pipelineCache, createInfoCount,
+	if (use_auto_cache)
+		pthread_rwlock_rdlock(&d->cache_rwlock);
+	VkResult res = d->CreateGraphicsPipelines(device, eff_cache, createInfoCount,
 						  mod_cis, pAllocator, pPipelines);
+	if (use_auto_cache)
+		pthread_rwlock_unlock(&d->cache_rwlock);
 	if (res == VK_SUCCESS || res == VK_PIPELINE_COMPILE_REQUIRED) {
+		if (use_auto_cache && res == VK_SUCCESS)
+			atomic_fetch_add_explicit(&d->cache_dirty_pipes, createInfoCount,
+						  memory_order_relaxed);
 		for (uint32_t i = 0; i < createInfoCount; i++) {
 			if (pPipelines[i] != VK_NULL_HANDLE)
 				pipe_tbl_put(d, (uint64_t)pPipelines[i], cand[i]);
@@ -731,6 +933,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL chaos_QueuePresentKHR(
 	if (!d || !d->QueuePresentKHR)
 		return VK_ERROR_DEVICE_LOST;
 	shm_inc_u64(&g_shm->layer_frames);
+	if (d->pso_cache_ready) {
+		uint32_t f = atomic_fetch_add_explicit(&d->present_frames, 1U, memory_order_relaxed) + 1U;
+		if ((f % PSO_FLUSH_FRAME_STRIDE) == 0 &&
+		    atomic_load_explicit(&d->cache_dirty_pipes, memory_order_relaxed) > 0 &&
+		    pthread_rwlock_trywrlock(&d->cache_rwlock) == 0) {
+			uint32_t dirty = atomic_exchange_explicit(&d->cache_dirty_pipes, 0U,
+								  memory_order_relaxed);
+			if (dirty > 0)
+				flush_auto_pso_cache_locked(d, d->device_handle);
+			pthread_rwlock_unlock(&d->cache_rwlock);
+		}
+	}
 	return d->QueuePresentKHR(queue, pPresentInfo);
 }
 
