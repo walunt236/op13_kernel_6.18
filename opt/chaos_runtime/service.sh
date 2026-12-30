@@ -138,13 +138,25 @@ apply_sched() {
   for dev in /sys/block/sd[a-f]/queue/rq_affinity; do
     [ -e "$dev" ] && w "$dev" 2
   done
-  for dev in /sys/block/sd[a-f]/queue/iostats; do
+  for dev in /sys/block/sd[a-f]/queue/iostats /sys/block/dm-*/queue/iostats; do
     [ -e "$dev" ] && w "$dev" 0
   done
+  data_dev=$(df /data 2>/dev/null | awk 'NR==2{sub(".*/", "", $1); print $1}')
+  if [ -n "$data_dev" ] && [ -e "/sys/block/$data_dev/queue/read_ahead_kb" ]; then
+    w "/sys/block/$data_dev/queue/read_ahead_kb" 128
+  fi
   for dev in /sys/block/sd[a-f]/queue/scheduler; do
     if [ -r "$dev" ] && grep -qw ufs_bbr "$dev" 2>/dev/null; then
       w "$dev" ufs_bbr
     fi
+  done
+  # Isolate high-rate Wi-Fi CE IRQs onto C0 cores 2-5 (aligned with wlan0 RPS=0x3c)
+  # and move touchscreen IRQ off congested CPU0 onto clean CPU1.
+  for irq in $(awk -F: '/pci0_wlan_ce_/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+    [ -e "/proc/irq/$irq/smp_affinity_list" ] && w "/proc/irq/$irq/smp_affinity_list" "2-5"
+  done
+  for irq in $(awk -F: '/synaptics_tcm_hbp|oplus_tp|goodix_ts/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
+    [ -e "/proc/irq/$irq/smp_affinity_list" ] && w "/proc/irq/$irq/smp_affinity_list" "1"
   done
 }
 

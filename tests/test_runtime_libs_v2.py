@@ -9,6 +9,8 @@ SQLITE_SH = ROOT / "opt" / "chaos_userland" / "build_sqlite_pgo.sh"
 VRS_C = ROOT / "opt" / "chaos_vrs" / "libVkLayer_chaos_vrs.c"
 VRS_H = ROOT / "opt" / "chaos_vrs" / "chaos_vrs_shm.h"
 VRS_SH = ROOT / "opt" / "chaos_vrs" / "build.sh"
+CACHE_EXTD_C = ROOT / "opt" / "cache_ext" / "cache_extd.c"
+RUNTIME_SH = ROOT / "opt" / "chaos_runtime" / "service.sh"
 
 
 class TestRuntimeLibsV2(unittest.TestCase):
@@ -63,8 +65,24 @@ class TestRuntimeLibsV2(unittest.TestCase):
         ):
             self.assertIn(sym, c_txt)
 
-    def test_05_pure_lf(self):
-        for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_H, VRS_SH):
+    def test_05_cache_extd_no_periodic_pagetypeinfo_stall(self):
+        ce_txt = CACHE_EXTD_C.read_text(encoding="utf-8")
+        self.assertIn("if (force_now)\n\t\tread_movable_orders(&mov_o2, &mov_o4);", ce_txt)
+
+    def test_06_runtime_dm_iostats_data_ra_and_irq_isolation(self):
+        rt_txt = RUNTIME_SH.read_text(encoding="utf-8")
+        for sym in (
+            "/sys/block/dm-*/queue/iostats",
+            'w "/sys/block/$data_dev/queue/read_ahead_kb" 128',
+            "pci0_wlan_ce_",
+            'w "/proc/irq/$irq/smp_affinity_list" "2-5"',
+            "synaptics_tcm_hbp",
+            'w "/proc/irq/$irq/smp_affinity_list" "1"',
+        ):
+            self.assertIn(sym, rt_txt)
+
+    def test_07_pure_lf(self):
+        for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_H, VRS_SH, CACHE_EXTD_C, RUNTIME_SH):
             self.assertNotIn(b"\r", p.read_bytes(), f"CRLF found in {p}")
 
 

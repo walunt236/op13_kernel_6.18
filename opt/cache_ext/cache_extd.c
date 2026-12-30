@@ -313,7 +313,11 @@ static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
 	uint64_t a64 = read_u64_file(PATH_MTHP64_ALLOC);
 	uint64_t f64 = read_u64_file(PATH_MTHP64_FALLBACK);
 
-	read_movable_orders(&mov_o2, &mov_o4);
+	/* NEVER scan /proc/pagetypeinfo in the periodic daemon loop: on 16GB SM8750 it
+	 * holds global zone->lock IRQ-off for ~58ms (7x 120Hz frames) every 2s just to
+	 * log unused telemetry. Only read it on explicit --once / --status diagnostics. */
+	if (force_now)
+		read_movable_orders(&mov_o2, &mov_o4);
 	read_vmstat_mm(&cfail, &cscan, &astall);
 
 	uint64_t d_cfail = g->inited && cfail >= g->prev_compact_fail ? (cfail - g->prev_compact_fail) : 0;
