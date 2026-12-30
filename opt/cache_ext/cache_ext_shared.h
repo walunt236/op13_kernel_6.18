@@ -33,11 +33,13 @@
 
 #define CE_INODE_MAP_MAX	8192
 #define CE_FG_UID_MAX		64
+#define CE_APPFLOW_MAP_MAX	128
 
 #define CE_PIN_DIR		"/sys/fs/bpf/cache_ext"
 #define CE_PIN_LINK		"/sys/fs/bpf/cache_ext/link"
 #define CE_PIN_CFG		"/sys/fs/bpf/cache_ext/cfg"
 #define CE_PIN_FG_UIDS		"/sys/fs/bpf/cache_ext/fg_uids"
+#define CE_PIN_APPFLOW		"/sys/fs/bpf/cache_ext/appflow_inodes"
 #define CE_PIN_STATS		"/sys/fs/bpf/cache_ext/stats"
 #define CE_M13_STATUS_PATH	"/data/adb/chaos/m13_mm.status"
 
@@ -89,6 +91,7 @@ struct ce_stats {
 	CE_U64 reclaim_anon;
 	CE_U64 reclaim_default;
 	CE_U64 evict_refault_budget_skip;
+	CE_U64 evict_protect_appflow;
 };
 
 #endif /* _CACHE_EXT_SHARED_H */

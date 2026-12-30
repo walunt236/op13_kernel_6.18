@@ -570,7 +570,7 @@ fn cmd_guard(args: &[String]) -> i32 {
                     tel.amu_memwall_cpus,
                 );
                 hugetext_ctl.step(tel.now_ns, tel.screen_on);
-                hw_pulse.step(tel.screen_on, is_game);
+                hw_pulse.step(tel.screen_on, is_game, lut.regime_id);
                 gpu_surfer.step(
                     tel.now_ns,
                     tel.therm.gpu_c,

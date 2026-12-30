@@ -53,6 +53,13 @@ struct {
 } fg_uids SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, CE_APPFLOW_MAP_MAX);
+	__type(key, struct ce_inode_key);
+	__type(value, __u32);
+} appflow_inodes SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
@@ -175,7 +182,7 @@ int BPF_PROG(op13_folio_evict, const struct cache_ext_folio_ctx *fctx)
 	__u32 large_pages = cfg ? cfg->large_file_pages : 4096;
 	__u32 en_protect = cfg ? cfg->enable_protect : 1;
 	__u32 en_evict = cfg ? cfg->enable_evict : 1;
-	__u32 refault_max_pages = (cfg && cfg->refault_max_pages) ? cfg->refault_max_pages : 16384;
+	__u32 refault_max_pages = (cfg && cfg->refault_max_pages) ? cfg->refault_max_pages : 32768;
 	__u32 min_prio = (cfg && cfg->min_protect_prio) ? cfg->min_protect_prio : 9;
 	bool is_fg = false;
 	bool is_exec_or_ro = (flags & (CE_F_EXEC | CE_F_EROFS)) != 0;
@@ -183,6 +190,19 @@ int BPF_PROG(op13_folio_evict, const struct cache_ext_folio_ctx *fctx)
 
 	if (st_cnt)
 		st_cnt->evict_total++;
+
+	/* 0. M37 AppFlow (MobiCom '26): protect launch-critical hot-app .odex/.so inodes
+	 *    BEFORE cold-large/stream eviction so preloaded/recently-used app code survives
+	 *    between launches (yields cleanly under heavy reclaim sc_priority < 6). */
+	if (en_protect && fctx->sc_priority >= 6) {
+		__u32 *af_val = bpf_map_lookup_elem(&appflow_inodes, &key);
+
+		if (af_val && *af_val) {
+			if (st_cnt)
+				st_cnt->evict_protect_appflow++;
+			return CE_VERDICT_PROTECT;
+		}
+	}
 
 	uid_key = fctx->inode_uid;
 	if (uid_key >= 10000) {

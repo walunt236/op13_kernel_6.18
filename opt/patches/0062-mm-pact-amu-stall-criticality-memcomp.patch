@@ -1,0 +1,254 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] mm/memcomp: M38 PACT (ASPLOS '26) AMU hardware stall-criticality tiering
+
+Implements Criticality-First Memory Tiering (inspired by PACT, ASPLOS 2026)
+bridging M28 ARMv8.7-A hardware AMU MEM_STALL telemetry with rust_memcomp
+anonymous folio reclamation:
+
+- Exports lockless chaos_amu_system_stall_pct() (<20ns, 0 locks, 0 PMUv3
+  slots) returning peak active hardware MEM_STALL % across valid CPUs.
+- Adds memcomp_pact_should_spare(folio, sc_priority, &batch_spared) in
+  mm/memcomp.c and hooks shrink_folio_list() right before memcomp_try:
+  under high hardware MEM_STALL (>= 24%) and non-emergency reclaim
+  (sc->priority >= DEF_PRIORITY - 4), spares stall-critical anonymous folios
+  (large CONT_PTE/THP or active workingset) up to a strict per-batch budget.
+- Exposes /sys/kernel/mm/memcomp/{pact_enable,pact_stall_thresh,pact_stat}.
+  Zero KMI struct layout changes.
+
+diff --git a/include/linux/chaos_soc.h b/include/linux/chaos_soc.h
+index e6cc2cb..b4cd4a0 100644
+--- a/include/linux/chaos_soc.h
++++ b/include/linux/chaos_soc.h
+@@ -105,4 +105,13 @@ static inline void scx_set_lock_handoff(struct task_struct *owner) {}
+ static inline void chaos_soc_iopoll_record(unsigned int spins) {}
+ #endif
+ 
++#ifdef CONFIG_ARM64_AMU_EXTN
++u32 chaos_amu_system_stall_pct(void);
++#else
++static inline u32 chaos_amu_system_stall_pct(void)
++{
++	return 0;
++}
++#endif
++
+ #endif /* _LINUX_CHAOS_SOC_H */
+diff --git a/include/linux/memcomp.h b/include/linux/memcomp.h
+index c37a0ca..2c3dce8 100644
+--- a/include/linux/memcomp.h
++++ b/include/linux/memcomp.h
+@@ -181,6 +181,9 @@ void memcomp_load_folio_commit(struct memcomp_ref *ref);
+ bool is_memcomp_shadow(void *shadow);
+ unsigned long memcomp_shadow_token(void *shadow);
+ 
++bool memcomp_pact_should_spare(struct folio *folio, int sc_priority,
++			       unsigned int *batch_spared);
++
+ #else
+ 
+ static inline bool memcomp_available(void)
+@@ -448,6 +451,13 @@ static inline unsigned long memcomp_shadow_token(void *shadow)
+ 	return 0;
+ }
+ 
++static inline bool memcomp_pact_should_spare(struct folio *folio,
++					     int sc_priority,
++					     unsigned int *batch_spared)
++{
++	return false;
++}
++
+ #endif
+ 
+ #endif
+diff --git a/kernel/sched/chaos_amu.c b/kernel/sched/chaos_amu.c
+index 14365e8..a17d3af 100644
+--- a/kernel/sched/chaos_amu.c
++++ b/kernel/sched/chaos_amu.c
+@@ -30,6 +30,7 @@
+ #include <clocksource/arm_arch_timer.h>
+ #include <asm/cpufeature.h>
+ #include <asm/sysreg.h>
++#include <linux/chaos_soc.h>
+ #include "chaos_amu.h"
+ 
+ #define CHAOS_AMU_MIN_CORE_CYC		150000ULL
+@@ -506,3 +507,30 @@ static int __init chaos_amu_proc_init(void)
+ 	return 0;
+ }
+ late_initcall(chaos_amu_proc_init);
++
++/*
++ * M38 PACT bridge: lockless peak hardware MEM_STALL percentage across active
++ * valid CPUs (<20ns, 0 locks, 0 PMUv3 slots). Used by mm/memcomp.c to spare
++ * stall-critical anonymous folios during non-emergency reclamation.
++ */
++u32 chaos_amu_system_stall_pct(void)
++{
++	u64 now = ktime_get_ns();
++	u32 peak = 0;
++	int cpu;
++
++	if (!READ_ONCE(chaos_amu_enable))
++		return 0;
++	for_each_possible_cpu(cpu) {
++		struct chaos_amu_cpu_state *st = per_cpu_ptr(&chaos_amu_cpu, cpu);
++		u64 ts = READ_ONCE(st->last_valid_ts);
++		u64 packed;
++
++		if (!ts || now <= ts || (now - ts) > CHAOS_AMU_STALE_NS)
++			continue;
++		packed = READ_ONCE(st->packed);
++		if (((u32)(packed >> 32)) & CHAOS_AMU_F_VALID)
++			peak = max_t(u32, peak, (u32)(packed & 0xffU));
++	}
++	return peak;
++}
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 89e00cc..95aec61 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -37,6 +37,7 @@
+ #include <linux/local_lock.h>
+ #include <linux/list.h>
+ #include <linux/log2.h>
++#include <linux/chaos_soc.h>
+ #include <linux/memcomp.h>
+ #include <linux/mempolicy.h>
+ #include <linux/mm.h>
+@@ -4346,6 +4347,104 @@ static ssize_t neon_stat_show(struct kobject *kobj,
+ static struct kobj_attribute neon_stat_attr = __ATTR_RO(neon_stat);
+ #endif
+ 
++/*
++ * M38 PACT (ASPLOS '26): Hardware Stall-Criticality Memory Tiering.
++ * Spares stall-critical anonymous folios (large CONT_PTE/THP or active
++ * workingset) from compression when AMU reports real hardware MEM_STALL,
++ * yielding 100% under emergency reclaim (sc_priority < DEF_PRIORITY - 4)
++ * and strictly bounded per reclaim batch so kswapd never spin-loops.
++ */
++#define MEMCOMP_PACT_BATCH_CAP	8U
++
++static u32 memcomp_pact_enable = 1;
++static u32 memcomp_pact_stall_thresh = 24;
++static atomic64_t memcomp_pact_spared_folios = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pact_spared_pages = ATOMIC64_INIT(0);
++static atomic64_t memcomp_pact_budget_skips = ATOMIC64_INIT(0);
++
++bool memcomp_pact_should_spare(struct folio *folio, int sc_priority,
++			       unsigned int *batch_spared)
++{
++	u32 stall_pct;
++	unsigned int nr;
++
++	if (!READ_ONCE(memcomp_pact_enable))
++		return false;
++	if (sc_priority < DEF_PRIORITY - 4)
++		return false;
++	if (!folio_test_large(folio) && !folio_test_workingset(folio))
++		return false;
++
++	stall_pct = chaos_amu_system_stall_pct();
++	if (stall_pct < READ_ONCE(memcomp_pact_stall_thresh))
++		return false;
++
++	if (*batch_spared >= MEMCOMP_PACT_BATCH_CAP) {
++		atomic64_inc(&memcomp_pact_budget_skips);
++		return false;
++	}
++
++	nr = folio_nr_pages(folio);
++	(*batch_spared)++;
++	atomic64_inc(&memcomp_pact_spared_folios);
++	atomic64_add(nr, &memcomp_pact_spared_pages);
++	return true;
++}
++
++static ssize_t pact_enable_show(struct kobject *kobj,
++				struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(memcomp_pact_enable));
++}
++
++static ssize_t pact_enable_store(struct kobject *kobj,
++				 struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	u32 val;
++
++	if (kstrtou32(buf, 0, &val) || val > 1)
++		return -EINVAL;
++	WRITE_ONCE(memcomp_pact_enable, val);
++	return count;
++}
++static struct kobj_attribute pact_enable_attr = __ATTR_RW(pact_enable);
++
++static ssize_t pact_stall_thresh_show(struct kobject *kobj,
++				      struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(memcomp_pact_stall_thresh));
++}
++
++static ssize_t pact_stall_thresh_store(struct kobject *kobj,
++				       struct kobj_attribute *attr,
++				       const char *buf, size_t count)
++{
++	u32 val;
++
++	if (kstrtou32(buf, 0, &val) || val < 5 || val > 90)
++		return -EINVAL;
++	WRITE_ONCE(memcomp_pact_stall_thresh, val);
++	return count;
++}
++static struct kobj_attribute pact_stall_thresh_attr =
++	__ATTR_RW(pact_stall_thresh);
++
++static ssize_t pact_stat_show(struct kobject *kobj,
++			      struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf,
++			  "spared_folios %lld\n"
++			  "spared_pages %lld\n"
++			  "budget_skips %lld\n"
++			  "active_stall_pct %u\n",
++			  (long long)atomic64_read(&memcomp_pact_spared_folios),
++			  (long long)atomic64_read(&memcomp_pact_spared_pages),
++			  (long long)atomic64_read(&memcomp_pact_budget_skips),
++			  chaos_amu_system_stall_pct());
++}
++static struct kobj_attribute pact_stat_attr = __ATTR_RO(pact_stat);
++
+ static struct kobj_attribute stat_attr = __ATTR_RO(stat);
+ static struct kobj_attribute compressor_attr = __ATTR_RO(compressor);
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+@@ -4366,6 +4465,9 @@ static struct attribute *memcomp_attrs[] = {
+ #if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+ 	&neon_stat_attr.attr,
+ #endif
++	&pact_enable_attr.attr,
++	&pact_stall_thresh_attr.attr,
++	&pact_stat_attr.attr,
+ 	MEMCOMP_RECOMP_ATTRS
+ #ifdef CONFIG_MEMCOMP_DEBUG_STATS
+ 	&placement_events_attr.attr,
+diff --git a/mm/vmscan.c b/mm/vmscan.c
+index d000471..4e74b66 100644
+--- a/mm/vmscan.c
++++ b/mm/vmscan.c
+@@ -1468,6 +1468,7 @@ static unsigned int shrink_folio_list(struct list_head *folio_list,
+ 		.ret_folios = &ret_folios,
+ 		.stat = stat,
+ 	};
++	unsigned int pact_spared = 0;
+ #endif
+ 
+ 	folio_batch_init(&free_folios);
+@@ -1718,6 +1719,8 @@ memcomp_try:
+ 				}
+ 				if (folio_maybe_dma_pinned(folio))
+ 					goto keep_locked;
++				if (memcomp_pact_should_spare(folio, sc->priority, &pact_spared))
++					goto keep_locked;
+ 				/*
+ 				 * It did not compress last time and has not
+ 				 * changed: swap it if there is swap, rather than

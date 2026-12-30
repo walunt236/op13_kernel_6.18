@@ -326,18 +326,31 @@ pub fn enforce_conflicts_once(gov: &str, gov_only: bool, per_knob: &mut [u64]) -
 ///   5..50 ms random-read Hibern8 wake stalls; snaps back to 5 ms (`5000`) immediately on screen-off.
 /// - Adreno 830 `bus_split` / `idle_timer`: locks GPU bus scaling (`bus_split=0`, `idle_timer=128`)
 ///   exclusively during `REGIME_GAME`; restores stock (`bus_split=1`, `idle_timer=64`) on exit.
+/// - M39 Xkernel `/proc/chaos_xconst`: drives single-instruction ARM64 dynamic perf-consts on
+///   regime changes (zero-op when running on kernels without `/proc/chaos_xconst`).
 pub struct HardwarePulseGuard {
     ufs_hibern8_path: Option<String>,
     gpu_bus_split_path: Option<String>,
     gpu_idle_timer_path: Option<String>,
+    has_xconst: bool,
     last_screen_on: Option<bool>,
     last_is_game: Option<bool>,
+    last_xconst_regime: Option<&'static str>,
 }
 
 pub fn hw_pulse_targets(screen_on: bool, is_game: bool) -> (&'static str, &'static str, &'static str) {
     let ufs_h8 = if screen_on { "50000" } else { "5000" };
     let (bus_split, idle_timer) = if is_game { ("0", "128") } else { ("1", "64") };
     (ufs_h8, bus_split, idle_timer)
+}
+
+pub fn xconst_regime_name(regime_id: u16) -> &'static str {
+    match regime_id {
+        0 => "idle",    // REGIME_IDLE
+        4 => "memwall", // REGIME_MEMWALL
+        5 => "game",    // REGIME_GAME
+        _ => "ui",      // REGIME_UI / MIXED / COMPUTE / THERMAL
+    }
 }
 
 impl HardwarePulseGuard {
@@ -369,12 +382,14 @@ impl HardwarePulseGuard {
             ufs_hibern8_path,
             gpu_bus_split_path,
             gpu_idle_timer_path,
+            has_xconst: Path::new("/proc/chaos_xconst").exists(),
             last_screen_on: None,
             last_is_game: None,
+            last_xconst_regime: None,
         }
     }
 
-    pub fn step(&mut self, screen_on: bool, is_game: bool) {
+    pub fn step(&mut self, screen_on: bool, is_game: bool, regime_id: u16) {
         let (ufs_h8, bus_split, idle_timer) = hw_pulse_targets(screen_on, is_game);
         if self.last_screen_on != Some(screen_on) {
             if let Some(ref p) = self.ufs_hibern8_path {
@@ -391,6 +406,13 @@ impl HardwarePulseGuard {
             }
             self.last_is_game = Some(is_game);
         }
+        if self.has_xconst {
+            let xr = xconst_regime_name(regime_id);
+            if self.last_xconst_regime != Some(xr) {
+                let _ = write_sysfs("/proc/chaos_xconst", &format!("regime {xr}"));
+                self.last_xconst_regime = Some(xr);
+            }
+        }
     }
 
     pub fn restore_all(&mut self) {
@@ -403,8 +425,12 @@ impl HardwarePulseGuard {
         if let Some(ref p) = self.gpu_idle_timer_path {
             let _ = write_sysfs(p, "64");
         }
+        if self.has_xconst {
+            let _ = write_sysfs("/proc/chaos_xconst", "regime ui");
+        }
         self.last_screen_on = None;
         self.last_is_game = None;
+        self.last_xconst_regime = None;
     }
 }
 
@@ -490,5 +516,9 @@ mod tests {
         assert_eq!(hw_pulse_targets(false, false), ("5000", "1", "64"));
         assert_eq!(hw_pulse_targets(true, false), ("50000", "1", "64"));
         assert_eq!(hw_pulse_targets(true, true), ("50000", "0", "128"));
+        assert_eq!(xconst_regime_name(0), "idle");
+        assert_eq!(xconst_regime_name(1), "ui");
+        assert_eq!(xconst_regime_name(4), "memwall");
+        assert_eq!(xconst_regime_name(5), "game");
     }
 }

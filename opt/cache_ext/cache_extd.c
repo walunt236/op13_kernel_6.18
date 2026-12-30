@@ -13,14 +13,18 @@
  *    starves order-9 2MB blocks needed by M35 Huge-Text).
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -36,6 +40,18 @@
 #define PATH_COMPACT_PROACT	"/proc/sys/vm/compaction_proactiveness"
 #define PATH_WM_BOOST		"/proc/sys/vm/watermark_boost_factor"
 #define PATH_BACKLIGHT		"/sys/class/backlight/panel0-backlight/brightness"
+#define PATH_IO_PROF_DIR	"/data/adb/chaos/io_profiles"
+
+#define APPFLOW_SYNC_MS		30000ULL
+#define APPFLOW_WARM_MS		60000ULL
+#define APPFLOW_ARM_AVAIL_KB	3200000ULL	/* >= 3.2 GiB to arm inode shield */
+#define APPFLOW_YIELD_AVAIL_KB	2400000ULL	/* < 2.4 GiB auto-yield (0 OOM risk) */
+#define APPFLOW_WARM_AVAIL_KB	4000000ULL	/* >= 4.0 GiB to idle pre-warm evicted .odex */
+#define APPFLOW_MAX_FILE_BYTES	(128ULL * 1024 * 1024)
+#define APPFLOW_MIN_FILE_BYTES	(64ULL * 1024)
+#define APPFLOW_BUDGET_BYTES	(384ULL * 1024 * 1024)
+#define APPFLOW_WARM_BUDGET	(8ULL * 1024 * 1024)	/* <= 8 MiB per 60s idle pre-warm */
+#define APPFLOW_WARM_WIN_BYTES	(2ULL * 1024 * 1024)	/* 2 MiB mincore check window */
 
 static volatile sig_atomic_t g_stop;
 
@@ -327,8 +343,8 @@ static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
 	uint64_t d_f64 = g->inited && f64 >= g->prev_64k_fb ? (f64 - g->prev_64k_fb) : 0;
 	uint64_t d_64tot = d_a64 + d_f64;
 
-	bool fb_high = d_64tot >= 16 && (d_f64 * 100ULL >= d_64tot * 8ULL);
-	bool fb_low = d_64tot == 0 || (d_f64 * 100ULL < d_64tot * 4ULL);
+	bool fb_high = d_64tot >= 64 && (d_f64 * 100ULL >= d_64tot * 15ULL);
+	bool fb_low = d_64tot == 0 || (d_f64 * 100ULL < d_64tot * 6ULL);
 	/* Trigger STRESSED strictly on real compaction/allocation/fallback stress.
 	 * Transient mov_o2/mov_o4 dips under 16kB=always with zero stalls are normal
 	 * buddy turnover and must NOT disable proactive compaction (which self-deadlocks). */
@@ -358,12 +374,367 @@ static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
 	g->prev_allocstall = astall;
 	g->prev_64k_alloc = a64;
 	g->prev_64k_fb = f64;
+}
 
+/* M37 Mobile AppFlow (MobiCom '26): launch-critical .odex/.so inode shield + idle pre-warm. */
+struct appflow_entry {
+	struct ce_inode_key key;
+	uint64_t size;
+	char path[256];
+};
+
+struct appflow_ctl {
+	bool armed;
+	uint64_t last_sync_ms;
+	uint64_t last_warm_ms;
+	uint64_t total_bytes;
+	uint64_t warmed_bytes;
+	int count;
+	struct appflow_entry entries[CE_APPFLOW_MAP_MAX];
+};
+
+static uint64_t read_mem_available_kb(void)
+{
+	FILE *f = fopen("/proc/meminfo", "r");
+	char line[128];
+	uint64_t kb = 0;
+
+	if (!f)
+		return 0;
+	while (fgets(line, sizeof(line), f)) {
+		if (strncmp(line, "MemAvailable:", 13) == 0) {
+			kb = strtoull(line + 13, NULL, 10);
+			break;
+		}
+	}
+	fclose(f);
+	return kb;
+}
+
+static bool appflow_is_code_path(const char *p)
+{
+	size_t n;
+
+	if (!p || p[0] != '/')
+		return false;
+	n = strlen(p);
+	if (n < 5 || n >= 255)
+		return false;
+	if (strstr(p, " (deleted)"))
+		return false;
+	/* Only launch-critical executable code (.odex/.oat/.dex/.so), never video/cache/.vdex. */
+	if (n >= 5 && strcmp(p + n - 5, ".odex") == 0)
+		return true;
+	if (n >= 4 && strcmp(p + n - 4, ".oat") == 0)
+		return true;
+	if (n >= 4 && strcmp(p + n - 4, ".dex") == 0 && strstr(p, "dalvik-cache"))
+		return true;
+	if (n >= 3 && strcmp(p + n - 3, ".so") == 0 && strncmp(p, "/data/app/", 10) == 0)
+		return true;
+	return false;
+}
+
+static void appflow_try_add(struct appflow_entry *dst, int *cnt, uint64_t *budget_used,
+			    const char *path)
+{
+	struct stat st;
+	struct ce_inode_key key;
+
+	if (*cnt >= CE_APPFLOW_MAP_MAX || !appflow_is_code_path(path))
+		return;
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
+		return;
+	uint64_t sz = (uint64_t)st.st_size;
+	if (sz < APPFLOW_MIN_FILE_BYTES || sz > APPFLOW_MAX_FILE_BYTES)
+		return;
+	if (*budget_used + sz > APPFLOW_BUDGET_BYTES)
+		return;
+
+	/* Kernel cache_ext_fill_ctx uses sb->s_dev = MKDEV(major, minor) = (maj << 20) | min. */
+	key.ino = (uint64_t)st.st_ino;
+	key.dev = ((uint32_t)major(st.st_dev) << 20) | ((uint32_t)minor(st.st_dev) & 0xFFFFFU);
+	key.pad = 0;
+
+	for (int i = 0; i < *cnt; i++) {
+		if (dst[i].key.ino == key.ino && dst[i].key.dev == key.dev)
+			return;
+	}
+
+	struct appflow_entry *e = &dst[*cnt];
+	e->key = key;
+	e->size = sz;
+	snprintf(e->path, sizeof(e->path), "%s", path);
+	(*cnt)++;
+	*budget_used += sz;
+}
+
+static void appflow_scan_top_app_maps(struct appflow_entry *dst, int *cnt, uint64_t *budget_used)
+{
+	FILE *f = fopen("/dev/cpuset/top-app/cgroup.procs", "r");
+	char line[256];
+
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f) && *cnt < CE_APPFLOW_MAP_MAX) {
+		int pid = atoi(line);
+		char mpath[64];
+		FILE *mf;
+
+		if (pid <= 1)
+			continue;
+		snprintf(mpath, sizeof(mpath), "/proc/%d/maps", pid);
+		mf = fopen(mpath, "r");
+		if (!mf)
+			continue;
+		char mline[512];
+		while (fgets(mline, sizeof(mline), mf) && *cnt < CE_APPFLOW_MAP_MAX) {
+			char *slash = strchr(mline, '/');
+			if (!slash)
+				continue;
+			size_t len = strlen(slash);
+			while (len > 0 && (slash[len - 1] == '\n' || slash[len - 1] == '\r'))
+				slash[--len] = '\0';
+			if (strncmp(slash, "/data/app/", 10) == 0 ||
+			    strncmp(slash, "/data/dalvik-cache/", 19) == 0)
+				appflow_try_add(dst, cnt, budget_used, slash);
+		}
+		fclose(mf);
+	}
+	fclose(f);
+}
+
+static void appflow_scan_hot_app_odex(struct appflow_entry *dst, int *cnt, uint64_t *budget_used)
+{
+	static const char *const hot_pkgs[] = {
+		"com.tencent.mm-",
+		"com.eg.android.AlipayGphone-",
+		"com.ss.android.ugc.aweme-",
+		"tv.danmaku.bili-",
+		"com.tencent.mobileqq-",
+		"com.xingin.xhs-",
+		"com.kurogame.mingchao-",
+		"com.taobao.taobao-",
+		"com.jingdong.app.mall-",
+		"com.android.chrome-",
+	};
+	DIR *d1 = opendir("/data/app");
+	struct dirent *e1;
+
+	if (!d1)
+		return;
+	while ((e1 = readdir(d1)) != NULL && *cnt < CE_APPFLOW_MAP_MAX) {
+		if (e1->d_name[0] == '.')
+			continue;
+		char sub[256];
+		snprintf(sub, sizeof(sub), "/data/app/%s", e1->d_name);
+		DIR *d2 = opendir(sub);
+		struct dirent *e2;
+		if (!d2)
+			continue;
+		while ((e2 = readdir(d2)) != NULL && *cnt < CE_APPFLOW_MAP_MAX) {
+			bool hit = false;
+			for (size_t i = 0; i < sizeof(hot_pkgs) / sizeof(hot_pkgs[0]); i++) {
+				if (strncmp(e2->d_name, hot_pkgs[i], strlen(hot_pkgs[i])) == 0) {
+					hit = true;
+					break;
+				}
+			}
+			if (!hit)
+				continue;
+			char odex[384];
+			snprintf(odex, sizeof(odex), "%s/%s/oat/arm64/base.odex", sub, e2->d_name);
+			appflow_try_add(dst, cnt, budget_used, odex);
+		}
+		closedir(d2);
+	}
+	closedir(d1);
+}
+
+struct prof_item {
+	time_t mtime;
+	char path[320];
+};
+
+static int cmp_prof_desc(const void *a, const void *b)
+{
+	const struct prof_item *pa = a;
+	const struct prof_item *pb = b;
+	if (pb->mtime > pa->mtime)
+		return 1;
+	if (pb->mtime < pa->mtime)
+		return -1;
+	return 0;
+}
+
+static void appflow_scan_io_profiles(struct appflow_entry *dst, int *cnt, uint64_t *budget_used)
+{
+	DIR *d = opendir(PATH_IO_PROF_DIR);
+	struct dirent *ent;
+	struct prof_item items[128];
+	int nitems = 0;
+
+	if (!d)
+		return;
+	while ((ent = readdir(d)) != NULL && nitems < 128) {
+		size_t nl = strlen(ent->d_name);
+		if (nl < 6 || strcmp(ent->d_name + nl - 5, ".prof") != 0)
+			continue;
+		struct stat st;
+		snprintf(items[nitems].path, sizeof(items[nitems].path), "%s/%s",
+			 PATH_IO_PROF_DIR, ent->d_name);
+		if (stat(items[nitems].path, &st) == 0 && S_ISREG(st.st_mode)) {
+			items[nitems].mtime = st.st_mtime;
+			nitems++;
+		}
+	}
+	closedir(d);
+
+	qsort(items, (size_t)nitems, sizeof(items[0]), cmp_prof_desc);
+	int lim = nitems < 20 ? nitems : 20;
+	for (int i = 0; i < lim && *cnt < CE_APPFLOW_MAP_MAX; i++) {
+		FILE *f = fopen(items[i].path, "r");
+		char line[512];
+		if (!f)
+			continue;
+		while (fgets(line, sizeof(line), f) && *cnt < CE_APPFLOW_MAP_MAX) {
+			if (line[0] == '#' || line[0] == '\n')
+				continue;
+			char *slash = strchr(line, '/');
+			if (!slash)
+				continue;
+			size_t len = strlen(slash);
+			while (len > 0 && (slash[len - 1] == '\n' || slash[len - 1] == '\r'))
+				slash[--len] = '\0';
+			appflow_try_add(dst, cnt, budget_used, slash);
+		}
+		fclose(f);
+	}
+}
+
+static void appflow_clear_map(struct appflow_ctl *af, int af_fd)
+{
+	for (int i = 0; i < af->count; i++)
+		bpf_map_delete_elem(af_fd, &af->entries[i].key);
+	af->count = 0;
+	af->total_bytes = 0;
+	af->armed = false;
+}
+
+static void appflow_idle_prewarm(struct appflow_ctl *af, uint64_t avail_kb)
+{
+	uint64_t budget = APPFLOW_WARM_BUDGET;
+	long pg = sysconf(_SC_PAGESIZE);
+
+	if (pg <= 0 || avail_kb < APPFLOW_WARM_AVAIL_KB)
+		return;
+
+	for (int i = 0; i < af->count && budget > 0; i++) {
+		const char *p = af->entries[i].path;
+		size_t nl = strlen(p);
+		/* Focus idle pre-warm on .odex/.oat files (largest cold-launch stall contributors). */
+		if (nl < 5 || (strcmp(p + nl - 5, ".odex") != 0 && strcmp(p + nl - 4, ".oat") != 0))
+			continue;
+		int fd = open(p, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		uint64_t sz = af->entries[i].size;
+		uint64_t cap = sz < (16ULL * 1024 * 1024) ? sz : (16ULL * 1024 * 1024);
+		for (uint64_t off = 0; off < cap && budget > 0; off += APPFLOW_WARM_WIN_BYTES) {
+			size_t win = (size_t)((cap - off) < APPFLOW_WARM_WIN_BYTES
+					      ? (cap - off) : APPFLOW_WARM_WIN_BYTES);
+			size_t npg = (win + (size_t)pg - 1) / (size_t)pg;
+			void *map = mmap(NULL, win, PROT_READ, MAP_SHARED, fd, (off_t)off);
+			if (map == MAP_FAILED)
+				break;
+			unsigned char vec[512];
+			size_t miss = 0;
+			if (npg <= sizeof(vec) && mincore(map, win, vec) == 0) {
+				for (size_t k = 0; k < npg; k++) {
+					if ((vec[k] & 1) == 0)
+						miss++;
+				}
+			}
+			munmap(map, win);
+			/* Only issue fadvise if >= 25% of the 2 MiB window was evicted. */
+			if (miss * 4 >= npg) {
+				if (posix_fadvise(fd, (off_t)off, (off_t)win, POSIX_FADV_WILLNEED) == 0) {
+					af->warmed_bytes += win;
+					budget = win >= budget ? 0 : budget - win;
+				}
+			}
+		}
+		close(fd);
+	}
+}
+
+static void appflow_step(struct appflow_ctl *af, int af_fd, bool screen_on, bool mm_stressed,
+			 bool force_now)
+{
+	uint64_t now = mono_ms();
+
+	if (af_fd < 0)
+		return;
+	if (!force_now && af->last_sync_ms != 0 && now - af->last_sync_ms < APPFLOW_SYNC_MS)
+		return;
+	af->last_sync_ms = now;
+
+	uint64_t avail_kb = read_mem_available_kb();
+	bool want_armed = af->armed ? (avail_kb >= APPFLOW_YIELD_AVAIL_KB)
+				    : (avail_kb >= APPFLOW_ARM_AVAIL_KB);
+	if (!want_armed) {
+		if (af->armed || af->count > 0)
+			appflow_clear_map(af, af_fd);
+		return;
+	}
+
+	struct appflow_entry next[CE_APPFLOW_MAP_MAX];
+	int next_cnt = 0;
+	uint64_t next_bytes = 0;
+
+	/* Priority order: live foreground apps -> installed daily top-apps .odex -> recent io_profiles. */
+	appflow_scan_top_app_maps(next, &next_cnt, &next_bytes);
+	appflow_scan_hot_app_odex(next, &next_cnt, &next_bytes);
+	appflow_scan_io_profiles(next, &next_cnt, &next_bytes);
+
+	/* Delete stale inodes no longer in the top budget set. */
+	for (int i = 0; i < af->count; i++) {
+		bool keep = false;
+		for (int j = 0; j < next_cnt; j++) {
+			if (af->entries[i].key.ino == next[j].key.ino &&
+			    af->entries[i].key.dev == next[j].key.dev) {
+				keep = true;
+				break;
+			}
+		}
+		if (!keep)
+			bpf_map_delete_elem(af_fd, &af->entries[i].key);
+	}
+
+	uint32_t one = 1;
+	for (int j = 0; j < next_cnt; j++)
+		bpf_map_update_elem(af_fd, &next[j].key, &one, BPF_ANY);
+
+	memcpy(af->entries, next, (size_t)next_cnt * sizeof(next[0]));
+	af->count = next_cnt;
+	af->total_bytes = next_bytes;
+	af->armed = (next_cnt > 0);
+
+	if (screen_on && !mm_stressed && af->armed &&
+	    (af->last_warm_ms == 0 || now - af->last_warm_ms >= APPFLOW_WARM_MS)) {
+		af->last_warm_ms = now;
+		appflow_idle_prewarm(af, avail_kb);
+	}
+}
+
+static void write_m13_status(const struct m13_mm_gov *g, const struct appflow_ctl *af,
+			     uint32_t mov_o2, uint32_t mov_o4, uint64_t d_cfail,
+			     uint64_t d_cscan, uint64_t d_astall)
+{
 	mkdir("/data/adb/chaos", 0755);
 	FILE *sf = fopen(CE_M13_STATUS_PATH ".tmp", "w");
 	if (sf) {
 		fprintf(sf,
-			"state=%s mov_o2=%u mov_o4=%u 64k=%s proact=%u d_cfail=%llu d_cscan=%llu d_astall=%llu demote=%llu promote=%llu\n",
+			"state=%s mov_o2=%u mov_o4=%u 64k=%s proact=%u d_cfail=%llu d_cscan=%llu d_astall=%llu demote=%llu promote=%llu appflow=%s inodes=%d mb=%llu warmed_mb=%llu\n",
 			g->stressed ? "STRESSED" : "HEALTHY",
 			mov_o2, mov_o4,
 			g->stressed ? "madvise" : "always",
@@ -372,7 +743,11 @@ static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
 			(unsigned long long)d_cscan,
 			(unsigned long long)d_astall,
 			(unsigned long long)g->demotions,
-			(unsigned long long)g->promotions);
+			(unsigned long long)g->promotions,
+			af->armed ? "on" : "yield",
+			af->count,
+			(unsigned long long)(af->total_bytes / (1024ULL * 1024ULL)),
+			(unsigned long long)(af->warmed_bytes / (1024ULL * 1024ULL)));
 		fclose(sf);
 		rename(CE_M13_STATUS_PATH ".tmp", CE_M13_STATUS_PATH);
 	}
@@ -443,10 +818,11 @@ static void print_status(void)
 			sum.reclaim_anon += percpu[i].reclaim_anon;
 			sum.reclaim_default += percpu[i].reclaim_default;
 			sum.evict_refault_budget_skip += percpu[i].evict_refault_budget_skip;
+			sum.evict_protect_appflow += percpu[i].evict_protect_appflow;
 		}
 		printf("=== BPF policy breakdown ===\n"
 		       "evict_total=%llu default=%llu refault_budget_skip=%llu\n"
-		       "protect: t0=%llu coldstart=%llu refault=%llu fg=%llu exec=%llu hot=%llu\n"
+		       "protect: t0=%llu coldstart=%llu appflow=%llu refault=%llu fg=%llu exec=%llu hot=%llu\n"
 		       "evict:   stream=%llu cold_large=%llu\n"
 		       "added:   total=%llu refault=%llu\n"
 		       "reclaim: total=%llu file=%llu anon=%llu default=%llu\n",
@@ -455,6 +831,7 @@ static void print_status(void)
 		       (unsigned long long)sum.evict_refault_budget_skip,
 		       (unsigned long long)sum.evict_protect_t0,
 		       (unsigned long long)sum.evict_protect_coldstart,
+		       (unsigned long long)sum.evict_protect_appflow,
 		       (unsigned long long)sum.evict_protect_refault,
 		       (unsigned long long)sum.evict_protect_fg,
 		       (unsigned long long)sum.evict_protect_exec,
@@ -477,6 +854,7 @@ static void cleanup_pins(void)
 	unlink(CE_PIN_LINK);
 	unlink(CE_PIN_CFG);
 	unlink(CE_PIN_FG_UIDS);
+	unlink(CE_PIN_APPFLOW);
 	unlink(CE_PIN_STATS);
 }
 
@@ -512,7 +890,7 @@ int main(int argc, char **argv)
 		.enable_protect = 1,
 		.enable_evict = 1,
 		.enable_reclaim = 1,
-		.refault_max_pages = 16384,
+		.refault_max_pages = 32768,
 		.min_protect_prio = 9,
 	};
 	uint32_t zero = 0;
@@ -535,20 +913,32 @@ int main(int argc, char **argv)
 	bpf_link__pin(link, CE_PIN_LINK);
 	bpf_map__pin(skel->maps.cfg_map, CE_PIN_CFG);
 	bpf_map__pin(skel->maps.fg_uids, CE_PIN_FG_UIDS);
+	bpf_map__pin(skel->maps.appflow_inodes, CE_PIN_APPFLOW);
 	bpf_map__pin(skel->maps.stats_map, CE_PIN_STATS);
 
-	fprintf(stderr, "cache_extd (M13): attached op13_smart_cache (pid=%d)\n", getpid());
+	fprintf(stderr, "cache_extd (M13+M37 AppFlow): attached op13_smart_cache (pid=%d)\n", getpid());
 
 	uint32_t prev_uids[CE_FG_UID_MAX] = { 0 };
 	int prev_cnt = 0;
 	int fg_fd = bpf_map__fd(skel->maps.fg_uids);
+	int af_fd = bpf_map__fd(skel->maps.appflow_inodes);
 	struct m13_mm_gov mm_gov = { 0 };
+	struct appflow_ctl appflow = { 0 };
 
 	while (!g_stop) {
 		bool scr_on = screen_is_on();
+		uint64_t prev_cf = mm_gov.prev_compact_fail;
+		uint64_t prev_cs = mm_gov.prev_compact_scan;
+		uint64_t prev_as = mm_gov.prev_allocstall;
+		bool had_init = mm_gov.inited;
 
 		sync_top_app_uids(fg_fd, prev_uids, &prev_cnt);
 		m13_step_mm_gov(&mm_gov, once);
+		appflow_step(&appflow, af_fd, scr_on, mm_gov.stressed, once);
+		write_m13_status(&mm_gov, &appflow, 0, 0,
+				 had_init && mm_gov.prev_compact_fail >= prev_cf ? mm_gov.prev_compact_fail - prev_cf : 0,
+				 had_init && mm_gov.prev_compact_scan >= prev_cs ? mm_gov.prev_compact_scan - prev_cs : 0,
+				 had_init && mm_gov.prev_allocstall >= prev_as ? mm_gov.prev_allocstall - prev_as : 0);
 		if (once) {
 			print_status();
 			break;
@@ -556,6 +946,8 @@ int main(int argc, char **argv)
 		/* Adaptive cadence: 1s screen-on / 4s screen-off (4x-16x fewer wakeups). */
 		usleep(scr_on ? 1000000U : 4000000U);
 	}
+
+	appflow_clear_map(&appflow, af_fd);
 
 	cleanup_pins();
 	bpf_link__destroy(link);

@@ -1,0 +1,402 @@
+From: whats_up <123578293+walunt236@users.noreply.github.com>
+Subject: [PATCH] arm64: M39 Xkernel (OSDI '26) single-insn atomic dynamic perf-consts
+
+Implements principled in-situ performance constant hot-patching (inspired by
+Xkernel, OSDI 2026) tailored for ARM64 SMP without reboot, branches, or
+memory loads:
+
+- Introduces xconst_u16(sym, defval) in include/linux/chaos_xconst.h emitting
+  a single 32-bit ARM64 `movz wN, #imm16` instruction (architecturally atomic
+  under ARM64 Concurrent Modification and Execution of Instructions).
+- Places PC-relative relocation tables in permanent RO_DATA via
+  XKERNEL_CONST_VARIABLES in vmlinux.lds.S (never freed post-init), patched
+  under mutex + cpus_read_lock() + opcode check + kick_all_cpus_sync().
+- Wires 3 hot-path perf-consts into /proc/chaos_xconst with 1-write MPC
+  regime presets (idle|ui|game|memwall): ce_max_batch_protect,
+  ce_min_protect_prio, and pact_batch_cap.
+- Raises CS_CE_REFAULT_MAX_PAGES in chaos_synth.c from 16384 (64MB) to
+  32768 (128MB) to cover large .odex files alongside M37 AppFlow.
+
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 64e12eb..2a2c1e1 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -75,9 +75,11 @@ obj-$(CONFIG_ARM64_PTR_AUTH)		+= pointer_auth.o
+ obj-$(CONFIG_ARM64_MTE)			+= mte.o
+ obj-y					+= chaos_synth_map.o
+ obj-y					+= chaos_superblock.o
++obj-y					+= chaos_xconst.o
+ PGO_PROFILE_chaos_synth.o		:= n
+ PGO_PROFILE_chaos_synth_map.o		:= n
+ PGO_PROFILE_chaos_superblock.o		:= n
++PGO_PROFILE_chaos_xconst.o		:= n
+ obj-$(CONFIG_SCHED_CLASS_EXT)		+= chaos_synth.o
+ obj-y					+= vdso-wrap.o
+ obj-$(CONFIG_COMPAT_VDSO)		+= vdso32-wrap.o
+diff --git a/arch/arm64/kernel/chaos_synth.c b/arch/arm64/kernel/chaos_synth.c
+index 555e9c7..3cfb27a 100644
+--- a/arch/arm64/kernel/chaos_synth.c
++++ b/arch/arm64/kernel/chaos_synth.c
+@@ -77,7 +77,7 @@
+ #define CS_CE_F_NO_EVICT_MASK	(CS_CE_F_EXEC | CS_CE_F_MAPPED | CS_CE_F_DIRTY | CS_CE_F_EROFS)
+ #define CS_CE_MIN_PRIO		9U
+ #define CS_CE_FG_MIN_PRIO	7U
+-#define CS_CE_REFAULT_MAX_PAGES	16384U
++#define CS_CE_REFAULT_MAX_PAGES	32768U
+ 
+ chaos_synth_t0_fn_t __rcu chaos_synth_t0_fn;
+ EXPORT_SYMBOL_GPL(chaos_synth_t0_fn);
+@@ -1506,8 +1506,8 @@ static bool cs_selftest_ce(chaos_synth_ce_fn_t fn, const struct cs_ce_snapshot *
+ 		{ CS_CE_F_EROFS | CS_CE_F_MAPPED, 10, 1, 0, 0, 500 },
+ 		{ CS_CE_F_EROFS | CS_CE_F_MAPPED, 10, 0, 1, 0, 500 },
+ 		{ CS_CE_F_EROFS | CS_CE_F_MAPPED | CS_CE_F_WORKINGSET, 10, 0, 0, 0, 500 },
+-		{ CS_CE_F_EROFS | CS_CE_F_MAPPED, 10, 0, 0, 0, 16384 },
+-		{ CS_CE_F_EROFS | CS_CE_F_MAPPED, 10, 0, 0, 0, 16385 },
++		{ CS_CE_F_EROFS | CS_CE_F_MAPPED, 10, 0, 0, 0, 32768 },
++		{ CS_CE_F_EROFS | CS_CE_F_MAPPED, 10, 0, 0, 0, 32769 },
+ 		{ CS_CE_F_EXEC | CS_CE_F_MAPPED, 11, 0, 2, 0, 200 },
+ 		{ CS_CE_F_EROFS, 11, 0, 0, 0, 30000 },
+ 		{ CS_CE_F_EROFS, 11, 0, 0, 0, 50 },
+diff --git a/arch/arm64/kernel/chaos_xconst.c b/arch/arm64/kernel/chaos_xconst.c
+new file mode 100644
+index 0000000..13b0bad
+--- /dev/null
++++ b/arch/arm64/kernel/chaos_xconst.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * chaos_xconst.c - M39 Xkernel (OSDI '26) Dynamic In-Situ perf-consts Engine.
++ *
++ * Patches single-instruction ARM64 `movz wN, #imm16` kernel performance
++ * constants live across SMP without reboot, branches, or memory loads.
++ * Relocation tables reside permanently in RO_DATA (never freed post-init).
++ */
++#include <linux/atomic.h>
++#include <linux/chaos_xconst.h>
++#include <linux/cpu.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/smp.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <asm/byteorder.h>
++#include <asm/text-patching.h>
++
++/* ARM64 32-bit MOVZ wN, #imm16 (hw=00): sf=0, opc=10, 100101, hw=00 -> 0x52800000 */
++#define ARM64_MOVZ_W_MASK	0xffe00000U
++#define ARM64_MOVZ_W_OP		0x52800000U
++#define ARM64_MOVZ_IMM16_MASK	0xffe0001fU
++
++struct xconst_desc {
++	const char *name;
++	s32 *start;
++	s32 *stop;
++	u16 cur_val;
++	u16 def_val;
++	u16 min_val;
++	u16 max_val;
++};
++
++#define DECLARE_XCONST_BOUNDS(sym) \
++	extern s32 __start_xconst_u16_##sym[]; \
++	extern s32 __stop_xconst_u16_##sym[]
++
++DECLARE_XCONST_BOUNDS(ce_max_batch_protect);
++DECLARE_XCONST_BOUNDS(ce_min_protect_prio);
++DECLARE_XCONST_BOUNDS(pact_batch_cap);
++
++static struct xconst_desc xconst_table[] = {
++	{
++		.name = "ce_max_batch_protect",
++		.start = __start_xconst_u16_ce_max_batch_protect,
++		.stop = __stop_xconst_u16_ce_max_batch_protect,
++		.cur_val = 24,
++		.def_val = 24,
++		.min_val = 8,
++		.max_val = 96,
++	},
++	{
++		.name = "ce_min_protect_prio",
++		.start = __start_xconst_u16_ce_min_protect_prio,
++		.stop = __stop_xconst_u16_ce_min_protect_prio,
++		.cur_val = 5,
++		.def_val = 5,
++		.min_val = 3,
++		.max_val = 8,
++	},
++	{
++		.name = "pact_batch_cap",
++		.start = __start_xconst_u16_pact_batch_cap,
++		.stop = __stop_xconst_u16_pact_batch_cap,
++		.cur_val = 8,
++		.def_val = 8,
++		.min_val = 2,
++		.max_val = 32,
++	},
++};
++
++static DEFINE_MUTEX(xconst_lock);
++static atomic64_t xconst_patch_count = ATOMIC64_INIT(0);
++static char xconst_last_regime[16] = "boot";
++
++static int xconst_patch_one_locked(struct xconst_desc *d, u16 val)
++{
++	s32 *p;
++	unsigned int patched = 0;
++
++	if (val < d->min_val || val > d->max_val)
++		return -ERANGE;
++	if (d->cur_val == val)
++		return 0;
++
++	for (p = d->start; p < d->stop; p++) {
++		__le32 *where = (__le32 *)((void *)p + *p);
++		u32 insn = le32_to_cpu(*where);
++
++		if ((insn & ARM64_MOVZ_W_MASK) != ARM64_MOVZ_W_OP)
++			return -EFAULT;
++	}
++
++	cpus_read_lock();
++	for (p = d->start; p < d->stop; p++) {
++		__le32 *where = (__le32 *)((void *)p + *p);
++		u32 insn = le32_to_cpu(*where);
++
++		insn = (insn & ARM64_MOVZ_IMM16_MASK) | ((u32)val << 5);
++		aarch64_insn_patch_text_nosync(where, insn);
++		patched++;
++	}
++	if (patched > 0)
++		kick_all_cpus_sync();
++	cpus_read_unlock();
++
++	d->cur_val = val;
++	if (patched > 0)
++		atomic64_inc(&xconst_patch_count);
++	return 0;
++}
++
++static int xconst_apply_regime_locked(const char *regime)
++{
++	u16 ce_batch, ce_prio, pact_cap;
++	int rc;
++
++	if (!strcmp(regime, "idle")) {
++		ce_batch = 16;
++		ce_prio = 6;
++		pact_cap = 4;
++	} else if (!strcmp(regime, "ui")) {
++		ce_batch = 32;
++		ce_prio = 5;
++		pact_cap = 8;
++	} else if (!strcmp(regime, "game")) {
++		ce_batch = 48;
++		ce_prio = 5;
++		pact_cap = 12;
++	} else if (!strcmp(regime, "memwall")) {
++		ce_batch = 24;
++		ce_prio = 5;
++		pact_cap = 16;
++	} else {
++		return -EINVAL;
++	}
++
++	rc = xconst_patch_one_locked(&xconst_table[0], ce_batch);
++	if (rc)
++		return rc;
++	rc = xconst_patch_one_locked(&xconst_table[1], ce_prio);
++	if (rc)
++		return rc;
++	rc = xconst_patch_one_locked(&xconst_table[2], pact_cap);
++	if (rc)
++		return rc;
++	strscpy(xconst_last_regime, regime, sizeof(xconst_last_regime));
++	return 0;
++}
++
++static int xconst_proc_show(struct seq_file *m, void *v)
++{
++	size_t i;
++
++	mutex_lock(&xconst_lock);
++	seq_printf(m, "enable=1 regime=%s patches=%lld knobs=%zu\n",
++		   xconst_last_regime,
++		   (long long)atomic64_read(&xconst_patch_count),
++		   ARRAY_SIZE(xconst_table));
++	for (i = 0; i < ARRAY_SIZE(xconst_table); i++) {
++		struct xconst_desc *d = &xconst_table[i];
++		ptrdiff_t sites = d->stop - d->start;
++
++		seq_printf(m, "%-22s val=%u def=%u range=%u..%u sites=%td\n",
++			   d->name, d->cur_val, d->def_val,
++			   d->min_val, d->max_val, sites);
++	}
++	mutex_unlock(&xconst_lock);
++	return 0;
++}
++
++static int xconst_proc_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, xconst_proc_show, NULL);
++}
++
++static ssize_t xconst_proc_write(struct file *file, const char __user *ubuf,
++				 size_t count, loff_t *ppos)
++{
++	char kbuf[128], key[40], arg[40];
++	size_t i;
++	int rc = -EINVAL;
++
++	if (!count || count >= sizeof(kbuf))
++		return -EINVAL;
++	if (copy_from_user(kbuf, ubuf, count))
++		return -EFAULT;
++	kbuf[count] = '\0';
++
++	if (sscanf(kbuf, "%39s %39s", key, arg) != 2)
++		return -EINVAL;
++
++	mutex_lock(&xconst_lock);
++	if (!strcmp(key, "regime")) {
++		rc = xconst_apply_regime_locked(arg);
++	} else {
++		u16 val;
++
++		if (kstrtou16(arg, 0, &val) == 0) {
++			for (i = 0; i < ARRAY_SIZE(xconst_table); i++) {
++				if (!strcmp(key, xconst_table[i].name)) {
++					rc = xconst_patch_one_locked(&xconst_table[i], val);
++					break;
++				}
++			}
++		}
++	}
++	mutex_unlock(&xconst_lock);
++	return rc ? rc : count;
++}
++
++static const struct proc_ops xconst_proc_ops = {
++	.proc_open	= xconst_proc_open,
++	.proc_read	= seq_read,
++	.proc_write	= xconst_proc_write,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++};
++
++static int __init chaos_xconst_init(void)
++{
++	proc_create("chaos_xconst", 0644, NULL, &xconst_proc_ops);
++	return 0;
++}
++late_initcall(chaos_xconst_init);
+diff --git a/arch/arm64/kernel/vmlinux.lds.S b/arch/arm64/kernel/vmlinux.lds.S
+index 95ba101..3ddf458 100644
+--- a/arch/arm64/kernel/vmlinux.lds.S
++++ b/arch/arm64/kernel/vmlinux.lds.S
+@@ -215,6 +215,8 @@ SECTIONS
+ 	/* everything from this point to __init_begin will be marked RO NX */
+ 	RO_DATA(PAGE_SIZE)
+ 
++	XKERNEL_CONST_VARIABLES
++
+ #ifdef CONFIG_PGO_CLANG
+ 	PGO_RODATA(8)
+ #endif
+diff --git a/include/asm-generic/vmlinux.lds.h b/include/asm-generic/vmlinux.lds.h
+index 29071eb..7cbacbc 100644
+--- a/include/asm-generic/vmlinux.lds.h
++++ b/include/asm-generic/vmlinux.lds.h
+@@ -975,6 +975,13 @@
+ 		RUNTIME_CONST(ptr, ip_tstamps)				\
+ 		RUNTIME_CONST(u32, ip_idents_mask)
+ 
++#define XKERNEL_CONST(x) NAMED_SECTION(xconst_u16_##x)
++
++#define XKERNEL_CONST_VARIABLES						\
++		XKERNEL_CONST(ce_max_batch_protect)			\
++		XKERNEL_CONST(ce_min_protect_prio)			\
++		XKERNEL_CONST(pact_batch_cap)
++
+ /* Alignment must be consistent with (kunit_suite *) in include/kunit/test.h */
+ #define KUNIT_TABLE()							\
+ 		. = ALIGN(8);						\
+diff --git a/include/linux/chaos_xconst.h b/include/linux/chaos_xconst.h
+new file mode 100644
+index 0000000..d6777f0
+--- /dev/null
++++ b/include/linux/chaos_xconst.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_CHAOS_XCONST_H
++#define _LINUX_CHAOS_XCONST_H
++
++#include <linux/stringify.h>
++#include <linux/types.h>
++
++/*
++ * Single-instruction atomic ARM64 dynamic constant (`movz wN, #imm16`).
++ * Zero memory loads, zero branches, and tear-free under SMP live patching.
++ * Relocation table is stored in permanent RO_DATA (never freed post-init).
++ */
++#if defined(CONFIG_ARM64) && !defined(MODULE)
++#define xconst_u16(sym, defval) ({					\
++	u32 __xret;							\
++	asm_inline("1:\t"						\
++		"movz %w0, #" __stringify(defval) "\n\t"		\
++		".pushsection xconst_u16_" #sym ",\"a\"\n\t"		\
++		".long 1b - .\n\t"					\
++		".popsection"						\
++		: "=r" (__xret));					\
++	__xret; })
++#else
++#define xconst_u16(sym, defval) ((u32)(defval))
++#endif
++
++#endif /* _LINUX_CHAOS_XCONST_H */
+diff --git a/mm/cache_ext.c b/mm/cache_ext.c
+index ce30a32..b20a039 100644
+--- a/mm/cache_ext.c
++++ b/mm/cache_ext.c
+@@ -11,6 +11,7 @@
+ #include <linux/btf.h>
+ #include <linux/cache_ext.h>
+ #include <linux/chaos_soc.h>
++#include <linux/chaos_xconst.h>
+ #include <linux/chaos_synth.h>
+ #include <linux/coldstart_prefetch.h>
+ #include <linux/cred.h>
+@@ -221,8 +222,8 @@ int __cache_ext_eval_evict(struct folio *folio, int tier, int refs,
+ 	}
+ 
+ 	if (verdict == CACHE_EXT_PROTECT) {
+-		if (sc_priority <= CACHE_EXT_MIN_PROTECT_PRIO ||
+-		    batch_protected >= CACHE_EXT_MAX_BATCH_PROTECT) {
++		if (sc_priority <= (int)xconst_u16(ce_min_protect_prio, 5) ||
++		    batch_protected >= (int)xconst_u16(ce_max_batch_protect, 24)) {
+ 			pcpu->evict_capped++;
+ 			verdict = CACHE_EXT_DEFAULT;
+ 		} else {
+diff --git a/mm/memcomp.c b/mm/memcomp.c
+index 95aec61..487f22e 100644
+--- a/mm/memcomp.c
++++ b/mm/memcomp.c
+@@ -38,6 +38,7 @@
+ #include <linux/list.h>
+ #include <linux/log2.h>
+ #include <linux/chaos_soc.h>
++#include <linux/chaos_xconst.h>
+ #include <linux/memcomp.h>
+ #include <linux/mempolicy.h>
+ #include <linux/mm.h>
+@@ -4379,7 +4380,7 @@ bool memcomp_pact_should_spare(struct folio *folio, int sc_priority,
+ 	if (stall_pct < READ_ONCE(memcomp_pact_stall_thresh))
+ 		return false;
+ 
+-	if (*batch_spared >= MEMCOMP_PACT_BATCH_CAP) {
++	if (*batch_spared >= xconst_u16(pact_batch_cap, 8)) {
+ 		atomic64_inc(&memcomp_pact_budget_skips);
+ 		return false;
+ 	}
