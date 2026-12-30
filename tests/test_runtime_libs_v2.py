@@ -126,7 +126,30 @@ class TestRuntimeLibsV2(unittest.TestCase):
         self.assertIn('maxCpuFreq="3532800,4089600"', tc)
         self.assertIn('maxGpuFreq="980000000"', tc)
 
-    def test_08_pure_lf(self):
+    def test_08_abyssal_silicon_wq_debug_and_udp_quic_tuning(self):
+        rt_txt = RUNTIME_SH.read_text(encoding="utf-8")
+        for sym in (
+            "w /sys/class/devfreq/kgsl-busmon/sampling_interval 10000",
+            'w "$llcc_p/use_sched_boost" 1',
+            'w "$llcc_p/sched_boost_freq" 1211000',
+            "/sys/devices/virtual/workqueue/writeback/cpumask",
+            "/sys/devices/virtual/workqueue/ipa*/cpumask",
+            "/sys/devices/virtual/workqueue/rmnet_*/cpumask",
+            "w /proc/sys/net/ipv4/tcp_no_metrics_save 1",
+            "w /proc/sys/net/ipv4/udp_rmem_min 16384",
+            "w /proc/sys/net/core/gro_normal_batch 16",
+            "w /proc/sys/net/core/rmem_default 524288",
+            "w /sys/module/qca_cld3_peach_v2/parameters/qdf_log_dump_at_kernel_enable N",
+            "w /sys/module/rust_binder/parameters/debug_mask 0",
+            "w /sys/module/msm_video/parameters/msm_fw_debug 0x0",
+            "w /sys/module/msm_video/parameters/msm_vidc_debug 0x0",
+            "w /sys/module/oplus_chg_v2/parameters/oplus_log_level 0",
+            "w /sys/module/ufcs_class/parameters/ufcs_log_level 0",
+            "w /sys/module/oplus_wireless_pen/parameters/wls_pen_log_level 0",
+        ):
+            self.assertIn(sym, rt_txt)
+
+    def test_09_pure_lf(self):
         for p in (ENV_SH, SQLITE_SH, VRS_C, VRS_H, VRS_SH, CACHE_EXTD_C, RUNTIME_SH, POST_FS_SH):
             self.assertNotIn(b"\r", p.read_bytes(), f"CRLF found in {p}")
 

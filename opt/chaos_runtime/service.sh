@@ -110,15 +110,21 @@ apply_gpu() {
   w /sys/class/kgsl/kgsl-3d0/min_pwrlevel 13
   w /sys/class/kgsl/kgsl-3d0/default_pwrlevel 13
   w /sys/class/devfreq/kgsl-busmon/min_freq 160000000
+  w /sys/class/devfreq/kgsl-busmon/sampling_interval 10000
   w /sys/class/kgsl/kgsl-3d0/idle_timer 64
   # Disable msm_drm sde_evtlog_log (0.62% of all kernel CPU cycles on every 120Hz frame).
   dbfs=$(sed -n 's/^[^ ]* \([^ ]*\) debugfs .*/\1/p' /proc/mounts | head -n 1)
   [ -n "$dbfs" ] && [ -e "$dbfs/dri/0/debug/enable" ] && w "$dbfs/dri/0/debug/enable" 0
-  # Align QTI memlat DDR/LLCC sampling with 120Hz frame cadence (8.33ms -> 8ms) and unlock
-  # hardware LLCC bwmon max_freq from artificial 806MHz cap to native 1211MHz (ABBA: +2.4-3.3% C1 BW, 0 idle cost).
+  # Align QTI memlat DDR/LLCC sampling with 120Hz frame cadence (8.33ms -> 8ms), unlock
+  # hardware LLCC bwmon max_freq (806MHz -> 1211MHz), and enable C1 Prime sched_boost parity.
   w /sys/devices/system/cpu/bus_dcvs/memlat_settings/sample_ms 8
   for llcc_max in /sys/devices/system/cpu/bus_dcvs/LLCC/*bwmon-llcc-*/max_freq; do
     [ -e "$llcc_max" ] && w "$llcc_max" 1211000
+  done
+  for llcc_p in /sys/devices/system/cpu/bus_dcvs/LLCC/*bwmon-llcc-prime; do
+    [ -d "$llcc_p" ] || continue
+    w "$llcc_p/use_sched_boost" 1
+    w "$llcc_p/sched_boost_freq" 1211000
   done
 }
 
@@ -164,6 +170,12 @@ apply_sched() {
   for irq in $(awk -F: '/synaptics_tcm_hbp|oplus_tp|goodix_ts/{gsub(/ /,"",$1); print $1}' /proc/interrupts 2>/dev/null); do
     [ -e "/proc/irq/$irq/smp_affinity_list" ] && w "/proc/irq/$irq/smp_affinity_list" "1"
   done
+  # Keep background disk writeback & IPA/rmnet packet workqueues off nohz_full C1 Prime (CPU 6-7).
+  for wq in /sys/devices/virtual/workqueue/writeback/cpumask \
+            /sys/devices/virtual/workqueue/ipa*/cpumask \
+            /sys/devices/virtual/workqueue/rmnet_*/cpumask; do
+    [ -e "$wq" ] && w "$wq" 3f
+  done
 }
 
 tune_cg() {
@@ -190,10 +202,16 @@ apply_net() {
     w /proc/sys/net/core/default_qdisc fq
   fi
   w /proc/sys/net/ipv4/tcp_slow_start_after_idle 0
+  w /proc/sys/net/ipv4/tcp_no_metrics_save 1
   # Keep passive ECN (2): active AccECN (3) adds 2x SYN timeout (~3s) on ECN-hostile cellular NATs.
   w /proc/sys/net/ipv4/tcp_ecn 2
   w /proc/sys/net/ipv4/tcp_fastopen 3
   w /proc/sys/net/ipv4/tcp_notsent_lowat 131072
+  w /proc/sys/net/ipv4/udp_rmem_min 16384
+  w /proc/sys/net/ipv4/udp_wmem_min 16384
+  w /proc/sys/net/core/rmem_default 524288
+  w /proc/sys/net/core/wmem_default 524288
+  w /proc/sys/net/core/gro_normal_batch 16
   w /proc/sys/net/core/rps_sock_flow_entries 32768
   w /proc/sys/net/ipv4/tcp_limit_output_bytes 1048576
   for rq in /sys/class/net/wlan0/queues/rx-*; do
@@ -246,6 +264,15 @@ apply_runtime() {
   setprop persist.bluetooth.btsnooplogmode disabled 2>/dev/null || true
   setprop persist.sys.oplus.textureview.monitor.enabled false 2>/dev/null || true
   setprop persist.sys.oplus.need_log 0 2>/dev/null || true
+
+  # Silence noisy kernel driver debug/log masks on hot IPC, Wi-Fi 7, video, and PMIC paths.
+  w /sys/module/qca_cld3_peach_v2/parameters/qdf_log_dump_at_kernel_enable N
+  w /sys/module/rust_binder/parameters/debug_mask 0
+  w /sys/module/msm_video/parameters/msm_fw_debug 0x0
+  w /sys/module/msm_video/parameters/msm_vidc_debug 0x0
+  w /sys/module/oplus_chg_v2/parameters/oplus_log_level 0
+  w /sys/module/ufcs_class/parameters/ufcs_log_level 0
+  w /sys/module/oplus_wireless_pen/parameters/wls_pen_log_level 0
 
   for tag in SDM SensorFeature UsageStatsService IntervalStats WindowManager WindowManagerShell \
              InsetsSourceProvider WM-GreedyScheduler ActivityTaskManager DeviceStatisticsService \
