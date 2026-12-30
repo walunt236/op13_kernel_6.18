@@ -1686,11 +1686,9 @@ fn cmd_audit() -> i32 {
             );
         }
 
-        // 4. RLS boundary pinning check (covers c0, gpu, and leak bounds)
+        // 4. RLS boundary pinning check (derived directly from THETA_MIN/THETA_MAX bounds)
         let em = EnergyModel::load_or_default();
-        let pinned_c0 = em.theta[0] <= 2.65 || em.theta[0] >= 7.90;
-        let pinned_gpu = em.theta[2] <= 1550.0 || em.theta[2] >= 11_900.0;
-        let pinned_leak = em.theta[3] <= 32.0 || em.theta[3] >= 495.0;
+        let (pinned_c0, pinned_gpu, pinned_leak) = rls_pinned_flags(&em.theta);
         let lvl = if em.rls_updates < 30 {
             "PASS"
         } else if !pinned_c0 && !pinned_gpu && !pinned_leak && em.ema_err_mw <= 450.0 {
@@ -1907,6 +1905,16 @@ fn cmd_audit() -> i32 {
 
     println!("chaos audit: summary fails={fails} warns={warns}");
     if fails == 0 { 0 } else { 1 }
+}
+
+fn rls_pinned_flags(theta: &[f64; energy::RLS_DIM]) -> (bool, bool, bool) {
+    let pinned_c0 =
+        theta[0] <= energy::THETA_MIN[0] + 0.05 || theta[0] >= energy::THETA_MAX[0] - 0.05;
+    let pinned_gpu =
+        theta[2] <= energy::THETA_MIN[2] + 50.0 || theta[2] >= energy::THETA_MAX[2] - 100.0;
+    let pinned_leak =
+        theta[3] <= energy::THETA_MIN[3] + 2.0 || theta[3] >= energy::THETA_MAX[3] - 5.0;
+    (pinned_c0, pinned_gpu, pinned_leak)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2165,5 +2173,21 @@ sb[2] selinux_inode_sb   dispatch=static_call state=on traces=10 ir_ops=66 insns
         assert_eq!(sum.total_deopts, 820);
         assert_eq!(sum.total_fallbacks, 17);
         assert_eq!(sum.total_vfails, 0);
+    }
+
+    #[test]
+    fn test_rls_pinned_flags_match_energy_model_bounds() {
+        assert_eq!(rls_pinned_flags(&energy::THETA_PRIOR), (false, false, false));
+        let mut valid_low_c0 = energy::THETA_PRIOR;
+        valid_low_c0[0] = 2.50;
+        assert!(!rls_pinned_flags(&valid_low_c0).0);
+
+        let mut lo = energy::THETA_PRIOR;
+        lo[0] = energy::THETA_MIN[0];
+        assert!(rls_pinned_flags(&lo).0);
+
+        let mut hi = energy::THETA_PRIOR;
+        hi[0] = energy::THETA_MAX[0];
+        assert!(rls_pinned_flags(&hi).0);
     }
 }

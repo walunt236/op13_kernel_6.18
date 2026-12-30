@@ -85,7 +85,7 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
  		memset(&map, 0, sizeof(map));
  		map.m_next_pgofs = &next_pgofs;
  		map.m_seg_type = NO_CHECK_TYPE;
-@@ -2881,44 +2884,50 @@
+@@ -2881,44 +2884,51 @@
  		if (ret)
  			goto err_out;
  got_it:
@@ -95,6 +95,7 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
 -			if (!f2fs_is_valid_blkaddr(F2FS_I_SB(inode), block_nr,
 +			run = min_t(unsigned int, nrpages,
 +				    (unsigned int)(map.m_lblk + map.m_len - index));
++			run = fscrypt_limit_io_blocks(inode, index, run);
 +			for (j = 0; j < run; j++) {
 +				if (!f2fs_is_valid_blkaddr(sbi, block_nr + j,
  						DATA_GENERIC_ENHANCE_READ)) {
@@ -156,7 +157,7 @@ diff --git a/fs/f2fs/data.c b/fs/f2fs/data.c
  			bio = NULL;
  		}
  		if (bio == NULL)
-@@ -2927,21 +2936,19 @@
+@@ -2927,21 +2937,19 @@
  					f2fs_ra_op_flags(rac),
  					index, false);
  

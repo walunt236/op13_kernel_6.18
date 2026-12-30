@@ -391,7 +391,7 @@ diff --git a/arch/arm64/kernel/chaos_superblock.c b/arch/arm64/kernel/chaos_supe
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/kernel/chaos_superblock.c
-@@ -0,0 +1,1591 @@
+@@ -0,0 +1,1593 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR):
@@ -464,7 +464,7 @@ new file mode 100644
 +};
 +
 +struct csb_emit_buf {
-+	u32 insns[CSB_MAX_EMIT_INSNS];
++	u32 insns[CSB_BANK_INSNS];
 +	u32 nr;
 +	bool overflow;
 +	struct csb_fixup fixups[CSB_MAX_FIXUPS];
@@ -1560,11 +1560,13 @@ new file mode 100644
 +		goto out_unlock;
 +	}
 +
++	for (i = buf->nr; i < CSB_BANK_INSNS; i++)
++		buf->insns[i] = AARCH64_BREAK_FAULT;
++
 +	next_bank = sb->active_bank ^ 1U;
 +	bank_addr = csb_bank_addr((unsigned int)sb->slot_idx, next_bank);
 +
-+	if (!aarch64_insn_copy(bank_addr, buf->insns,
-+			       (size_t)buf->nr * AARCH64_INSN_SIZE)) {
++	if (!aarch64_insn_copy(bank_addr, buf->insns, CSB_BANK_BYTES)) {
 +		atomic64_inc(&sb->verify_fails);
 +		sb->self_test_ok = false;
 +		ret = -EFAULT;
@@ -3892,17 +3894,22 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  static int selinux_inode_permission(struct inode *inode, int requested)
  {
  	int mask;
-@@ -3241,6 +3546,26 @@
+@@ -3241,6 +3546,31 @@
  	if (!mask)
  		return 0;
  
 +	if (likely(!(requested & (MAY_ACCESS | MAY_APPEND)))) {
 +		struct inode_security_struct *sb_isec = selinux_inode(inode);
++		bool sb_hit = false;
 +
-+		if (likely(sb_isec) &&
-+		    static_call(chaos_sb_selinux_inode_sc)(
-+			(u64)(uintptr_t)inode, (u64)(uintptr_t)sb_isec,
-+			(u64)sid, (u64)(u32)mask)) {
++		if (likely(sb_isec)) {
++			rcu_read_lock();
++			sb_hit = static_call(chaos_sb_selinux_inode_sc)(
++				(u64)(uintptr_t)inode, (u64)(uintptr_t)sb_isec,
++				(u64)sid, (u64)(u32)mask) != 0;
++			rcu_read_unlock();
++		}
++		if (sb_hit) {
 +			chaos_sb_note_hit(&selinux_inode_sb);
 +			if (unlikely((this_cpu_read(se_sb_sample_cnt) & SE_SB_SAMPLE_MASK) == SE_SB_SAMPLE_MASK))
 +				se_sb_maybe_sample(sid, READ_ONCE(sb_isec->sid),
@@ -3919,7 +3926,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  	tsec = selinux_task(current);
  	if (task_avdcache_permnoaudit(tsec, sid))
  		return 0;
-@@ -3275,8 +3600,13 @@
+@@ -3275,8 +3605,13 @@
  	audited = avc_audit_required(perms, avdp, rc,
  				     (requested & MAY_ACCESS) ?
  				     FILE__AUDIT_ACCESS : 0, &denied);
@@ -3934,7 +3941,7 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
  
  	rc2 = audit_inode_permission(inode, isid, sclass, perms, audited,
  				     denied, rc);
-@@ -3315,16 +3645,275 @@
+@@ -3315,16 +3650,280 @@
  	return dentry_has_perm(cred, dentry, av);
  }
  
@@ -4182,11 +4189,16 @@ diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
 +	u32 sid = current_sid();
 +	struct inode *inode = d_backing_inode(path->dentry);
 +	struct inode_security_struct *sb_isec = inode ? selinux_inode(inode) : NULL;
++	bool sb_hit = false;
 +	int rc;
 +
-+	if (likely(sb_isec) &&
-+	    static_call(chaos_sb_selinux_getattr_sc)(
-+		(u64)(uintptr_t)sb_isec, (u64)sid, 0, 0)) {
++	if (likely(sb_isec)) {
++		rcu_read_lock();
++		sb_hit = static_call(chaos_sb_selinux_getattr_sc)(
++			(u64)(uintptr_t)sb_isec, (u64)sid, 0, 0) != 0;
++		rcu_read_unlock();
++	}
++	if (sb_hit) {
 +		chaos_sb_note_hit(&selinux_getattr_sb);
 +		if (unlikely((this_cpu_read(seg_sb_sample_cnt) & SEG_SB_SAMPLE_MASK) == SEG_SB_SAMPLE_MASK))
 +			seg_sb_maybe_sample(sid, READ_ONCE(sb_isec->sid),

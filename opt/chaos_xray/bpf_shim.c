@@ -59,6 +59,8 @@ static const char *const LIBGUI_SYMS[] = {
 	"_ZN7android7Surface11queueBufferEP19ANativeWindowBufferi",
 };
 
+void xray_ffi_close(struct xray_handle *h);
+
 struct xray_handle *xray_ffi_open(const struct xray_cfg *cfg,
 				  void (*cb)(void *, const struct xray_event *),
 				  void *cb_ctx, int *out_attached, int *out_total,
@@ -132,8 +134,7 @@ struct xray_handle *xray_ffi_open(const struct xray_cfg *cfg,
 
 	h->rb = ring_buffer__new(bpf_map__fd(h->skel->maps.rb), rb_sample_cb, h, NULL);
 	if (!h->rb) {
-		chaos_xray_bpf__destroy(h->skel);
-		free(h);
+		xray_ffi_close(h);
 		return NULL;
 	}
 	return h;

@@ -5,9 +5,14 @@ import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+P0030 = ROOT / "opt" / "patches" / "0030-f2fs-verity-large-folio-and-batched-read.patch"
+P0054 = ROOT / "opt" / "patches" / "0054-arm64-chaos-synth-v3-declarative-map.patch"
 P0060 = ROOT / "opt" / "patches" / "0060-arm64-chaos-superblock-trace-jit-v4.patch"
 PGO_SH = ROOT / "opt" / "pgo_collect.sh"
 CHAOS_LIB = ROOT / "opt" / "chaos" / "src" / "lib.rs"
+CHAOS_ENERGY = ROOT / "opt" / "chaos" / "src" / "energy.rs"
+CHAOS_KSU_CUST = ROOT / "opt" / "chaos" / "ksu" / "customize.sh"
+XRAY_SHIM = ROOT / "opt" / "chaos_xray" / "bpf_shim.c"
 P3_DIR = ROOT / "opt" / "p3_autospec"
 
 sys.path.insert(0, str(P3_DIR))
@@ -20,7 +25,10 @@ class TestM34SuperblockPatch(unittest.TestCase):
         self.text = self.raw.decode("utf-8")
 
     def test_pure_lf_all_m34_files(self):
-        for p in (P0060, PGO_SH, CHAOS_LIB, P3_DIR / "allowlist.py"):
+        for p in (
+            P0030, P0054, P0060, PGO_SH, CHAOS_LIB, CHAOS_ENERGY,
+            CHAOS_KSU_CUST, XRAY_SHIM, P3_DIR / "allowlist.py",
+        ):
             self.assertNotIn(b"\r", p.read_bytes(), f"CRLF detected in {p}")
 
     def test_three_layer_verification_and_wx_bti(self):
@@ -68,6 +76,14 @@ class TestM34SuperblockPatch(unittest.TestCase):
             pub_sec.index("rcu_read_unlock();"),
             pub_sec.index("rcu_assign_pointer(sb->fn, bank_addr);"),
         )
+        # Bank overwrite hygiene: pad trailing unused slots with BRK_FAULT across full 4KB bank
+        self.assertIn("u32 insns[CSB_BANK_INSNS];", self.text)
+        self.assertIn("for (i = buf->nr; i < CSB_BANK_INSNS; i++)", self.text)
+        self.assertIn("aarch64_insn_copy(bank_addr, buf->insns, CSB_BANK_BYTES)", self.text)
+        p54 = P0054.read_text(encoding="utf-8")
+        self.assertIn("u32 insns[CSM_BANK_INSNS];", p54)
+        self.assertIn("for (i = buf->nr; i < CSM_BANK_INSNS; i++)", p54)
+        self.assertIn("aarch64_insn_copy(bank_addr, buf->insns, CSM_BANK_BYTES)", p54)
 
     def test_pgo_no_profile_and_boot_param(self):
         self.assertIn("PGO_PROFILE_chaos_synth.o", self.text)
@@ -126,6 +142,9 @@ class TestM34SuperblockPatch(unittest.TestCase):
             "avc_audit_required(perms, &avd, 0,",
         ):
             self.assertIn(sym, self.text)
+        perm_sec = self.text.split("static int selinux_inode_permission(", 1)[1][:700]
+        self.assertLess(perm_sec.index("rcu_read_lock();"), perm_sec.index("static_call(chaos_sb_selinux_inode_sc)"))
+        self.assertLess(perm_sec.index("static_call(chaos_sb_selinux_inode_sc)"), perm_sec.index("rcu_read_unlock();"))
 
     def test_consumer_4_selinux_getattr_sb(self):
         for sym in (
@@ -138,6 +157,9 @@ class TestM34SuperblockPatch(unittest.TestCase):
             "seg_sb_bench_isec",
         ):
             self.assertIn(sym, self.text)
+        ga_sec = self.text.split("static int selinux_inode_getattr(", 1)[1][:700]
+        self.assertLess(ga_sec.index("rcu_read_lock();"), ga_sec.index("static_call(chaos_sb_selinux_getattr_sc)"))
+        self.assertLess(ga_sec.index("static_call(chaos_sb_selinux_getattr_sc)"), ga_sec.index("rcu_read_unlock();"))
 
     def test_consumer_5_futex_hash_sb(self):
         for sym in (
@@ -197,8 +219,24 @@ class TestM34CoexistenceAndDaemon(unittest.TestCase):
             "fn parse_superblock_summary(",
             "fn cmd_superblock(",
             '"superblock" => cmd_superblock(',
+            "fn rls_pinned_flags(",
         ):
             self.assertIn(sym, txt)
+
+    def test_f2fs_verity_inlinecrypt_and_ksu_permissions_and_xray_cleanup(self):
+        p30 = P0030.read_text(encoding="utf-8")
+        self.assertIn("run = fscrypt_limit_io_blocks(inode, index, run);", p30)
+        cust = CHAOS_KSU_CUST.read_text(encoding="utf-8")
+        for perm_target in (
+            "$MODPATH/bin/cache_extd",
+            "$MODPATH/bin/io_prefetch",
+            "$MODPATH/bin/libVkLayer_chaos_vrs.so",
+            "$MODPATH/trim_profiles.sh",
+        ):
+            self.assertIn(perm_target, cust)
+        shim = XRAY_SHIM.read_text(encoding="utf-8")
+        rb_fail_sec = shim.split("ring_buffer__new(", 1)[1][:200]
+        self.assertIn("xray_ffi_close(h);", rb_fail_sec)
 
 
 if __name__ == "__main__":

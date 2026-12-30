@@ -41,7 +41,7 @@ new file mode 100644
 index 000000000..210ca737c
 --- /dev/null
 +++ b/arch/arm64/kernel/chaos_synth_map.c
-@@ -0,0 +1,870 @@
+@@ -0,0 +1,871 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * M19 v3.0 Synthesis-ARM64 Generic Declarative Runtime Map Engine.
@@ -95,7 +95,7 @@ index 000000000..210ca737c
 +};
 +
 +struct csm_emit_buf {
-+	u32 insns[CSM_MAX_EMIT_INSNS];
++	u32 insns[CSM_BANK_INSNS];
 +	u32 nr;
 +	bool overflow;
 +};
@@ -669,8 +669,9 @@ index 000000000..210ca737c
 +	next_bank = map->active_bank ^ 1U;
 +	bank_addr = csm_bank_addr((unsigned int)map->slot_idx, next_bank);
 +
-+	if (!aarch64_insn_copy(bank_addr, buf->insns,
-+			       (size_t)buf->nr * AARCH64_INSN_SIZE)) {
++	for (i = buf->nr; i < CSM_BANK_INSNS; i++)
++		buf->insns[i] = AARCH64_BREAK_FAULT;
++	if (!aarch64_insn_copy(bank_addr, buf->insns, CSM_BANK_BYTES)) {
 +		atomic64_inc(&map->verify_fails);
 +		map->self_test_ok = false;
 +		ret = -EFAULT;

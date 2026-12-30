@@ -104,8 +104,8 @@ pub fn oled_display_power_mw(screen_on: bool, brightness_norm: f64) -> f64 {
 /// Adreno 830 + GX subsystem @ 1100 MHz 100% ~ 7.2-9.5W => theta_gpu ~ 7200 mW;
 /// Non-OLED static board/radio/PMIC idle baseline ~ 260 mW.
 pub const THETA_PRIOR: [f64; RLS_DIM] = [3.4, 3.3, 7200.0, 110.0, 260.0];
-const THETA_MIN: [f64; RLS_DIM] = [2.2, 2.2, 1500.0, 30.0, 100.0];
-const THETA_MAX: [f64; RLS_DIM] = [6.0, 6.0, 12_000.0, 500.0, 1500.0];
+pub const THETA_MIN: [f64; RLS_DIM] = [2.2, 2.2, 1500.0, 30.0, 100.0];
+pub const THETA_MAX: [f64; RLS_DIM] = [6.0, 6.0, 12_000.0, 500.0, 1500.0];
 const C1_C0_RATIO_MIN: f64 = 0.78;
 const C1_C0_RATIO_MAX: f64 = 1.15;
 const RLS_LAMBDA: f64 = 0.992;
