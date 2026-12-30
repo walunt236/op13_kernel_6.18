@@ -30,7 +30,8 @@ class TestM36BpfFault(unittest.TestCase):
         self.assertIn("DEFINE_STATIC_KEY_FALSE(bpf_fault_ops_fa_key);", self.p61)
         self.assertIn("DEFINE_STATIC_KEY_FALSE(bpf_fault_ops_mthp_key);", self.p61)
         self.assertIn("if (prog->sleepable)", self.p61)
-        self.assertIn("this_cpu_read(bf_pcpu.in_hook)", self.p61)
+        self.assertIn("preempt_disable();", self.p61)
+        self.assertIn("__this_cpu_read(bf_pcpu.in_hook)", self.p61)
         self.assertIn("DEFINE_PER_CPU(struct bpf_fault_pcpu, bf_pcpu);", self.p61)
         self.assertNotIn("atomic64_t", self.p61)
 

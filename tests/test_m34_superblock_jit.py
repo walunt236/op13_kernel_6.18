@@ -112,6 +112,9 @@ class TestM34SuperblockPatch(unittest.TestCase):
             "csb_check_low_roi_locked(",
             "CSB_ROI_MIN_CALLS",
             "CSB_ROI_MIN_HIT_PCT",
+            "CSB_ROI_MIN_GEN",
+            "sb->roi_base_hits",
+            "sb->roi_base_deopts",
             "sb->auto_muted",
         ):
             self.assertIn(sym, self.text)

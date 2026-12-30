@@ -40,7 +40,7 @@ diff --git a/include/linux/chaos_superblock.h b/include/linux/chaos_superblock.h
 new file mode 100644
 --- /dev/null
 +++ b/include/linux/chaos_superblock.h
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,349 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR):
@@ -194,6 +194,8 @@ new file mode 100644
 +	u16 nr_insns;
 +	u64 gen;
 +	u64 last_swap_ns;
++	u64 roi_base_hits;
++	u64 roi_base_deopts;
 +	bool self_test_ok;
 +	bool registered;
 +	bool disabled;
@@ -392,7 +394,7 @@ diff --git a/arch/arm64/kernel/chaos_superblock.c b/arch/arm64/kernel/chaos_supe
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/kernel/chaos_superblock.c
-@@ -0,0 +1,1637 @@
+@@ -0,0 +1,1650 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * M34 Chaos Superblock Trace-JIT v4.0 (Chaos-SIR):
@@ -444,8 +446,9 @@ new file mode 100644
 +#define CSB_MAX_EMIT_INSNS	1020U
 +#define CSB_MAX_FIXUPS		384U
 +#define CSB_BTI_C_INSN		0xd503245fU	/* hint #34 (bti c) */
-+#define CSB_ROI_MIN_CALLS	262144ULL	/* 256K lookups before ROI gating */
-+#define CSB_ROI_MIN_HIT_PCT	8ULL		/* auto-mute below 8% hit rate */
++#define CSB_ROI_MIN_CALLS	262144ULL	/* 256K post-boot lookups before ROI gating */
++#define CSB_ROI_MIN_HIT_PCT	8ULL		/* auto-mute below 8% steady-state hit rate */
++#define CSB_ROI_MIN_GEN		4U		/* skip early-boot policy reload gens 0..3 */
 +
 +#define CSB_SCRATCH0		AARCH64_INSN_REG_14
 +#define CSB_SCRATCH1		AARCH64_INSN_REG_15
@@ -1501,7 +1504,7 @@ new file mode 100644
 +
 +static bool csb_check_low_roi_locked(struct chaos_superblock *sb)
 +{
-+	u64 hits = 0, deopts = 0, tot;
++	u64 hits = 0, deopts = 0, win_hits, win_deopts, tot;
 +	int cpu;
 +
 +	for_each_possible_cpu(cpu) {
@@ -1510,9 +1513,17 @@ new file mode 100644
 +		hits += READ_ONCE(p->hits);
 +		deopts += READ_ONCE(p->deopts);
 +	}
-+	tot = hits + deopts;
++	if (sb->gen < CSB_ROI_MIN_GEN) {
++		sb->roi_base_hits = hits;
++		sb->roi_base_deopts = deopts;
++		return false;
++	}
++	win_hits = hits >= sb->roi_base_hits ? (hits - sb->roi_base_hits) : hits;
++	win_deopts = deopts >= sb->roi_base_deopts ?
++		     (deopts - sb->roi_base_deopts) : deopts;
++	tot = win_hits + win_deopts;
 +	if (tot >= CSB_ROI_MIN_CALLS &&
-+	    hits * 100ULL < tot * CSB_ROI_MIN_HIT_PCT) {
++	    win_hits * 100ULL < tot * CSB_ROI_MIN_HIT_PCT) {
 +		WRITE_ONCE(sb->auto_muted, true);
 +		chaos_sb_invalidate(sb);
 +		synchronize_rcu();
@@ -1890,6 +1901,8 @@ new file mode 100644
 +			if (!sb)
 +				continue;
 +			WRITE_ONCE(sb->auto_muted, false);
++			sb->roi_base_hits = 0;
++			sb->roi_base_deopts = 0;
 +			for_each_possible_cpu(cpu) {
 +				struct chaos_sb_pcpu *p = per_cpu_ptr(sb->pcpu, cpu);
 +
@@ -1933,6 +1946,8 @@ new file mode 100644
 +
 +				sb->disabled = false;
 +				WRITE_ONCE(sb->auto_muted, false);
++				sb->roi_base_hits = 0;
++				sb->roi_base_deopts = 0;
 +				for_each_possible_cpu(cpu) {
 +					struct chaos_sb_pcpu *p = per_cpu_ptr(sb->pcpu, cpu);
 +

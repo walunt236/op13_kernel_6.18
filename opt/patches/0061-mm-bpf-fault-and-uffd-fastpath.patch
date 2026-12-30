@@ -225,7 +225,7 @@ diff --git a/mm/bpf_fault.c b/mm/bpf_fault.c
 new file mode 100644
 --- /dev/null
 +++ b/mm/bpf_fault.c
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,563 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * M36: bpf_fault — SOSP '26-inspired eBPF struct_ops programmable page-fault
@@ -349,47 +349,54 @@ new file mode 100644
 +	struct bpf_fault_ctx ctx;
 +	int act = BPF_FAULT_PASS;
 +
-+	if (unlikely(this_cpu_read(bf_pcpu.in_hook)))
++	preempt_disable();
++	if (unlikely(__this_cpu_read(bf_pcpu.in_hook))) {
++		preempt_enable();
 +		return BPF_FAULT_PASS;
++	}
 +
 +	rcu_read_lock();
 +	ops = rcu_dereference(bpf_fault_active);
 +	if (ops && ops->on_userfault) {
-+		this_cpu_inc(bf_pcpu.in_hook);
++		__this_cpu_inc(bf_pcpu.in_hook);
 +		bpf_fault_fill_ctx(&ctx, vmf, (u32)reason, uffd_features, 0);
-+		this_cpu_inc(bf_pcpu.bpf_uffd_calls);
++		__this_cpu_inc(bf_pcpu.bpf_uffd_calls);
 +		act = ops->on_userfault(&ctx);
-+		this_cpu_dec(bf_pcpu.in_hook);
++		__this_cpu_dec(bf_pcpu.in_hook);
 +		if (act == BPF_FAULT_ZEROPAGE)
-+			this_cpu_inc(bf_pcpu.bpf_uffd_zeropage);
++			__this_cpu_inc(bf_pcpu.bpf_uffd_zeropage);
 +		else if (act == BPF_FAULT_SIGBUS)
-+			this_cpu_inc(bf_pcpu.bpf_uffd_sigbus);
++			__this_cpu_inc(bf_pcpu.bpf_uffd_sigbus);
 +		else
 +			act = BPF_FAULT_PASS;
 +	}
 +	rcu_read_unlock();
++	preempt_enable();
 +	return act;
 +}
 +
 +void __bpf_fault_adjust_fault_around(const struct vm_fault *vmf,
 +				     pgoff_t *nr_pages)
 +{
-+	if (static_branch_unlikely(&bpf_fault_ops_fa_key) &&
-+	    likely(!this_cpu_read(bf_pcpu.in_hook))) {
++	if (static_branch_unlikely(&bpf_fault_ops_fa_key)) {
 +		struct bpf_fault_ops *ops;
 +		struct bpf_fault_ctx ctx;
 +		int custom = BPF_FAULT_DEFAULT;
 +
-+		rcu_read_lock();
-+		ops = rcu_dereference(bpf_fault_active);
-+		if (ops && ops->fault_around_pages) {
-+			this_cpu_inc(bf_pcpu.in_hook);
-+			bpf_fault_fill_ctx(&ctx, vmf, 0, 0, (u32)*nr_pages);
-+			this_cpu_inc(bf_pcpu.bpf_fa_calls);
-+			custom = ops->fault_around_pages(&ctx);
-+			this_cpu_dec(bf_pcpu.in_hook);
++		preempt_disable();
++		if (likely(!__this_cpu_read(bf_pcpu.in_hook))) {
++			rcu_read_lock();
++			ops = rcu_dereference(bpf_fault_active);
++			if (ops && ops->fault_around_pages) {
++				__this_cpu_inc(bf_pcpu.in_hook);
++				bpf_fault_fill_ctx(&ctx, vmf, 0, 0, (u32)*nr_pages);
++				__this_cpu_inc(bf_pcpu.bpf_fa_calls);
++				custom = ops->fault_around_pages(&ctx);
++				__this_cpu_dec(bf_pcpu.in_hook);
++			}
++			rcu_read_unlock();
 +		}
-+		rcu_read_unlock();
++		preempt_enable();
 +
 +		if (custom >= 1) {
 +			unsigned long clamped = min_t(unsigned long,
@@ -408,7 +415,7 @@ new file mode 100644
 +	/* Built-in cold-start executable boost: 128KB (2x 64KB ARM64 ContPTE). */
 +	if (static_branch_likely(&bpf_fault_exec_fa_boost_key) &&
 +	    (vmf->vma->vm_flags & VM_EXEC) &&
-+	    *nr_pages < BPF_FAULT_EXEC_BOOST_PAGES) {
++	    *nr_pages >= 2 && *nr_pages < BPF_FAULT_EXEC_BOOST_PAGES) {
 +		*nr_pages = BPF_FAULT_EXEC_BOOST_PAGES;
 +		this_cpu_inc(bf_pcpu.exec_fa_boosts);
 +	}
@@ -421,19 +428,26 @@ new file mode 100644
 +	struct bpf_fault_ctx ctx;
 +	int mask = BPF_FAULT_DEFAULT;
 +
-+	if (unlikely(!orders || !*orders || this_cpu_read(bf_pcpu.in_hook)))
++	if (unlikely(!orders || !*orders))
 +		return;
++
++	preempt_disable();
++	if (unlikely(__this_cpu_read(bf_pcpu.in_hook))) {
++		preempt_enable();
++		return;
++	}
 +
 +	rcu_read_lock();
 +	ops = rcu_dereference(bpf_fault_active);
 +	if (ops && ops->mthp_order_filter) {
-+		this_cpu_inc(bf_pcpu.in_hook);
++		__this_cpu_inc(bf_pcpu.in_hook);
 +		bpf_fault_fill_ctx(&ctx, vmf, 0, 0, (u32)*orders);
-+		this_cpu_inc(bf_pcpu.bpf_mthp_calls);
++		__this_cpu_inc(bf_pcpu.bpf_mthp_calls);
 +		mask = ops->mthp_order_filter(&ctx);
-+		this_cpu_dec(bf_pcpu.in_hook);
++		__this_cpu_dec(bf_pcpu.in_hook);
 +	}
 +	rcu_read_unlock();
++	preempt_enable();
 +
 +	if (mask >= 0) {
 +		unsigned long next = *orders & (unsigned long)mask;
