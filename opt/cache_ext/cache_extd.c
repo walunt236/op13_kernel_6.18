@@ -343,8 +343,8 @@ static void m13_step_mm_gov(struct m13_mm_gov *g, bool force_now)
 	uint64_t d_f64 = g->inited && f64 >= g->prev_64k_fb ? (f64 - g->prev_64k_fb) : 0;
 	uint64_t d_64tot = d_a64 + d_f64;
 
-	bool fb_high = d_64tot >= 64 && (d_f64 * 100ULL >= d_64tot * 15ULL);
-	bool fb_low = d_64tot == 0 || (d_f64 * 100ULL < d_64tot * 6ULL);
+	bool fb_high = d_64tot >= 64 && (d_f64 * 100ULL >= d_64tot * 25ULL);
+	bool fb_low = d_64tot == 0 || (d_f64 * 100ULL < d_64tot * 10ULL);
 	/* Trigger STRESSED strictly on real compaction/allocation/fallback stress.
 	 * Transient mov_o2/mov_o4 dips under 16kB=always with zero stalls are normal
 	 * buddy turnover and must NOT disable proactive compaction (which self-deadlocks). */

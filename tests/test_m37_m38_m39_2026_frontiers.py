@@ -35,7 +35,7 @@ class Test2026Frontiers(unittest.TestCase):
         # Kernel MKDEV encoding ((major << 20) | minor), refault_max_pages 128MB, M13 fb_high fix.
         self.assertIn("major(st.st_dev) << 20", daemon)
         self.assertIn(".refault_max_pages = 32768", daemon)
-        self.assertIn("d_64tot >= 64 && (d_f64 * 100ULL >= d_64tot * 15ULL)", daemon)
+        self.assertIn("d_64tot >= 64 && (d_f64 * 100ULL >= d_64tot * 25ULL)", daemon)
         self.assertIn("APPFLOW_YIELD_AVAIL_KB", daemon)
         self.assertIn("POSIX_FADV_WILLNEED", daemon)
 
